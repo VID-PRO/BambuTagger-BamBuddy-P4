@@ -83,11 +83,12 @@ class JwtTests(SimAuthTestCase):
             sim.json.dumps({"sub": "evil", "exp": 1_800_003_600, "jti": "abc123", "iat": 1_800_000_000}).encode()
         )
         self.assertIsNone(sim.jwt_decode_verify(f"{header}.{forged_payload}.{signature}"))
-        # Flip the last base64url character (always to a different one: the last
-        # character of a 32-byte signature only carries 4 significant bits, so a
-        # fixed replacement char would occasionally leave the signature unchanged).
-        flipped = "A" if signature[-1] != "A" else "B"
-        tampered_signature = signature[:-1] + flipped
+        # Flip the first base64url character (always to a different one). The
+        # final character of a 32-byte signature only carries 4 significant
+        # bits (the low 2 bits are ignored padding), so flipping it can decode
+        # to the very same bytes and is not a reliable tamper.
+        flipped = "A" if signature[0] != "A" else "B"
+        tampered_signature = flipped + signature[1:]
         self.assertNotEqual(tampered_signature, signature)
         self.assertIsNone(sim.jwt_decode_verify(f"{header}.{payload}.{tampered_signature}"))
         self.assertIsNone(sim.jwt_decode_verify(token, secret="other-secret"))
