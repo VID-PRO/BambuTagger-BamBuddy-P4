@@ -69,6 +69,14 @@ cJSON *bam_printer_locations_update_json(const bam_auth_caller_t *caller, const 
 cJSON *bam_printer_locations_delete_json(const bam_auth_caller_t *caller, const cJSON *body, int *status);
 cJSON *bam_printer_locations_assign_json(const bam_auth_caller_t *caller, const cJSON *body, int *status);
 
+// /api/v1/external-links (Phase 2c sidebar links core; permissions external_links:*)
+cJSON *bam_external_links_list_json(int *status);
+cJSON *bam_external_links_create_json(const cJSON *body, int *status);
+cJSON *bam_external_links_get_json(int64_t link_id, int *status);
+cJSON *bam_external_links_update_json(int64_t link_id, const cJSON *body, int *status);
+cJSON *bam_external_links_delete_json(int64_t link_id, int *status);
+cJSON *bam_external_links_reorder_json(const cJSON *body, int *status);
+
 #ifdef __cplusplus
 }
 #endif

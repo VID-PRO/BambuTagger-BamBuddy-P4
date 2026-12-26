@@ -158,7 +158,7 @@
     <section class="hero">
       <div>
         <h2>Systemstatus <span class="accent">· Phase 2b</span></h2>
-        <p>Simulierter Zugriff auf den P4-Server über Port 8080: microSD, SQLite (Schema v7),
+        <p>Simulierter Zugriff auf den P4-Server über Port 8080: microSD, SQLite (Schema v9),
            100-Mbit-Ethernet, Settings-API, Auth-Kern mit TOTP-2FA, API-Keys/Benutzer/Gruppen
            sowie Drucker, Lagerorte, Spulen, Filament-Katalog, AMS-Zuweisungen und Drucker-Standorte.
            Kein Flashen erforderlich.</p>
@@ -197,8 +197,8 @@
           <dt>Medium</dt><dd>SDMMC 4-bit · GPIO 39–44 · Power 45</dd>
         </dl>
         <p class="note">SQLite-VFS auf SD (<code>DELETE</code>-Journal, <code>synchronous=FULL</code>,
-          1 MiB PSRAM-Page-Cache, Schema v7). Settings, Benutzer, Gruppen, API-Keys, TOTP-Secrets,
-          Drucker, Lagerorte, Spulen, Filamente, AMS-Zuweisungen und Drucker-Standorte liegen in
+          1 MiB PSRAM-Page-Cache, Schema v9). Settings, Benutzer, Gruppen, API-Keys, TOTP-Secrets,
+          Drucker, Lagerorte, Spulen, Filamente, AMS-Zuweisungen, Drucker-Standorte und Wartung liegen in
           Upstream-kompatiblen Tabellen (siehe <code>docs/STORAGE.md</code>).</p>
       </div>
 
@@ -357,8 +357,8 @@
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1c:</strong> API-Keys (CRUD, <code>bb_…</code>, Prefix-Lookup, Scopes, <code>X-API-Key</code>), Benutzer-/Gruppenverwaltung, Permission-Gate für Settings, Schema v3.</span></div>
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1d:</strong> TOTP-2FA: Setup/Enable/Disable/Backup-Codes, Login-Challenge mit <code>2fa_challenge</code>-Cookie, <code>/auth/2fa/verify</code>, Replay-Schutz, Schema v4.</span></div>
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2a:</strong> Drucker-CRUD, Lagerorte, Spulen-Inventar (Schema v5, Teilmengen der Upstream-Modelle, Permission-Gate).</span></div>
-        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2b:</strong> Filament-Katalog (CRUD, <code>seed-defaults</code>, <code>calculate-cost</code>, <code>by-type</code>), Spulen-<code>archive</code>/<code>restore</code>/<code>reset-consumed-counter</code>, AMS-Slot-Zuweisungen (<code>/inventory/assignments</code>), Drucker-Standorte (<code>/printer-locations</code>, Union mit <code>printers.location</code>, natürliche Sortierung, Admin-Schutz bei Gruppen-Freigaben), Schema v7.</span></div>
-        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2c (erste Slices):</strong> Realtime-WebSocket <code>/api/v1/ws</code> (Domain-Events, Token-Gate, Revalidierung) und Wartungs-Tracking (<code>/api/v1/maintenance/*</code>, Schema v8, 21 Tabellen).</span></div>
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2b:</strong> Filament-Katalog (CRUD, <code>seed-defaults</code>, <code>calculate-cost</code>, <code>by-type</code>), Spulen-<code>archive</code>/<code>restore</code>/<code>reset-consumed-counter</code>, AMS-Slot-Zuweisungen (<code>/inventory/assignments</code>), Drucker-Standorte (<code>/printer-locations</code>, Union mit <code>printers.location</code>, natürliche Sortierung, Admin-Schutz bei Gruppen-Freigaben), Schema v9.</span></div>
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2c (erste Slices):</strong> Realtime-WebSocket <code>/api/v1/ws</code> (Domain-Events, Token-Gate, Revalidierung) und Wartungs-Tracking (<code>/api/v1/maintenance/*</code>, Schema v9, 21 Tabellen).</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 2:</strong> Drucker, MQTT/FTPS, Inventar/Spulen, Archive/3MF, WebSocket-Updates.</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Upstream-Sync:</strong> <code>python scripts/import_upstream.py report --ref main</code> → Änderungen gezielt auf den P4-Port abbilden.</span></div>
       </div>

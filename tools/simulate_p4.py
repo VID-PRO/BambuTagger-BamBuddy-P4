@@ -377,8 +377,25 @@ CREATE TABLE IF NOT EXISTS maintenance_log_entries (
   history_id INTEGER REFERENCES maintenance_history (id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS ix_maintenance_log_printer ON maintenance_log_entries (printer_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '8')
-  ON CONFLICT(key) DO UPDATE SET value='8';
+-- Phase 2c: external sidebar links + badges, schema_version -> '9'
+CREATE TABLE IF NOT EXISTS external_links (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(50) NOT NULL,
+  url VARCHAR(500) NOT NULL,
+  icon VARCHAR(50) DEFAULT 'link',
+  custom_icon VARCHAR(255),
+  open_in_new_tab BOOLEAN DEFAULT 0,
+  sort_order INTEGER DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS external_link_badges (
+  link_id INTEGER PRIMARY KEY REFERENCES external_links (id) ON DELETE CASCADE,
+  count INTEGER DEFAULT 0,
+  updated_at DATETIME NOT NULL
+);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '9')
+  ON CONFLICT(key) DO UPDATE SET value='9';
 """
 
 STATE: dict[str, object] = {}
@@ -5195,6 +5212,151 @@ def maintenance_log_csv(printer_id: int | None = None) -> tuple[int, object, str
     return 200, buf.getvalue().encode("utf-8"), filename
 
 
+# ---- Phase 2c: external sidebar links (mirrors bam_domain.cpp) --------------
+
+_LINK_COLUMNS = "id, name, url, icon, custom_icon, open_in_new_tab, sort_order, created_at, updated_at"
+
+
+def _external_url_ok(url: object) -> bool:
+    return isinstance(url, str) and (url.startswith("http://") or url.startswith("https://"))
+
+
+def _external_link_response(row: sqlite3.Row) -> dict:
+    return {
+        "name": row["name"], "url": row["url"], "icon": row["icon"],
+        "open_in_new_tab": bool(row["open_in_new_tab"]), "id": int(row["id"]),
+        "custom_icon": row["custom_icon"], "sort_order": int(row["sort_order"]),
+        "created_at": _iso(row["created_at"]), "updated_at": _iso(row["updated_at"]), "badge_count": None,
+    }
+
+
+def _external_link_row(con: sqlite3.Connection, link_id: int) -> sqlite3.Row | None:
+    return con.execute(f"SELECT {_LINK_COLUMNS} FROM external_links WHERE id = ?", (link_id,)).fetchone()
+
+
+def external_links_list() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute(f"SELECT {_LINK_COLUMNS} FROM external_links ORDER BY sort_order, id").fetchall()
+        return 200, [_external_link_response(r) for r in rows]
+    finally:
+        con.close()
+
+
+def external_links_get(link_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _external_link_row(con, link_id)
+        if row is None:
+            return 404, {"detail": "External link not found"}
+        return 200, _external_link_response(row)
+    finally:
+        con.close()
+
+
+def external_links_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        name = _req_str(payload, "name", 50)
+        url = _req_str(payload, "url", 500)
+        if not _external_url_ok(url):
+            raise _ValidationError(422)
+        icon = payload.get("icon", "link")
+        if icon is None:
+            icon = "link"
+        if not isinstance(icon, str) or len(icon) > 50:
+            raise _ValidationError(422)
+        open_new = _opt_bool(payload, "open_in_new_tab", False)
+        con = db_connect()
+        try:
+            next_order = int(con.execute(
+                "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM external_links").fetchone()[0])
+            cur = con.execute(
+                "INSERT INTO external_links (name, url, icon, open_in_new_tab, sort_order) VALUES (?, ?, ?, ?, ?)",
+                (name, url, icon, 1 if open_new else 0, next_order))
+            con.commit()
+            return 200, _external_link_response(_external_link_row(con, int(cur.lastrowid)))
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def external_links_update(link_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _external_link_row(con, link_id)
+        if row is None:
+            return 404, {"detail": "External link not found"}
+        try:
+            if not isinstance(payload, dict):
+                raise _ValidationError(422)
+            data = dict(row)
+            if payload.get("name") is not None:
+                data["name"] = _req_str(payload, "name", 50)
+            if payload.get("url") is not None:
+                url = _req_str(payload, "url", 500)
+                if not _external_url_ok(url):
+                    raise _ValidationError(422)
+                data["url"] = url
+            if payload.get("icon") is not None:
+                icon = _req_str(payload, "icon", 50) if payload["icon"] != "" else ""
+                data["icon"] = icon
+            if payload.get("open_in_new_tab") is not None:
+                data["open_in_new_tab"] = _opt_bool(payload, "open_in_new_tab", False)
+            con.execute(
+                "UPDATE external_links SET name = ?, url = ?, icon = ?, open_in_new_tab = ?, "
+                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (data["name"], data["url"], data["icon"], 1 if data["open_in_new_tab"] else 0, link_id))
+            con.commit()
+            return 200, _external_link_response(_external_link_row(con, link_id))
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+    finally:
+        con.close()
+
+
+def external_links_delete(link_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _external_link_row(con, link_id)
+        if row is None:
+            return 404, {"detail": "External link not found"}
+        con.execute("DELETE FROM external_links WHERE id = ?", (link_id,))
+        con.commit()
+        return 200, {"message": f"External link '{row['name']}' deleted"}
+    finally:
+        con.close()
+
+
+def external_links_reorder(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict) or not isinstance(payload.get("ids"), list) \
+            or not all(_is_integer(v) for v in payload["ids"]):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        for index, link_id in enumerate(payload["ids"]):
+            con.execute("UPDATE external_links SET sort_order = ? WHERE id = ?", (index, link_id))
+        con.commit()
+        rows = con.execute(f"SELECT {_LINK_COLUMNS} FROM external_links ORDER BY sort_order, id").fetchall()
+        return 200, [_external_link_response(r) for r in rows]
+    finally:
+        con.close()
+
+
 # ---- settings subset (mirrors components/bam_storage/bam_storage.cpp) ------
 
 
@@ -6425,6 +6587,50 @@ class Handler(BaseHTTPRequestHandler):
         self._error(405, "Method Not Allowed")
         return True
 
+    def _external_links_request(self, path: str, method: str) -> bool:
+        if not (path == "/api/v1/external-links" or path.startswith("/api/v1/external-links/")):
+            return False
+        segs = [s for s in path.split("/") if s][3:]
+
+        def gate(perm: str) -> bool:
+            res = self._authorize((perm,))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return False
+            return True
+
+        if not segs and method == "GET":
+            if not gate("external_links:read"): return True
+            self._result(*external_links_list()); return True
+        if not segs and method == "POST":
+            if not gate("external_links:create"): return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err); return True
+            self._result(*external_links_create(payload)); return True
+        if segs == ["reorder"] and method == "PUT":
+            if not gate("external_links:update"): return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err); return True
+            self._result(*external_links_reorder(payload)); return True
+        if len(segs) == 1 and segs[0].isdigit():
+            link_id = int(segs[0])
+            if method == "GET":
+                if not gate("external_links:read"): return True
+                self._result(*external_links_get(link_id)); return True
+            if method == "PATCH":
+                if not gate("external_links:update"): return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err); return True
+                self._result(*external_links_update(link_id, payload)); return True
+            if method == "DELETE":
+                if not gate("external_links:delete"): return True
+                self._result(*external_links_delete(link_id)); return True
+        self._error(404, "Not Found")
+        return True
+
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
@@ -6522,6 +6728,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._admin_request(path, "GET"):
             return
+        if self._external_links_request(path, "GET"):
+            return
         if self._maintenance_request(path, "GET", urlparse(self.path).query):
             return
         if self._domain_request(path, "GET", urlparse(self.path).query):
@@ -6573,6 +6781,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._admin_request(path, method):
             return
+        if self._external_links_request(path, method):
+            return
         if self._maintenance_request(path, method, urlparse(self.path).query):
             return
         if self._domain_request(path, method, urlparse(self.path).query):
@@ -6591,6 +6801,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._admin_request(parsed.path, "DELETE"):
             return
+        if self._external_links_request(parsed.path, "DELETE"):
+            return
         if self._maintenance_request(parsed.path, "DELETE", parsed.query):
             return
         if self._domain_request(parsed.path, "DELETE", parsed.query):
@@ -6602,6 +6814,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._auth_endpoint(parsed.path):
             return
         if self._admin_request(parsed.path, "POST"):
+            return
+        if self._external_links_request(parsed.path, "POST"):
             return
         if self._maintenance_request(parsed.path, "POST", parsed.query):
             return

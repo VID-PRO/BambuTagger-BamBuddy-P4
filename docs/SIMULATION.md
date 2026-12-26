@@ -33,7 +33,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
 `hmac`, `struct`); no packages to install. It mirrors the firmware contract:
 
 - `GET /api/health` — same JSON schema as `main/http_api.cpp` (`status`, `service`, `board`,
-  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v8 / 21 tables,
+  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v9 / 23 tables,
   `network`, `uptime_ms`)
 - `GET/PUT/PATCH /api/v1/settings` — SQLite-backed settings subset, **permission-gated when
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
@@ -108,7 +108,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   API keys, "API-Key erstellen") and the Phase-2 card (printers, storage locations, spools,
   filament catalog, AMS assignments and printer locations).
 
-The simulator DB (`.sim/bambuddy.db`) uses the same schema v8 as the firmware (21 tables), the
+The simulator DB (`.sim/bambuddy.db`) uses the same schema v9 as the firmware (21 tables), the
 seeded system groups (`components/bam_auth/default_groups.json`), the permission catalog and
 API-key scope map (`components/bam_auth/permissions.json`) and the JWT secret in
 `.sim/.jwt_secret`. Everything under `.sim/` is git-ignored.
@@ -172,6 +172,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_websocket.py` — real `/api/v1/ws` server + stdlib RFC 6455 client:
   token/permission handshake gate, ping/pong, every domain broadcast payload/order, fan-out,
   re-validation/expiry/revocation closes and auth-toggle closure
+- `tests/test_simulator_external_links.py` — sidebar links CRUD, validation, reorder, delete message, permissions
 - `tests/test_simulator_maintenance.py` — maintenance types (defaults, CRUD, system protection,
   soft delete/restore), overview/status math (hours/days/prints/grams, due/warning/disabled),
   assign/remove/perform + history + audit log, log paging/cleanup, summary, print-hours offset,
@@ -190,7 +191,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 | Simulated | Real implementation |
 | --- | --- |
 | `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `main/ws_hub.cpp` on ESP32-P4 |
-| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v8) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
+| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v9) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
 | Phase-1d/2 preview page (`?demo=1` fills in the demo admin) | Later: upstream React SPA built with `npm run build` and served from `/sdcard/bambuddy/static` |

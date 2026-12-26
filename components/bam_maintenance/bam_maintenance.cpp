@@ -661,7 +661,7 @@ esp_err_t bam_maintenance_init(void) {
       "history_id INTEGER REFERENCES maintenance_history (id) ON DELETE SET NULL);",
       "CREATE INDEX IF NOT EXISTS ix_maintenance_log_printer ON maintenance_log_entries (printer_id);",
       "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '8') "
-      "ON CONFLICT(key) DO UPDATE SET value='8';",
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 8 THEN '8' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;

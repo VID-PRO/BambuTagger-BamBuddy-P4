@@ -100,7 +100,7 @@ Consequences:
   `spool_assignment`, `printer_locations`; schema v7) live in `components/bam_domain/` — see
   `docs/DOMAIN.md` (domain event hook for realtime broadcasts: `docs/REALTIME.md`). Phase-2c
   maintenance tracking (`maintenance_types`, `printer_maintenance`, `maintenance_history`,
-  `maintenance_log_entries`; schema v8) lives in `components/bam_maintenance/` - see
+  `maintenance_log_entries`; schema v9) lives in `components/bam_maintenance/` - see
   `docs/MAINTENANCE.md`. Remaining
   domain models (archives, library, queue, maintenance, …), printer connectivity as MQTT/FTPS
   client and live slot configuration follow in Phase 2c–4; the realtime WebSocket hub lives in

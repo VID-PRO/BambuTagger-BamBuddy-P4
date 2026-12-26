@@ -1575,6 +1575,80 @@ esp_err_t maintenance_log_delete_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- /api/v1/external-links (Phase 2c core) --------------------------------
+
+esp_err_t external_links_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"external_links:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_external_links_list_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t external_links_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"external_links:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_external_links_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t external_links_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/external-links");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"external_links:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_external_links_get_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t external_links_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/external-links");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"external_links:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_external_links_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t external_links_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/external-links");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"external_links:delete"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_external_links_delete_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t external_links_reorder_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"external_links:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_external_links_reorder_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -1724,6 +1798,16 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/maintenance/items/*", HTTP_POST, maintenance_items_post_handler);
   register_uri(s_httpd, "/api/v1/maintenance/log", HTTP_DELETE, maintenance_log_delete_handler);
   register_uri(s_httpd, "/api/v1/maintenance/log/*", HTTP_DELETE, maintenance_log_delete_handler);
+
+  // Phase-2c: external sidebar links (CRUD + reorder; icon upload / badge deferred).
+  register_uri(s_httpd, "/api/v1/external-links", HTTP_GET, external_links_list_handler);
+  register_uri(s_httpd, "/api/v1/external-links/", HTTP_GET, external_links_list_handler);
+  register_uri(s_httpd, "/api/v1/external-links", HTTP_POST, external_links_create_handler);
+  register_uri(s_httpd, "/api/v1/external-links/", HTTP_POST, external_links_create_handler);
+  register_uri(s_httpd, "/api/v1/external-links/reorder", HTTP_PUT, external_links_reorder_handler);
+  register_uri(s_httpd, "/api/v1/external-links/*", HTTP_GET, external_links_get_handler);
+  register_uri(s_httpd, "/api/v1/external-links/*", HTTP_PATCH, external_links_patch_handler);
+  register_uri(s_httpd, "/api/v1/external-links/*", HTTP_DELETE, external_links_delete_handler);
 
   // Phase-1c admin API: API keys, users, groups (permission-gated).
   register_uri(s_httpd, "/api/v1/api-keys", HTTP_GET, api_keys_list_handler);

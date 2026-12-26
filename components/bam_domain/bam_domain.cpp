@@ -1576,8 +1576,17 @@ esp_err_t bam_domain_init(void) {
       "color VARCHAR(7), "
       "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
       "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '7') "
-      "ON CONFLICT(key) DO UPDATE SET value='7';",
+      // Phase 2c: external sidebar links + badges, schema_version -> '9'.
+      "CREATE TABLE IF NOT EXISTS external_links ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(50) NOT NULL, url VARCHAR(500) NOT NULL, "
+      "icon VARCHAR(50) DEFAULT 'link', custom_icon VARCHAR(255), open_in_new_tab BOOLEAN DEFAULT 0, "
+      "sort_order INTEGER DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+      "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+      "CREATE TABLE IF NOT EXISTS external_link_badges ("
+      "link_id INTEGER PRIMARY KEY REFERENCES external_links (id) ON DELETE CASCADE, count INTEGER DEFAULT 0, "
+      "updated_at DATETIME NOT NULL);",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '9') "
+      "ON CONFLICT(key) DO UPDATE SET value='9';",
   };
   for (const char *sql : stmts) {
     if (!exec_ok(sql)) {
@@ -3333,6 +3342,261 @@ cJSON *bam_printer_locations_assign_json(const bam_auth_caller_t *caller, const 
   if (obj != nullptr) cJSON_AddNumberToObject(obj, "moved", moved);
   if (obj != nullptr && status != nullptr) *status = 200;
   return obj;
+}
+
+// ---- /api/v1/external-links (Phase 2c core) --------------------------------
+
+struct ExternalLinkRow {
+  int64_t id = 0, sort_order = 0;
+  std::string name, url, icon = "link", created_at, updated_at;
+  bool has_custom_icon = false, open_in_new_tab = false;
+  std::string custom_icon;
+};
+
+constexpr const char *kLinkCols =
+    "id, name, url, icon, custom_icon, open_in_new_tab, sort_order, created_at, updated_at";
+
+bool load_link_row_locked(int64_t id, ExternalLinkRow &out) {
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return false;
+  const std::string sql = std::string("SELECT ") + kLinkCols + " FROM external_links WHERE id = ?1 LIMIT 1;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_int64(st, 1, id);
+  bool found = false;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    out = ExternalLinkRow{};
+    out.id = sqlite3_column_int64(st, 0);
+    out.name = col_text(st, 1);
+    out.url = col_text(st, 2);
+    out.icon = col_text(st, 3);
+    out.has_custom_icon = col_has(st, 4);
+    out.custom_icon = col_text(st, 4);
+    out.open_in_new_tab = sqlite3_column_int(st, 5) != 0;
+    out.sort_order = sqlite3_column_int64(st, 6);
+    out.created_at = col_text(st, 7);
+    out.updated_at = col_text(st, 8);
+    found = true;
+  }
+  sqlite3_finalize(st);
+  return found;
+}
+
+cJSON *link_to_json(const ExternalLinkRow &l) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "name", l.name.c_str());
+  cJSON_AddStringToObject(o, "url", l.url.c_str());
+  cJSON_AddStringToObject(o, "icon", l.icon.c_str());
+  cJSON_AddBoolToObject(o, "open_in_new_tab", l.open_in_new_tab);
+  cJSON_AddNumberToObject(o, "id", static_cast<double>(l.id));
+  add_nullable_text(o, "custom_icon", l.has_custom_icon, l.custom_icon);
+  cJSON_AddNumberToObject(o, "sort_order", static_cast<double>(l.sort_order));
+  cJSON_AddStringToObject(o, "created_at", to_iso_datetime(l.created_at).c_str());
+  cJSON_AddStringToObject(o, "updated_at", to_iso_datetime(l.updated_at).c_str());
+  cJSON_AddNullToObject(o, "badge_count");
+  return o;
+}
+
+bool valid_external_url(const std::string &url) {
+  return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
+}
+
+cJSON *external_links_list_locked(int *status) {
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  sqlite3 *db = bam_storage_db();
+  const std::string sql = std::string("SELECT ") + kLinkCols + " FROM external_links ORDER BY sort_order, id;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      ExternalLinkRow l;
+      l.id = sqlite3_column_int64(st, 0);
+      l.name = col_text(st, 1);
+      l.url = col_text(st, 2);
+      l.icon = col_text(st, 3);
+      l.has_custom_icon = col_has(st, 4);
+      l.custom_icon = col_text(st, 4);
+      l.open_in_new_tab = sqlite3_column_int(st, 5) != 0;
+      l.sort_order = sqlite3_column_int64(st, 6);
+      l.created_at = col_text(st, 7);
+      l.updated_at = col_text(st, 8);
+      cJSON_AddItemToArray(arr, link_to_json(l));
+    }
+    sqlite3_finalize(st);
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
+}
+
+cJSON *bam_external_links_list_json(int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  if (bam_storage_db() == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  return external_links_list_locked(status);
+}
+
+cJSON *bam_external_links_get_json(int64_t link_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  ExternalLinkRow l;
+  {
+    DbLock lock;
+    if (!load_link_row_locked(link_id, l)) return status_error(404, "External link not found", status);
+  }
+  cJSON *o = link_to_json(l);
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_external_links_create_json(const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  std::string name, url, icon;
+  bool name_p = false, url_p = false, icon_p = false;
+  bool open_new = false;
+  if (!read_str_field(body, "name", &name, &name_p, nullptr, 50) ||
+      !read_str_field(body, "url", &url, &url_p, nullptr, 500) ||
+      !read_str_field(body, "icon", &icon, &icon_p, nullptr, 50) ||
+      !read_bool_field(body, "open_in_new_tab", &open_new)) {
+    return status_error(422, "Invalid request", status);
+  }
+  if (!name_p || name.empty() || !url_p || url.empty() || !valid_external_url(url)) {
+    return status_error(422, "Invalid request", status);
+  }
+  if (!icon_p) icon = "link";
+  int64_t new_id = 0;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    sqlite3_stmt *st = nullptr;
+    int64_t next_order = 0;
+    if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM external_links;", -1, &st, nullptr) ==
+        SQLITE_OK) {
+      if (sqlite3_step(st) == SQLITE_ROW) next_order = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+    const char *sql =
+        "INSERT INTO external_links (name, url, icon, open_in_new_tab, sort_order, created_at, updated_at) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to create external link", status);
+    }
+    sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, url.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, icon.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 4, open_new ? 1 : 0);
+    sqlite3_bind_int64(st, 5, next_order);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) return status_error(500, "Failed to create external link", status);
+    new_id = sqlite3_last_insert_rowid(db);
+  }
+  return bam_external_links_get_json(new_id, status);
+}
+
+cJSON *bam_external_links_update_json(int64_t link_id, const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  ExternalLinkRow l;
+  {
+    DbLock lock;
+    if (!load_link_row_locked(link_id, l)) return status_error(404, "External link not found", status);
+  }
+  std::string name, url, icon;
+  bool name_p = false, url_p = false, icon_p = false, open_p = false;
+  bool open_new = l.open_in_new_tab;
+  if (!read_str_field(body, "name", &name, &name_p, nullptr, 50) ||
+      !read_str_field(body, "url", &url, &url_p, nullptr, 500) ||
+      !read_str_field(body, "icon", &icon, &icon_p, nullptr, 50) ||
+      !read_bool_field(body, "open_in_new_tab", &open_new, &open_p)) {
+    return status_error(422, "Invalid request", status);
+  }
+  if (name_p) {
+    if (name.empty()) return status_error(422, "Invalid request", status);
+    l.name = name;
+  }
+  if (url_p) {
+    if (url.empty() || !valid_external_url(url)) return status_error(422, "Invalid request", status);
+    l.url = url;
+  }
+  if (icon_p) l.icon = icon;
+  if (open_p) l.open_in_new_tab = open_new;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "UPDATE external_links SET name = ?1, url = ?2, icon = ?3, open_in_new_tab = ?4, "
+        "updated_at = CURRENT_TIMESTAMP WHERE id = ?5;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to update external link", status);
+    }
+    sqlite3_bind_text(st, 1, l.name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, l.url.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, l.icon.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 4, l.open_in_new_tab ? 1 : 0);
+    sqlite3_bind_int64(st, 5, l.id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) return status_error(500, "Failed to update external link", status);
+  }
+  return bam_external_links_get_json(link_id, status);
+}
+
+cJSON *bam_external_links_delete_json(int64_t link_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  std::string name;
+  {
+    DbLock lock;
+    ExternalLinkRow l;
+    if (!load_link_row_locked(link_id, l)) return status_error(404, "External link not found", status);
+    name = l.name;
+    if (!exec_ok(("DELETE FROM external_links WHERE id = " + std::to_string(link_id) + ";").c_str())) {
+      return status_error(500, "Failed to delete external link", status);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) cJSON_AddStringToObject(o, "message", ("External link '" + name + "' deleted").c_str());
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_external_links_reorder_json(const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *ids = field(body, "ids");
+  if (!cJSON_IsArray(ids)) return status_error(422, "Invalid request", status);
+  std::vector<int64_t> order;
+  const cJSON *it = nullptr;
+  cJSON_ArrayForEach(it, ids) {
+    if (!is_json_int(it)) return status_error(422, "Invalid request", status);
+    order.push_back(static_cast<int64_t>(it->valuedouble));
+  }
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE external_links SET sort_order = ?1 WHERE id = ?2;", -1, &st, nullptr) !=
+        SQLITE_OK) {
+      return status_error(500, "Failed to reorder external links", status);
+    }
+    for (size_t i = 0; i < order.size(); i++) {
+      sqlite3_reset(st);
+      sqlite3_bind_int64(st, 1, static_cast<int64_t>(i));
+      sqlite3_bind_int64(st, 2, order[i]);
+      sqlite3_step(st);
+    }
+    sqlite3_finalize(st);
+    return external_links_list_locked(status);
+  }
 }
 
 }  // extern "C"
