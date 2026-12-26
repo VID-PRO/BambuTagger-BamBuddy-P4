@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "bam_archives.h"
+#include "bam_library.h"
 #include "bam_queue.h"
 #include "bam_auth.h"
 #include "bam_auth_internal.h"
@@ -2095,6 +2096,7 @@ void queue_actor_from(const std::string &authorization, const std::string &api_k
   actor->can_archive_read_all = request_caller_can(authorization, api_key, "archives:read_all");
   actor->can_archive_reprint_all = request_caller_can(authorization, api_key, "archives:reprint_all");
   actor->can_archive_reprint_own = request_caller_can(authorization, api_key, "archives:reprint_own");
+  actor->can_library_read_all = request_caller_can(authorization, api_key, "library:read_all");
   actor->can_start_unreviewed = request_caller_can(authorization, api_key, "queue:start_unreviewed");
   actor->can_queue_update_all = request_caller_can(authorization, api_key, "queue:update_all");
   actor->can_clear_plate = request_caller_can(authorization, api_key, "printers:clear_plate");
@@ -2249,6 +2251,212 @@ esp_err_t queue_post_handler(httpd_req_t *req) {
   queue_actor_from_access(req, access, &actor);
   int status = 500;
   cJSON *resp = bam_queue_cancel_json(id, &actor, access.read_all, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+// ---- /api/v1/library/files (Phase 2c: library files core) ------------------
+
+bool library_owned(const cJSON *file, const OwnershipAccess &access) {
+  if (file == nullptr) return false;
+  if (access.read_all) return true;
+  const cJSON *creator = cJSON_GetObjectItemCaseSensitive(file, "created_by_id");
+  return access.user_id > 0 && cJSON_IsNumber(creator) &&
+         static_cast<int64_t>(creator->valuedouble) == access.user_id;
+}
+
+// Media token (?token=) or header ownership gate for library thumbnails.
+bool library_thumbnail_access(httpd_req_t *req, OwnershipAccess *out, esp_err_t *send_err) {
+  if (!bam_auth_auth_enabled()) {
+    *out = OwnershipAccess{};
+    out->read_all = true;
+    return true;
+  }
+  std::string token;
+  if (query_value(req, "token", token) && !token.empty()) {
+    int64_t uid = 0;
+    bool read_all = false;
+    const int rc = bam_auth_media_token_access(token.c_str(), "library:read_all", "library:read_own", &uid, &read_all);
+    if (rc == 0) {
+      *out = OwnershipAccess{};
+      out->read_all = read_all;
+      out->user_id = uid;
+      out->auth_enabled = true;
+      return true;
+    }
+    if (rc == 401) {
+      *send_err = send_error_json(req, 401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token");
+      return false;
+    }
+    *send_err = send_error_json(req, 403, "Missing permission: library:read_own or library:read_all");
+    return false;
+  }
+  return ownership_gate(req, "library:read_all", "library:read_own", out, send_err);
+}
+
+cJSON *library_get_visible(httpd_req_t *req, int64_t id, const OwnershipAccess &access, esp_err_t *send_err) {
+  int status = 500;
+  cJSON *obj = bam_library_file_get_json(id, &status);
+  if (status != 200) {
+    *send_err = send_api_result(req, obj, status, false);
+    return nullptr;
+  }
+  if (!library_owned(obj, access)) {
+    cJSON_Delete(obj);
+    *send_err = send_error_json(req, 404, "File not found");
+    return nullptr;
+  }
+  return obj;
+}
+
+esp_err_t library_files_list_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
+  bool has_folder = false;
+  int64_t folder_id = 0;
+  std::string v;
+  if (query_value(req, "folder_id", v)) {
+    if (!parse_signed_int_query(v, &folder_id)) return send_error_json(req, 422, "Invalid request");
+    has_folder = true;
+  }
+  bool include_root = true, internal_only = false, external_only = false;
+  if (query_value(req, "include_root", v) && !parse_bool_query_value(v, &include_root)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  if (query_value(req, "internal_only", v) && !parse_bool_query_value(v, &internal_only)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  if (query_value(req, "external_only", v) && !parse_bool_query_value(v, &external_only)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  int status = 500;
+  cJSON *resp = bam_library_files_list_json(has_folder, folder_id, include_root, internal_only, external_only,
+                                            access.read_all ? 0 : access.user_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_files_upload_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"library:upload"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  std::string v;
+  if (query_value(req, "folder_id", v)) {
+    int64_t folder_id = 0;
+    if (!parse_positive_id(v, &folder_id)) return send_error_json(req, 422, "Invalid request");
+    return send_error_json(req, 404, "Folder not found");
+  }
+  bool clears_plate = false;
+  if (query_value(req, "clears_plate", v) && !parse_bool_query_value(v, &clears_plate)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+  if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
+    return send_error_json(req, 413, "File too large");
+  }
+  std::string body;
+  if (!read_body_limit(req, kMaxArchiveUploadBytes, body)) return send_error_json(req, 400, "Invalid request body");
+  MultipartFile part;
+  if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part) || !part.found) {
+    return send_error_json(req, 400, "Invalid request body");
+  }
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  const bool auth_enabled = caller.auth_enabled;
+  const bool can_clear = !auth_enabled || request_caller_can(authorization, api_key, "printers:clear_plate");
+  const int64_t created_by = (auth_enabled && caller.has_user) ? caller.user_id : 0;
+  int status = 500;
+  cJSON *resp = bam_library_file_create_from_3mf_json(
+      reinterpret_cast<const uint8_t *>(part.data), part.size, part.filename.c_str(), clears_plate, auth_enabled,
+      can_clear, created_by, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_files_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
+  int64_t id = 0;
+  const bool single = segs.size() == 1 && parse_positive_id(segs[0], &id);
+  const bool download = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "download";
+  const bool thumbnail = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "thumbnail";
+  if (!single && !download && !thumbnail) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (thumbnail) {
+    if (!library_thumbnail_access(req, &access, &send_err)) return send_err;
+  } else {
+    if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
+  }
+  if (single) {
+    cJSON *resp = library_get_visible(req, id, access, &send_err);
+    if (resp == nullptr) return send_err;
+    return send_api_result(req, resp, 200, false);
+  }
+  cJSON *row = library_get_visible(req, id, access, &send_err);
+  if (row == nullptr) return send_err;
+  if (thumbnail) {
+    const cJSON *thumb = cJSON_GetObjectItemCaseSensitive(row, "thumbnail_path");
+    const bool has_thumb = cJSON_IsString(thumb) && thumb->valuestring != nullptr && thumb->valuestring[0] != '\0';
+    cJSON_Delete(row);
+    if (!has_thumb) return send_error_json(req, 404, "Thumbnail not found");
+    std::string bytes, filename, content_type;
+    int status = 500;
+    if (!bam_library_file_read(id, true, &bytes, &filename, &content_type, &status)) {
+      if (status == 503) return send_error_json(req, 503, "Library storage not ready");
+      return send_error_json(req, 404, "Thumbnail not found");
+    }
+    httpd_resp_set_type(req, "image/png");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, must-revalidate");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
+  cJSON_Delete(row);
+  std::string bytes, filename, content_type;
+  int status = 500;
+  if (!bam_library_file_read(id, false, &bytes, &filename, &content_type, &status)) {
+    if (status == 503) return send_error_json(req, 503, "Library storage not ready");
+    return send_error_json(req, 404, "File not found on disk");
+  }
+  std::string safe_name;
+  for (unsigned char c : filename) {
+    if (c >= 0x20 && c != 0x7F && c != '"' && c != '\\') safe_name += static_cast<char>(c);
+  }
+  httpd_resp_set_type(req, "application/octet-stream");
+  char disp[400];
+  snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", safe_name.c_str());
+  httpd_resp_set_hdr(req, "Content-Disposition", disp);
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, bytes.data(), bytes.size());
+}
+
+esp_err_t library_files_put_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  const bool can_clear = !access.auth_enabled ||
+                         request_caller_can(get_header(req, "Authorization"), get_header(req, "X-API-Key"),
+                                            "printers:clear_plate");
+  int status = 500;
+  cJSON *resp = bam_library_file_update_json(id, doc, access.user_id, access.read_all, access.auth_enabled, can_clear,
+                                             &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_files_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_library_file_delete_json(id, access.user_id, access.read_all, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2411,6 +2619,15 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_GET, external_links_get_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_PATCH, external_links_patch_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_DELETE, external_links_delete_handler);
+
+  // Phase 2c: library files core (3MF upload, list/get/PUT/delete, download, thumbnail).
+  register_uri(s_httpd, "/api/v1/library/files", HTTP_GET, library_files_list_handler);
+  register_uri(s_httpd, "/api/v1/library/files/", HTTP_GET, library_files_list_handler);
+  register_uri(s_httpd, "/api/v1/library/files", HTTP_POST, library_files_upload_handler);
+  register_uri(s_httpd, "/api/v1/library/files/", HTTP_POST, library_files_upload_handler);
+  register_uri(s_httpd, "/api/v1/library/files/*", HTTP_GET, library_files_get_handler);
+  register_uri(s_httpd, "/api/v1/library/files/*", HTTP_PUT, library_files_put_handler);
+  register_uri(s_httpd, "/api/v1/library/files/*", HTTP_DELETE, library_files_delete_handler);
 
   // Phase 2c: print queue (list/get/create/patch/delete/cancel/reorder; dispatch deferred).
   register_uri(s_httpd, "/api/v1/queue", HTTP_GET, queue_list_handler);

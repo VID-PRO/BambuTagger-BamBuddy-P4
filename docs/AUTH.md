@@ -423,8 +423,9 @@ not in the public `/api/v1/settings` subset.
   `400 ... not supported yet` / upstream email-required messages; the email-OTP/auto-generated
   password flow is not implemented.
 - `POST /api/v1/users/{id}/items-count`, user notification preferences, finance defaults and
-  per-user cloud/OIDC/TOTP token tables are not present (no library tables yet;
-  `print_archives` since schema v10 and `print_queue` since schema v11 use the ownership gates).
+  per-user cloud/OIDC/TOTP token tables are not present (`print_archives` since schema v10,
+  `print_queue` since v11 and `library_files` since v12 use the ownership gates; library
+  folders/tags/variants tables are not present yet).
 - **Printer/filament scopes are stored, not enforced**: group `restrict_printers`,
   `printer_ids`, `locations`, `restrict_filaments`, `filament_rules` round-trip through the
   API, but there is no printer table yet (non-empty `printer_ids` is rejected as invalid) and

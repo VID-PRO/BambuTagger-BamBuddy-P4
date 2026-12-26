@@ -402,7 +402,7 @@ class QueueTestCase(unittest.TestCase):
         self.assertEqual(self.create({"archive_id": 0})[:2],
                          (400, {"detail": "Either archive_id or library_file_id must be provided"}))
         self.assertEqual(self.create({"library_file_id": 3})[:2],
-                         (400, {"detail": "Library files are not supported yet"}))
+                         (404, {"detail": "Library file not found"}))
         self.assertEqual(self.create({"archive_id": 9999})[:2], (404, {"detail": "Archive not found"}))
         self.assertEqual(self.create({"archive_id": arch_x1c["id"], "printer_id": 9999})[:2],
                          (400, {"detail": "Printer not found"}))

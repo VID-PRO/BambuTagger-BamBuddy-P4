@@ -496,8 +496,39 @@ CREATE TABLE IF NOT EXISTS print_queue (
 );
 CREATE INDEX IF NOT EXISTS ix_print_queue_printer_id ON print_queue (printer_id);
 CREATE INDEX IF NOT EXISTS ix_print_queue_archive_id ON print_queue (archive_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '11')
-  ON CONFLICT(key) DO UPDATE SET value='11';
+-- Phase 2c: library files core (mirrors components/bam_library), schema_version -> '12'
+CREATE TABLE IF NOT EXISTS library_files (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  folder_id INTEGER,
+  project_id INTEGER,
+  is_external BOOLEAN NOT NULL DEFAULT 0,
+  filename VARCHAR(255) NOT NULL,
+  file_path VARCHAR(500) NOT NULL,
+  file_type VARCHAR(10) NOT NULL DEFAULT '3mf',
+  file_size INTEGER NOT NULL DEFAULT 0,
+  file_hash VARCHAR(64),
+  thumbnail_path VARCHAR(500),
+  file_metadata TEXT,
+  print_count INTEGER NOT NULL DEFAULT 0,
+  last_printed_at DATETIME,
+  notes TEXT,
+  clears_plate BOOLEAN NOT NULL DEFAULT 0,
+  external_url VARCHAR(500),
+  photos TEXT,
+  source_type VARCHAR(32),
+  source_url VARCHAR(512),
+  variant_group_id INTEGER,
+  variant_position INTEGER NOT NULL DEFAULT 0,
+  variant_target_model VARCHAR(50),
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  deleted_at DATETIME,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_library_files_deleted_at ON library_files (deleted_at);
+CREATE INDEX IF NOT EXISTS ix_library_files_file_hash ON library_files (file_hash);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '12')
+  ON CONFLICT(key) DO UPDATE SET value='12';
 """
 
 STATE: dict[str, object] = {}
@@ -5902,6 +5933,375 @@ def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, o
     }
 
 
+# ---- Phase 2c: library files core (mirrors components/bam_library) ---------
+
+_LIB_COLUMNS = (
+    "f.id, f.folder_id, f.project_id, f.is_external, f.filename, f.file_path, f.file_type, f.file_size, "
+    "f.file_hash, f.thumbnail_path, f.file_metadata, f.print_count, f.last_printed_at, f.notes, f.clears_plate, "
+    "f.external_url, f.source_url, f.created_by_id, f.deleted_at, f.created_at, f.updated_at"
+)
+_LIB_INVALID_ZIP = (
+    "This .3mf file isn't a valid ZIP container. 3MF files are ZIP archives - either the file is corrupted or "
+    "it's raw gcode renamed to .3mf. Re-export from your slicer using its 'Export Plate Sliced File' action."
+)
+_LIB_RESERVED = {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+                 "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
+
+
+def _lib_valid_filename(name: object) -> tuple[bool, str]:
+    reason = "Filename contains characters not allowed on printer SD cards"
+    if not isinstance(name, str) or not name or len(name) > 255:
+        return False, "Filename is required and must be at most 255 characters"
+    if name in (".", ".."):
+        return False, reason
+    for ch in name:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or ch in '<>:"/\\|?*':
+            return False, reason
+    if name.endswith(".") or name.endswith(" "):
+        return False, reason
+    stem = name.split(".", 1)[0].upper()
+    if stem in _LIB_RESERVED:
+        return False, reason
+    return True, ""
+
+
+def _lib_metadata(meta: dict) -> dict | None:
+    out: dict = {}
+    if meta.get("has_time"):
+        out["print_time_seconds"] = int(meta["print_time_seconds"])
+    if meta.get("has_grams"):
+        out["filament_used_grams"] = float(meta["filament_used_grams"])
+    if meta.get("filament_type"):
+        out["filament_type"] = meta["filament_type"]
+    if meta.get("filament_color"):
+        out["filament_color"] = meta["filament_color"]
+    if meta.get("has_layer"):
+        out["layer_height"] = float(meta["layer_height"])
+    if meta.get("has_nozzle"):
+        out["nozzle_diameter"] = float(meta["nozzle_diameter"])
+    if meta.get("bed_type"):
+        out["bed_type"] = meta["bed_type"]
+    if meta.get("sliced_for_model"):
+        out["sliced_for_model"] = meta["sliced_for_model"]
+    return out or None
+
+
+def _lib_row(con: sqlite3.Connection, file_id: int) -> sqlite3.Row | None:
+    return con.execute(
+        f"SELECT {_LIB_COLUMNS}, u.username AS u_username FROM library_files f "
+        "LEFT JOIN users u ON u.id = f.created_by_id WHERE f.id = ? AND f.deleted_at IS NULL",
+        (file_id,)).fetchone()
+
+
+def _lib_parse_meta(row: sqlite3.Row) -> dict | None:
+    raw = row["file_metadata"]
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _lib_meta_summary(meta: dict | None) -> dict:
+    meta = meta or {}
+    return {
+        "print_name": meta.get("print_name") if isinstance(meta.get("print_name"), str) else None,
+        "print_time_seconds": meta.get("print_time_seconds") if isinstance(meta.get("print_time_seconds"), (int, float))
+        and not isinstance(meta.get("print_time_seconds"), bool) else None,
+        "filament_used_grams": meta.get("filament_used_grams")
+        if isinstance(meta.get("filament_used_grams"), (int, float))
+        and not isinstance(meta.get("filament_used_grams"), bool) else None,
+        "sliced_for_model": meta.get("sliced_for_model")
+        if isinstance(meta.get("sliced_for_model"), str) else None,
+    }
+
+
+def _lib_to_json_full(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    meta = _lib_parse_meta(row)
+    dups = None
+    dup_count = 0
+    if row["file_hash"]:
+        dup_rows = con.execute(
+            "SELECT id, filename, folder_id, created_at FROM library_files WHERE file_hash = ? AND id <> ? "
+            "AND deleted_at IS NULL ORDER BY id", (row["file_hash"], row["id"])).fetchall()
+        dup_count = len(dup_rows)
+        if dup_rows:
+            dups = [{"id": int(d["id"]), "filename": d["filename"],
+                     "folder_id": int(d["folder_id"]) if d["folder_id"] is not None else None,
+                     "folder_name": None, "created_at": _iso(d["created_at"])} for d in dup_rows]
+    out = {
+        "id": int(row["id"]),
+        "folder_id": int(row["folder_id"]) if row["folder_id"] is not None else None,
+        "folder_name": None,
+        "project_id": int(row["project_id"]) if row["project_id"] is not None else None,
+        "project_name": None,
+        "is_external": bool(row["is_external"]),
+        "filename": row["filename"],
+        "file_path": row["file_path"],
+        "file_type": row["file_type"] or "3mf",
+        "file_size": int(row["file_size"]),
+        "file_hash": row["file_hash"],
+        "thumbnail_path": row["thumbnail_path"],
+        "metadata": meta,
+        "print_count": int(row["print_count"]),
+        "last_printed_at": _iso(row["last_printed_at"]),
+        "notes": row["notes"],
+        "external_url": row["external_url"],
+        "clears_plate": bool(row["clears_plate"]),
+        "photos": [],
+        "source_url": None,
+        "duplicates": dups,
+        "duplicate_count": dup_count,
+        "created_by_id": int(row["created_by_id"]) if row["created_by_id"] is not None else None,
+        "created_by_username": row["u_username"],
+        "created_at": _iso(row["created_at"]),
+        "updated_at": _iso(row["updated_at"]),
+    }
+    out.update(_lib_meta_summary(meta))
+    return out
+
+
+def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    meta = _lib_parse_meta(row)
+    dup_count = 0
+    if row["file_hash"]:
+        dup_count = int(con.execute(
+            "SELECT COUNT(*) FROM library_files WHERE file_hash = ? AND id <> ? AND deleted_at IS NULL",
+            (row["file_hash"], row["id"])).fetchone()[0])
+    out = {
+        "id": int(row["id"]),
+        "folder_id": int(row["folder_id"]) if row["folder_id"] is not None else None,
+        "is_external": bool(row["is_external"]),
+        "filename": row["filename"],
+        "file_type": row["file_type"] or "3mf",
+        "file_size": int(row["file_size"]),
+        "thumbnail_path": row["thumbnail_path"],
+        "print_count": int(row["print_count"]),
+        "duplicate_count": dup_count,
+        "created_by_id": int(row["created_by_id"]) if row["created_by_id"] is not None else None,
+        "created_by_username": row["u_username"],
+        "created_at": _iso(row["created_at"]),
+        "fs_modified_at": None,
+    }
+    out.update(_lib_meta_summary(meta))
+    out.update({
+        "tags": [], "variant_group_id": None, "variant_count": 0, "variant_group_name": None,
+        "variant_position": None, "variant_group_editable": None, "variant_elsewhere": False,
+        "folder_name": None, "external_url": row["external_url"], "clears_plate": bool(row["clears_plate"]),
+        "has_notes": bool(row["notes"]), "photo_count": 0,
+    })
+    return out
+
+
+def library_files_list(has_folder: bool, folder_id: int | None, include_root: bool, internal_only: bool,
+                       external_only: bool, owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if internal_only and external_only:
+        return 400, {"detail": "internal_only and external_only are mutually exclusive"}
+    sql = (f"SELECT {_LIB_COLUMNS}, u.username AS u_username FROM library_files f "
+           "LEFT JOIN users u ON u.id = f.created_by_id WHERE f.deleted_at IS NULL")
+    args: list[object] = []
+    if has_folder:
+        sql += " AND f.folder_id = ?"
+        args.append(folder_id)
+    elif include_root:
+        sql += " AND f.folder_id IS NULL"
+    if internal_only:
+        sql += " AND f.is_external = 0"
+    if external_only:
+        sql += " AND 1 = 0"
+    if owner_user_id:
+        sql += " AND f.created_by_id = ?"
+        args.append(owner_user_id)
+    sql += " ORDER BY f.created_at DESC, f.id DESC"
+    con = db_connect()
+    try:
+        rows = con.execute(sql, args).fetchall()
+        return 200, [_lib_to_json_list(con, r) for r in rows]
+    finally:
+        con.close()
+
+
+def library_file_get(file_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _lib_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "File not found"}
+        return 200, _lib_to_json_full(con, row)
+    finally:
+        con.close()
+
+
+def library_file_create(content: bytes, filename: str, clears_plate: bool, auth_enabled: bool,
+                        can_clear_plate: bool, created_by_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    base = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    good, reason = _lib_valid_filename(base)
+    if not good:
+        return 400, {"detail": reason}
+    if not base.lower().endswith(".3mf"):
+        return 400, {"detail": "Only .3mf files are supported yet"}
+    if len(content) < 4 or content[:4] != b"PK\x03\x04":
+        return 400, {"detail": _LIB_INVALID_ZIP}
+    meta = _archive_parse_3mf(content)
+    if meta is None:
+        return 400, {"detail": _LIB_INVALID_ZIP}
+    if clears_plate and auth_enabled and not can_clear_plate:
+        return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
+    metadata = _lib_metadata(meta)
+    meta_text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) if metadata else None
+    suffix = secrets.token_hex(8)
+    rel_file = f"library/library_{suffix}.3mf"
+    thumb = meta.get("thumbnail_png")
+    rel_thumb = f"library/library_{suffix}.png" if thumb else None
+    con = None
+    try:
+        storage = SIM_DATA
+        (storage / "library").mkdir(parents=True, exist_ok=True)
+        (storage / rel_file).write_bytes(content)
+        if thumb:
+            (storage / rel_thumb).write_bytes(thumb)
+        file_hash = hashlib.sha256(content).hexdigest()
+        con = db_connect()
+        dup = con.execute(
+            "SELECT id FROM library_files WHERE file_hash = ? AND deleted_at IS NULL ORDER BY id LIMIT 1",
+            (file_hash,)).fetchone()
+        duplicate_of = int(dup["id"]) if dup is not None else None
+        cur = con.execute(
+            "INSERT INTO library_files (filename, file_path, file_type, file_size, file_hash, thumbnail_path, "
+            "file_metadata, print_count, notes, clears_plate, created_by_id) "
+            "VALUES (?, ?, '3mf', ?, ?, ?, ?, 0, NULL, ?, ?)",
+            (base, rel_file, len(content), file_hash, rel_thumb, meta_text, 1 if clears_plate else 0,
+             created_by_id if created_by_id else None))
+        con.commit()
+        new_id = int(cur.lastrowid)
+        row = _lib_row(con, new_id)
+        return 200, {
+            "id": new_id, "filename": row["filename"], "file_type": "3mf", "file_size": int(row["file_size"]),
+            "thumbnail_path": row["thumbnail_path"], "duplicate_of": duplicate_of,
+            "metadata": _lib_parse_meta(row),
+        }
+    except (OSError, sqlite3.Error):
+        return 500, {"detail": "Upload failed"}
+    finally:
+        if con is not None:
+            con.close()
+
+
+def library_file_update(file_id: int, payload: object, owner_user_id: int | None, can_modify_all: bool,
+                        auth_enabled: bool, can_clear_plate: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        row = _lib_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "File not found"}
+        if not can_modify_all and not (owner_user_id and row["created_by_id"] is not None
+                                       and row["created_by_id"] == owner_user_id):
+            return 403, {"detail": "You can only update your own files"}
+        data = dict(row)
+        if "filename" in payload and payload["filename"] is not None:
+            value = payload["filename"]
+            if not isinstance(value, str) or not value or len(value) > 255:
+                return 422, {"detail": "Invalid request"}
+            good, reason = _lib_valid_filename(value)
+            if not good:
+                return 400, {"detail": reason}
+            data["filename"] = value
+        if "folder_id" in payload and payload["folder_id"] is not None:
+            if not _q_is_int(payload["folder_id"]):
+                return 422, {"detail": "Invalid request"}
+            if int(payload["folder_id"]) != 0:
+                return 404, {"detail": "Folder not found"}
+        if "project_id" in payload and payload["project_id"] is not None:
+            if not _q_is_int(payload["project_id"]):
+                return 422, {"detail": "Invalid request"}
+            if int(payload["project_id"]) != 0:
+                return 404, {"detail": "Project not found"}
+        if "notes" in payload and payload["notes"] is not None:
+            value = payload["notes"]
+            if not isinstance(value, str) or len(value) > 100000:
+                return 422, {"detail": "Invalid request"}
+            data["notes"] = value or None
+        if "external_url" in payload and payload["external_url"] is not None:
+            value = payload["external_url"]
+            if not isinstance(value, str) or len(value) > 500:
+                return 422, {"detail": "Invalid request"}
+            value = value.strip()
+            if value and not (value.lower().startswith("http://") or value.lower().startswith("https://")):
+                return 422, {"detail": "Invalid request"}
+            data["external_url"] = value or None
+        if "clears_plate" in payload and payload["clears_plate"] is not None:
+            if not isinstance(payload["clears_plate"], bool):
+                return 422, {"detail": "Invalid request"}
+            value = payload["clears_plate"]
+            if value and not row["clears_plate"] and auth_enabled and not can_clear_plate:
+                return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
+            data["clears_plate"] = 1 if value else 0
+        con.execute(
+            "UPDATE library_files SET filename = ?, notes = ?, external_url = ?, clears_plate = ?, "
+            "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (data["filename"], data["notes"], data["external_url"], data["clears_plate"], file_id))
+        con.commit()
+        row = _lib_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "File not found"}
+        return 200, _lib_to_json_full(con, row)
+    finally:
+        con.close()
+
+
+def library_file_delete(file_id: int, owner_user_id: int | None, can_modify_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _lib_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "File not found"}
+        if not can_modify_all and not (owner_user_id and row["created_by_id"] is not None
+                                       and row["created_by_id"] == owner_user_id):
+            return 403, {"detail": "You can only delete your own files"}
+        con.execute("UPDATE library_files SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE id = ?", (file_id,))
+        con.commit()
+        return 200, {"status": "success", "message": "File moved to trash", "trashed": True}
+    finally:
+        con.close()
+
+
+def library_file_read(file_id: int, thumbnail: bool = False) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _lib_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "File not found"}
+        rel = row["thumbnail_path"] if thumbnail else row["file_path"]
+        filename = "thumbnail.png" if thumbnail else row["filename"]
+    finally:
+        con.close()
+    if not rel:
+        return 404, {"detail": "Thumbnail not found"}
+    try:
+        data = (SIM_DATA / rel).read_bytes()
+    except OSError:
+        return 404, {"detail": "Thumbnail not found" if thumbnail else "File not found on disk"}
+    return 200, {"bytes": data, "filename": filename,
+                 "content_type": "image/png" if thumbnail else "application/octet-stream"}
+
+
 # ---- Phase 2c: print queue (mirrors components/bam_queue) ------------------
 
 _QUEUE_MODEL_MAP = {
@@ -5925,8 +6325,11 @@ _QUEUE_SELECT = (
     "a.filament_type AS a_filament_type, a.filament_color AS a_filament_color, "
     "a.layer_height AS a_layer_height, a.nozzle_diameter AS a_nozzle_diameter, "
     "a.sliced_for_model AS a_sliced_for_model, a.bed_type AS a_bed_type, "
-    "p.name AS p_name, u.username AS u_username "
+    "p.name AS p_name, u.username AS u_username, "
+    "lf.id AS lf_id, lf.filename AS lf_filename, lf.thumbnail_path AS lf_thumbnail_path, "
+    "lf.file_metadata AS lf_metadata "
     "FROM print_queue q LEFT JOIN print_archives a ON a.id = q.archive_id "
+    "LEFT JOIN library_files lf ON lf.id = q.library_file_id "
     "LEFT JOIN printers p ON p.id = q.printer_id LEFT JOIN users u ON u.id = q.created_by_id"
 )
 
@@ -6108,7 +6511,7 @@ def _queue_row_json(row: sqlite3.Row) -> dict:
         "waiting_reason": nstr("waiting_reason"),
         "gate_failed_models": [],
         "archive_id": int(row["archive_id"]) if row["archive_id"] is not None else None,
-        "library_file_id": None,
+        "library_file_id": int(row["library_file_id"]) if row["library_file_id"] is not None else None,
         "cost_center_id": None,
         "cost_center_name": None,
         "estimated_cost": None,
@@ -6182,6 +6585,35 @@ def _queue_row_json(row: sqlite3.Row) -> dict:
         out["nozzle_diameter"] = float(row["a_nozzle_diameter"]) if row["a_nozzle_diameter"] is not None else None
         out["sliced_for_model"] = row["a_sliced_for_model"] or None
         out["bed_type"] = row["a_bed_type"] or None
+    lf_meta = None
+    if row["library_file_id"] is not None and row["lf_id"] is not None:
+        if row["lf_metadata"]:
+            try:
+                parsed = json.loads(row["lf_metadata"])
+                if isinstance(parsed, dict):
+                    lf_meta = parsed
+            except (json.JSONDecodeError, TypeError):
+                lf_meta = None
+        lpn = lf_meta.get("print_name") if lf_meta else None
+        out["library_file_name"] = lpn if isinstance(lpn, str) and lpn else (row["lf_filename"] or "")
+        out["library_file_thumbnail"] = row["lf_thumbnail_path"]
+    if not live_archive and lf_meta is not None:
+        pt = lf_meta.get("print_time_seconds")
+        fg = lf_meta.get("filament_used_grams")
+        ft = lf_meta.get("filament_type")
+        fc = lf_meta.get("filament_color")
+        lh = lf_meta.get("layer_height")
+        nd = lf_meta.get("nozzle_diameter")
+        sf = lf_meta.get("sliced_for_model")
+        bt = lf_meta.get("bed_type")
+        out["print_time_seconds"] = int(pt) if isinstance(pt, (int, float)) and not isinstance(pt, bool) else None
+        out["filament_used_grams"] = float(fg) if isinstance(fg, (int, float)) and not isinstance(fg, bool) else None
+        out["filament_type"] = ft if isinstance(ft, str) and ft else None
+        out["filament_color"] = fc if isinstance(fc, str) and fc else None
+        out["layer_height"] = float(lh) if isinstance(lh, (int, float)) and not isinstance(lh, bool) else None
+        out["nozzle_diameter"] = nd if isinstance(nd, (int, float)) and not isinstance(nd, bool) else None
+        out["sliced_for_model"] = sf if isinstance(sf, str) and sf else None
+        out["bed_type"] = bt if isinstance(bt, str) and bt else None
     return out
 
 
@@ -6261,10 +6693,14 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
     archive_id = vals["archive_id"] or 0
     if archive_id < 0:
         archive_id = 0
-    if (vals["library_file_id"] or 0) != 0:
-        return 400, {"detail": "Library files are not supported yet"}
-    if archive_id == 0:
+    library_file_id = vals["library_file_id"] or 0
+    if library_file_id < 0:
+        library_file_id = 0
+    if archive_id == 0 and library_file_id == 0:
         return 400, {"detail": "Either archive_id or library_file_id must be provided"}
+    if archive_id != 0:
+        library_file_id = 0
+    use_library = library_file_id != 0
     if vals["project_id"] is not None:
         return 404, {"detail": "Project not found"}
     if vals["batch_id"] is not None:
@@ -6372,27 +6808,61 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
             if row is None:
                 return 400, {"detail": f"No active printers for model: {target_model}"}
             canonical = row["model"] or target_model
-        ar = con.execute(
-            "SELECT created_by_id, deleted_at, sliced_for_model, filament_type, print_time_seconds, filename "
-            "FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
-        if ar is None or ar["deleted_at"] is not None:
-            return 404, {"detail": "Archive not found"}
-        if actor.get("auth_enabled"):
-            owns = _queue_actor_user(actor) > 0 and ar["created_by_id"] is not None \
-                and ar["created_by_id"] == _queue_actor_user(actor)
-            if not actor.get("can_archive_read_all") and not owns:
+        sliced_for = ""
+        filament_csv = ""
+        cached_time = None
+        base_clears = False
+        if use_library:
+            lf = con.execute(
+                "SELECT created_by_id, deleted_at, filename, thumbnail_path, file_metadata, clears_plate "
+                "FROM library_files WHERE id = ?", (library_file_id,)).fetchone()
+            if lf is None or lf["deleted_at"] is not None:
+                return 404, {"detail": "Library file not found"}
+            if actor.get("auth_enabled"):
+                owns = _queue_actor_user(actor) > 0 and lf["created_by_id"] is not None \
+                    and lf["created_by_id"] == _queue_actor_user(actor)
+                if not actor.get("can_library_read_all") and not owns:
+                    return 404, {"detail": "Library file not found"}
+            lf_meta = {}
+            if lf["file_metadata"]:
+                try:
+                    parsed = json.loads(lf["file_metadata"])
+                    if isinstance(parsed, dict):
+                        lf_meta = parsed
+                except (json.JSONDecodeError, TypeError):
+                    lf_meta = {}
+            sliced_for = lf_meta.get("sliced_for_model") if isinstance(lf_meta.get("sliced_for_model"), str) else ""
+            filament_csv = lf_meta.get("filament_type") if isinstance(lf_meta.get("filament_type"), str) else ""
+            pt = lf_meta.get("print_time_seconds")
+            if isinstance(pt, (int, float)) and not isinstance(pt, bool) and pt > 0:
+                cached_time = int(pt)
+            base_clears = bool(lf["clears_plate"])
+        else:
+            ar = con.execute(
+                "SELECT created_by_id, deleted_at, sliced_for_model, filament_type, print_time_seconds, filename "
+                "FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+            if ar is None or ar["deleted_at"] is not None:
                 return 404, {"detail": "Archive not found"}
-            if not (actor.get("can_archive_reprint_all") or (owns and actor.get("can_archive_reprint_own"))):
-                return 403, {"detail": "Permission archives:reprint_own or archives:reprint_all required"}
+            if actor.get("auth_enabled"):
+                owns = _queue_actor_user(actor) > 0 and ar["created_by_id"] is not None \
+                    and ar["created_by_id"] == _queue_actor_user(actor)
+                if not actor.get("can_archive_read_all") and not owns:
+                    return 404, {"detail": "Archive not found"}
+                if not (actor.get("can_archive_reprint_all") or (owns and actor.get("can_archive_reprint_own"))):
+                    return 403, {"detail": "Permission archives:reprint_own or archives:reprint_all required"}
+            sliced_for = ar["sliced_for_model"] or ""
+            filament_csv = ar["filament_type"] or ""
+            cached_time = ar["print_time_seconds"]
         gate_model = canonical or printer_model or ""
-        mismatch = _queue_gcode_mismatch(ar["sliced_for_model"] or "", gate_model)
+        mismatch = _queue_gcode_mismatch(sliced_for, gate_model)
         if mismatch:
             return 400, {"detail": mismatch}
-        if has_clear_plate and clear_plate and actor.get("auth_enabled") and not actor.get("can_clear_plate"):
+        eff_clear = base_clears if (use_library and not has_clear_plate) else clear_plate
+        if eff_clear and not base_clears and actor.get("auth_enabled") and not actor.get("can_clear_plate"):
             return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
         required_types = None
         if canonical:
-            types = {t.strip() for t in (ar["filament_type"] or "").split(",") if t.strip()}
+            types = {t.strip() for t in filament_csv.split(",") if t.strip()}
             types.update(override_types)
             if types:
                 required_types = json.dumps(sorted(types), separators=(",", ":"))
@@ -6413,21 +6883,22 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
         for i in range(quantity):
             cur = con.execute(
                 "INSERT INTO print_queue (printer_id, target_model, target_location, required_filament_types, "
-                "archive_id, position, scheduled_time, manual_start, require_previous_success, auto_off_after, "
-                "skip_filament_check, "
+                "archive_id, library_file_id, position, scheduled_time, manual_start, require_previous_success, "
+                "auto_off_after, skip_filament_check, "
                 "ams_mapping, filament_overrides, plate_id, print_time_seconds, gcode_injection, bed_levelling, "
                 "flow_cali, vibration_cali, layer_inspect, timelapse, use_ams, nozzle_offset_cali, confirm_outcome, "
                 "clears_plate, preheat_override, preheat_chamber_target_override, label, status, created_by_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
-                (printer_id if has_printer else None, canonical or None, target_location, required_types, archive_id,
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                (printer_id if has_printer else None, canonical or None, target_location, required_types,
+                 None if use_library else archive_id, library_file_id if use_library else None,
                  start_position + i, scheduled_time, 1 if manual_start else 0,
                  1 if bools["require_previous_success"] else 0, 1 if bools["auto_off_after"] else 0,
                  1 if bools["skip_filament_check"] else 0, ams_json,
-                 overrides_json, plate_id if plate_id > 0 else None, ar["print_time_seconds"],
+                 overrides_json, plate_id if plate_id > 0 else None, cached_time,
                  1 if bools["gcode_injection"] else 0, tris["bed_levelling"], tris["flow_cali"],
                  1 if bools["vibration_cali"] else 0, 1 if bools["layer_inspect"] else 0,
                  1 if bools["timelapse"] else 0, 1 if bools["use_ams"] else 0, tris["nozzle_offset_cali"],
-                 1 if bools["confirm_outcome"] else 0, 1 if clear_plate else 0, preheat_override,
+                 1 if bools["confirm_outcome"] else 0, 1 if eff_clear else 0, preheat_override,
                  preheat_chamber if preheat_present else None, label, created_by))
             if i == 0:
                 first_id = int(cur.lastrowid)
@@ -6435,6 +6906,27 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
     finally:
         con.close()
     return queue_get(first_id)
+
+
+def _queue_item_sliced_for(con: sqlite3.Connection, row: sqlite3.Row) -> str:
+    """sliced_for_model of the item's archive, or of its library file metadata."""
+    if row["archive_id"] is not None:
+        ar = con.execute("SELECT sliced_for_model, deleted_at FROM print_archives WHERE id = ?",
+                         (row["archive_id"],)).fetchone()
+        if ar is not None and ar["deleted_at"] is None:
+            return ar["sliced_for_model"] or ""
+        return ""
+    if row["library_file_id"] is not None:
+        lf = con.execute("SELECT file_metadata, deleted_at FROM library_files WHERE id = ?",
+                         (row["library_file_id"],)).fetchone()
+        if lf is not None and lf["deleted_at"] is None and lf["file_metadata"]:
+            try:
+                meta = json.loads(lf["file_metadata"])
+            except (json.JSONDecodeError, TypeError):
+                return ""
+            if isinstance(meta, dict) and isinstance(meta.get("sliced_for_model"), str):
+                return meta["sliced_for_model"]
+    return ""
 
 
 def queue_update(item_id: int, payload: object, actor: dict, can_modify_all: bool) -> tuple[int, object]:
@@ -6589,13 +7081,9 @@ def queue_update(item_id: int, payload: object, actor: dict, can_modify_all: boo
             p_row = con.execute("SELECT model FROM printers WHERE id = ?", (printer_val,)).fetchone()
             if p_row is None:
                 return 400, {"detail": "Printer not found"}
-            if row["archive_id"] is not None:
-                ar = con.execute("SELECT sliced_for_model FROM print_archives WHERE id = ?",
-                                 (row["archive_id"],)).fetchone()
-                if ar is not None:
-                    mismatch = _queue_gcode_mismatch(ar["sliced_for_model"] or "", p_row["model"] or "")
-                    if mismatch:
-                        return 400, {"detail": mismatch}
+            mismatch = _queue_gcode_mismatch(_queue_item_sliced_for(con, row), p_row["model"] or "")
+            if mismatch:
+                return 400, {"detail": mismatch}
             data["printer_id"] = printer_val
         elif "printer_id" in payload and payload["printer_id"] is None:
             data["printer_id"] = None
@@ -6610,13 +7098,9 @@ def queue_update(item_id: int, payload: object, actor: dict, can_modify_all: boo
                 if a_row is None:
                     return 400, {"detail": f"No active printers for model: {norm}"}
                 canonical = a_row["model"] or norm
-                if row["archive_id"] is not None:
-                    ar = con.execute("SELECT sliced_for_model FROM print_archives WHERE id = ?",
-                                     (row["archive_id"],)).fetchone()
-                    if ar is not None:
-                        mismatch = _queue_gcode_mismatch(ar["sliced_for_model"] or "", canonical)
-                        if mismatch:
-                            return 400, {"detail": mismatch}
+                mismatch = _queue_gcode_mismatch(_queue_item_sliced_for(con, row), canonical)
+                if mismatch:
+                    return 400, {"detail": mismatch}
                 data["target_model"] = canonical
         elif "target_model" in payload and payload["target_model"] is None:
             data["target_model"] = None
@@ -8400,6 +8884,261 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _library_request(self, path: str, method: str, query: str = "") -> bool:
+        if not (path == "/api/v1/library/files" or path.startswith("/api/v1/library/files/")):
+            return False
+        segs: list[str] = [s for s in path.split("/") if s][4:] if path.startswith("/api/v1/library/files/") else []
+        params: dict[str, str] = {}
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key:
+                params[unquote(key)] = unquote(value)
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def parse_bool(name: str, default: bool) -> bool | None:
+            raw = params.get(name)
+            if raw is None:
+                return default
+            lowered = raw.lower()
+            if lowered in ("true", "1", "yes", "on"):
+                return True
+            if lowered in ("false", "0", "no", "off"):
+                return False
+            return None
+
+        def ownership(all_perm: str, own_perm: str):
+            first = self._authorize((all_perm,))
+            if first["allowed"]:
+                return first["caller"], True
+            if first["status"] != 403:
+                gate_failure(first)
+                return None
+            second = self._authorize((own_perm,))
+            if second["allowed"]:
+                return second["caller"], False
+            if second["status"] != 403:
+                gate_failure(second)
+                return None
+            self._error(403, f"Missing permission: {own_perm} or {all_perm}")
+            return None
+
+        def caller_uid(caller: dict) -> int | None:
+            if caller.get("has_user") and int(caller.get("user_id") or 0) > 0:
+                return int(caller["user_id"])
+            return None
+
+        def visible(file_id: int, caller: dict, read_all: bool):
+            status, body = library_file_get(file_id)
+            if status != 200:
+                self._result(status, body)
+                return None
+            if not read_all and (caller_uid(caller) is None or body.get("created_by_id") != caller_uid(caller)):
+                self._error(404, "File not found")
+                return None
+            return body
+
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        def send_binary(data: bytes, content_type: str, headers: dict[str, str]) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        if method == "GET":
+            if not segs:
+                access = ownership("library:read_all", "library:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                folder_id = None
+                if "folder_id" in params:
+                    raw = params["folder_id"]
+                    if not re.match(r"^-?\d{1,18}$", raw):
+                        self._error(422, "Invalid request")
+                        return True
+                    folder_id = int(raw)
+                include_root = parse_bool("include_root", True)
+                internal_only = parse_bool("internal_only", False)
+                external_only = parse_bool("external_only", False)
+                if include_root is None or internal_only is None or external_only is None:
+                    self._error(422, "Invalid request")
+                    return True
+                owner = None if read_all else caller_uid(caller)
+                self._result(*library_files_list(folder_id is not None, folder_id, include_root, internal_only,
+                                                 external_only, owner))
+                return True
+            file_id = None
+            kind = None
+            if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
+                file_id, kind = int(segs[0]), "get"
+            elif len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] in ("download", "thumbnail"):
+                file_id, kind = int(segs[0]), segs[1]
+            if file_id is None:
+                self._error(404, "Not Found")
+                return True
+            if kind == "thumbnail":
+                con = db_connect()
+                try:
+                    auth_on = _is_auth_enabled(con)
+                finally:
+                    con.close()
+                if not auth_on:
+                    caller, read_all = {"has_user": False, "user_id": 0}, True
+                else:
+                    token = params.get("token", "")
+                    if token:
+                        username = verify_media_token(token)
+                        if not username:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        con = db_connect()
+                        try:
+                            user = _load_user(con, "username", username)
+                        finally:
+                            con.close()
+                        if user is None or not user["is_active"]:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        if _has_permission(user, "library:read_all"):
+                            caller, read_all = {"has_user": True, "user_id": user["id"]}, True
+                        elif _has_permission(user, "library:read_own"):
+                            caller, read_all = {"has_user": True, "user_id": user["id"]}, False
+                        else:
+                            self._error(403, "Missing permission: library:read_own or library:read_all")
+                            return True
+                    else:
+                        access = ownership("library:read_all", "library:read_own")
+                        if access is None:
+                            return True
+                        caller, read_all = access
+            else:
+                access = ownership("library:read_all", "library:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+            body = visible(file_id, caller, read_all)
+            if body is None:
+                return True
+            if kind == "get":
+                self._result(200, body)
+                return True
+            if kind == "thumbnail":
+                if body.get("thumbnail_path") is None:
+                    self._error(404, "Thumbnail not found")
+                    return True
+                status, res = library_file_read(file_id, True)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "Thumbnail not found")
+                    return True
+                send_binary(res["bytes"], "image/png", {"Cache-Control": "no-cache, must-revalidate"})
+                return True
+            status, res = library_file_read(file_id, False)
+            if status != 200:
+                if status == 503:
+                    self._result(status, res)
+                else:
+                    self._error(404, "File not found on disk")
+                return True
+            safe = "".join(ch for ch in res["filename"] if ord(ch) >= 0x20 and ord(ch) != 0x7F and ch not in '"\\')
+            send_binary(res["bytes"], "application/octet-stream", {
+                "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
+            return True
+        if method == "POST":
+            if segs:
+                self._error(404, "Not Found")
+                return True
+            res = self._authorize(("library:upload",))
+            if not res["allowed"]:
+                gate_failure(res)
+                return True
+            caller = res["caller"]
+            if "folder_id" in params:
+                raw = params["folder_id"]
+                if not (raw.isdigit() and int(raw) > 0):
+                    self._error(422, "Invalid request")
+                    return True
+                self._error(404, "Folder not found")
+                return True
+            clears_plate = parse_bool("clears_plate", False)
+            if clears_plate is None:
+                self._error(422, "Invalid request")
+                return True
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0:
+                self._error(400, "Invalid request body")
+                return True
+            if length > _ARCHIVE_MAX_UPLOAD:
+                self._error(413, "File too large")
+                return True
+            raw = self.rfile.read(length)
+            upload = None
+            try:
+                message = email.message_from_bytes(
+                    b"Content-Type: " + self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                    b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                if message.is_multipart():
+                    for part in message.get_payload():
+                        if part.get_param("name", header="content-disposition") == "file":
+                            upload = (part.get_filename(), part.get_payload(decode=True))
+                            break
+            except Exception:
+                upload = None
+            if upload is None or upload[0] is None or upload[1] is None:
+                self._error(400, "Invalid request body")
+                return True
+            auth_on = bool(caller.get("auth_enabled"))
+            can_clear = (not auth_on) or caller_can("printers:clear_plate")
+            self._result(*library_file_create(upload[1], upload[0], bool(clears_plate), auth_on, can_clear,
+                                              caller_uid(caller)))
+            return True
+        if method == "PUT":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            file_id = int(segs[0])
+            access = ownership("library:update_all", "library:update_own")
+            if access is None:
+                return True
+            caller, read_all = access
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return True
+            auth_on = bool(caller.get("auth_enabled"))
+            can_clear = (not auth_on) or caller_can("printers:clear_plate")
+            self._result(*library_file_update(file_id, payload, caller_uid(caller), read_all, auth_on, can_clear))
+            return True
+        if method == "DELETE":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            file_id = int(segs[0])
+            access = ownership("library:delete_all", "library:delete_own")
+            if access is None:
+                return True
+            caller, read_all = access
+            self._result(*library_file_delete(file_id, caller_uid(caller), read_all))
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def _queue_request(self, path: str, method: str, query: str = "") -> bool:
         if not (path == "/api/v1/queue" or path.startswith("/api/v1/queue/")):
             return False
@@ -8454,6 +9193,7 @@ class Handler(BaseHTTPRequestHandler):
                 "can_archive_read_all": caller_can("archives:read_all"),
                 "can_archive_reprint_all": caller_can("archives:reprint_all"),
                 "can_archive_reprint_own": caller_can("archives:reprint_own"),
+                "can_library_read_all": caller_can("library:read_all"),
                 "can_start_unreviewed": caller_can("queue:start_unreviewed"),
                 "can_queue_update_all": caller_can("queue:update_all"),
                 "can_clear_plate": caller_can("printers:clear_plate"),
@@ -8719,6 +9459,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(path, "GET"):
             return
+        if self._library_request(path, "GET", urlparse(self.path).query):
+            return
         if self._queue_request(path, "GET", urlparse(self.path).query):
             return
         if self._archives_request(path, "GET", urlparse(self.path).query):
@@ -8776,6 +9518,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(path, method):
             return
+        if self._library_request(path, method, urlparse(self.path).query):
+            return
         if self._queue_request(path, method, urlparse(self.path).query):
             return
         if self._archives_request(path, method, urlparse(self.path).query):
@@ -8800,6 +9544,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(parsed.path, "DELETE"):
             return
+        if self._library_request(parsed.path, "DELETE", parsed.query):
+            return
         if self._queue_request(parsed.path, "DELETE", parsed.query):
             return
         if self._archives_request(parsed.path, "DELETE", parsed.query):
@@ -8817,6 +9563,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._admin_request(parsed.path, "POST"):
             return
         if self._external_links_request(parsed.path, "POST"):
+            return
+        if self._library_request(parsed.path, "POST", parsed.query):
             return
         if self._queue_request(parsed.path, "POST", parsed.query):
             return

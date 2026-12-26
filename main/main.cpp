@@ -15,6 +15,7 @@
 #include <sys/time.h>
 
 #include "bam_archives.h"
+#include "bam_library.h"
 #include "bam_queue.h"
 #include "bam_auth.h"
 #include "bam_domain.h"
@@ -264,6 +265,8 @@ extern "C" void app_main(void) {
       ESP_LOGW(TAG, "Archive tables unavailable (print archives disabled)");
     } else if (bam_queue_init() != ESP_OK) {
       ESP_LOGW(TAG, "Queue table unavailable (print queue disabled)");
+    } else if (bam_library_init(BAM_SD_DATA_DIR) != ESP_OK) {
+      ESP_LOGW(TAG, "Library tables unavailable (file library disabled)");
     }
   } else {
     ESP_LOGW(TAG, "Continuing without SD card; storage-dependent features are unavailable");

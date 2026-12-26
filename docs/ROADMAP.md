@@ -122,7 +122,7 @@ loads from SD and talks to the ported API; core jobs survive network loss.
         patch/assign/remove, `perform` resets with history + audit log (actor identity), log
         paging/age cleanup/entry delete, summary, print-hours offset
       - schema v9 added (`maintenance_types`, `printer_maintenance`, `maintenance_history`,
-        `maintenance_log_entries`; schema is now v11 / 25 tables after archives + queue), simulator + `tests/test_simulator_maintenance.py`,
+        `maintenance_log_entries`; schema is now v12 / 26 tables after archives + queue + library), simulator + `tests/test_simulator_maintenance.py`,
         preview maintenance line; CSV exports (`/log/export`, `/printers/{id}/log/export`) and admin 2FA reset (`DELETE /auth/2fa/admin/{user_id}`) included; H3C model types deferred
 - [x] **Phase 2c: external sidebar links core** (`/api/v1/external-links` CRUD + `PUT /reorder`,
       permissions `external_links:*`, schema v9 `external_links`/`external_link_badges` (23 tables then),
@@ -150,13 +150,24 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       (GET hides others as 404, PATCH/DELETE/cancel 403 own-only messages); schema v11
       (`print_queue`, 25 tables), simulator + preview `Queue: N (M offen)` +
       `tests/test_simulator_queue.py`; dispatch/start/stop, scheduler, batches, variants,
-      library files, history/todo/bulk/duplicate, queue WS events deferred.
+      history/todo/bulk/duplicate, queue WS events deferred.
+- [x] **Phase 2c: library files core** (`components/bam_library/`, `/api/v1/library/files*`,
+      contract in `docs/LIBRARY.md`): managed 3MF upload (filename validation, metadata +
+      thumbnail extraction via `bam_threemf`, `print_name` stripped, SHA-256 duplicate
+      detection, `clears_plate`), list filters, FileResponse get with duplicates, PUT
+      (`filename`/notes/`external_url`/`clears_plate`; null ignored), soft delete to trash,
+      download, media-token/header thumbnail; ownership `library:read|update|delete_all|own`
+      + `library:upload`, preview `Library: N`; queue `library_file_id` sources (read_all/own
+      gate, G-code gate from metadata, engine-field enrichment, inherited `clears_plate`);
+      schema v12 (`library_files`, 26 tables), simulator + `tests/test_simulator_library.py`;
+      folders/tags/trash restore/non-3MF/variants/slicer tokens deferred.
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
       fingerprints, AMS labels); printer/filament scope enforcement for groups and API keys.
-- [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail) and queue core (schema v11,
-      `docs/ARCHIVES.md`, `docs/QUEUE.md`); remaining: slicer → server upload flow, colors
+- [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library
+      files core (schema v12, `docs/ARCHIVES.md`, `docs/QUEUE.md`, `docs/LIBRARY.md`);
+      remaining: slicer → server upload flow, library folders/tags/trash/variants, colors
       catalog, filament presets, K-profiles, suppliers, spool usage history, queue
       scheduler/dispatch and `target_location` rename rewrite.
 - [x] WebSocket `/api/v1/ws?token=` gate (ws-token verifier + `principal_may_connect`
@@ -199,10 +210,11 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v11 / 25 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v12 / 26 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
-   thumbnail serving, queue create/PATCH/reorder over HTTP, SNTP sync and clock-floor restore.
+   thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash,
+   SNTP sync and clock-floor restore.
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
    `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
    printer/spool inventory flow on the device.

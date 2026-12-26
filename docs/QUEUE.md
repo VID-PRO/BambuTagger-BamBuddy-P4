@@ -3,7 +3,7 @@
 Subset of upstream `models/print_queue.py` + `schemas/print_queue.py` +
 `api/routes/print_queue.py`: queue items created from print archives, filtered listing,
 PATCH for pending items, cancel, delete, favorite-free reordering. Schema **v11** adds
-`print_queue` (25 tables total). Firmware: `components/bam_queue/bam_queue.cpp` + routes in
+`print_queue` (26 tables total with `library_files` added in v12). Firmware: `components/bam_queue/bam_queue.cpp` + routes in
 `main/http_api.cpp`; simulator mirror + `tests/test_simulator_queue.py`.
 
 ## Endpoints
@@ -27,7 +27,8 @@ first, matching upstream); GET hides it as `404`.
 
 | Field | Rules |
 | --- | --- |
-| `archive_id` | required (unless `library_file_id` is sent, which answers `400 Library files are not supported yet`); missing/0 -> `400 Either archive_id or library_file_id must be provided`; soft-deleted or unknown -> `404 Archive not found` |
+| `archive_id` | source archive; required unless `library_file_id` is sent; both missing/0 -> `400 Either archive_id or library_file_id must be provided`; soft-deleted or unknown -> `404 Archive not found`; when both are sent the archive wins (`library_file_id` stays `null`) |
+| `library_file_id` | source library file (see `docs/LIBRARY.md`); active row required (`404 Library file not found`); with auth enabled the caller needs `library:read_all` or ownership (API keys act as their owner) else `404 Library file not found`; no reprint permission needed; G-code gate uses `file_metadata.sliced_for_model`; `required_filament_types`, cached `print_time_seconds` and response engine fields come from the metadata; `clears_plate` inherits the file's flag unless sent explicitly |
 | `printer_id` | optional int; must exist (`400 Printer not found`); `null` = unassigned |
 | `target_model` | optional string <= 50, normalized like upstream (`"Bambu Lab X1 Carbon"` / codes -> `X1C`, `"Bambu Lab ..."` prefix stripped); must match an active printer's `model` case-insensitively (`400 No active printers for model: <normalized>`) and is stored in that printer's spelling; mutually exclusive with `printer_id` (`400 Cannot specify both printer_id and target_model`) |
 | `target_location` | optional string <= 100 |
@@ -85,7 +86,7 @@ upstream PATCH).
 ## Response shape (`PrintQueueItemResponse`-compatible subset)
 
 `id, printer_id, target_model, target_location, required_filament_types, filament_overrides,
-waiting_reason (null), gate_failed_models ([]), archive_id, library_file_id (null),
+waiting_reason (null), gate_failed_models ([]), archive_id, library_file_id,
 cost_center_id/cost_center_name/estimated_cost (null), position, scheduled_time,
 require_previous_success, auto_off_after, manual_start, filament_short (false),
 skip_filament_check, ams_mapping, plate_id, bed_levelling, flow_cali, vibration_cali,
@@ -112,12 +113,12 @@ to its queue rows via the `print_queue.archive_id` foreign key.
 - **Dispatch/scheduler deferred**: `POST /queue/{id}/start`, `/start-now`, `/stop`,
   `/printer/{id}/resume`, `/model/{model}/resume`; no MQTT/FTPS upload, no print start, no
   status transitions beyond cancel, no `waiting_reason`/`filament_short` scheduler flags.
-- **Batches/variants/library files/todo/history**: batches (`POST /batches*`, `batch_id`
-  rejected as `404 Batch not found`), cross-model `variants`, `/queue/todo`, `/queue/history`
-  (+ clear), `/queue/duplicate`, `/queue/bulk`, library-file queue sources (`library_file_id`
-  -> `400 Library files are not supported yet`) and `cleanup_library_after_dispatch` are
-  deferred; `batch_*`, `variants`, `library_file_*`, `cost_center_*`, `estimated_cost` stay
-  `null`/empty.
+- **Batches/variants/todo/history**: batches (`POST /batches*`, `batch_id` rejected as `404
+  Batch not found`), cross-model `variants`, `/queue/todo`, `/queue/history` (+ clear),
+  `/queue/duplicate`, `/queue/bulk` and `cleanup_library_after_dispatch` are deferred;
+  `batch_*`, `variants`, `cost_center_*`, `estimated_cost` stay `null`/empty. Library-file
+  queue sources (`library_file_id`) exist since the library-files slice (`docs/LIBRARY.md`);
+  `library_file_name`/`library_file_thumbnail` and metadata engine fields are filled for them.
 - **Review-required setting**: upstream gates `manual_start` per caller permissions
   (`queue:start_unreviewed`/`queue:update_all`), no global setting; mirrored.
 - **No print defaults from settings**: absent print options default to `auto`/`true`/`false`

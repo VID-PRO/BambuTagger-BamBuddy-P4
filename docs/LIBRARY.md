@@ -1,0 +1,116 @@
+# Phase 2c - Library files (core)
+
+Subset of upstream `models/library.py` + `schemas/library.py` + `api/routes/library.py`: managed
+3MF uploads with metadata/thumbnail extraction, list/get/update/soft-delete, download,
+thumbnail, plus queue sources (`library_file_id`). Schema **v12** adds `library_files`
+(26 tables total). Firmware: `components/bam_library/bam_library.cpp` (reuses
+`bam_threemf.cpp` from `components/bam_archives`) + routes in `main/http_api.cpp`; uploaded
+files live under `/sdcard/bambuddy/library/library_<16 hex>.3mf` (+ `.png` thumbnail).
+Simulator mirror + `tests/test_simulator_library.py`.
+
+## Endpoints
+
+| Method | Path | Permission | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/library/files` (and `/`) | `library:read_all` or `library:read_own` | Own-only callers see rows with `created_by_id ==` their user id. Ordered `created_at DESC, id DESC`. `?folder_id=` int; no folder filter + `include_root=true` (default) returns root files (`folder_id IS NULL`); `include_root=false` returns all files; `internal_only` / `external_only` booleans (`internal_only and external_only are mutually exclusive` -> 400; this slice has only internal files, so `external_only=true` -> `[]`) |
+| `POST` | `/api/v1/library/files` (and `/`) | `library:upload` | `multipart/form-data` part `file`; `?clears_plate=` bool (requires `printers:clear_plate` when true); `?folder_id=` positive int -> `404 Folder not found` (folders deferred); body limit 16 MiB (`413 File too large`); returns `FileUploadResponse` |
+| `GET` | `/api/v1/library/files/{id}` | `library:read_all` / `library:read_own` | Invisible or missing rows -> `404 File not found` |
+| `PUT` | `/api/v1/library/files/{id}` | `library:update_all` / `library:update_own` | JSON object <= 16 KiB. Missing/invisible row -> `404 File not found`; own-only mismatch -> `403 You can only update your own files` |
+| `DELETE` | `/api/v1/library/files/{id}` | `library:delete_all` / `library:delete_own` | Soft delete to trash (`deleted_at`; bytes/thumbnail stay on disk until a future trash sweep). Own-only mismatch -> `403 You can only delete your own files`. Returns `{"status": "success", "message": "File moved to trash", "trashed": true}` |
+| `GET` | `/api/v1/library/files/{id}/download` | `library:read_all` / `library:read_own` | Raw bytes, `Content-Type: application/octet-stream`, `Content-Disposition: attachment; filename="<name>"`. DB row missing/invisible -> `404 File not found`; bytes missing on disk -> `404 File not found on disk` |
+| `GET` | `/api/v1/library/files/{id}/thumbnail` | media token (`?token=`) or header ownership | Auth disabled: anonymous allowed. Auth enabled with `?token=`: media token resolved to an active local user holding `library:read_all` (all) or `library:read_own` (owner check); invalid/expired/API-key-minted/deactivated -> `401 Valid media token required. Obtain one from POST /api/v1/auth/media-token`; neither permission -> `403 Missing permission: library:read_own or library:read_all`. No token: regular header ownership gate. `image/png`, `Cache-Control: no-cache, must-revalidate`; no thumbnail path -> `404 Thumbnail not found`; invisible row -> `404 File not found` |
+
+API-key scopes: `library:read*` -> `can_read_status`; `library:upload`, `library:update_*`,
+`library:delete_*` -> `can_manage_library` (both `_all` and `_own` names map to the same flag,
+so keys with the flag get all rows). `created_by_id` = caller user id (JWT, or API-key owner
+id; legacy ownerless keys / auth off -> `null`).
+
+## Upload validation and metadata
+
+1. Filename (`FileUploadResponse.filename` keeps the original name, path components stripped):
+   basename only; non-empty, <= 255 chars; no control chars, no `< > : " / \ | ? *`, no trailing
+   dot/space, DOS reserved stems (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`) rejected ->
+   `400 Filename contains characters not allowed on printer SD cards` (or `Filename is required
+   and must be at most 255 characters`).
+2. Only `.3mf` (case-insensitive) is accepted in this slice -> other extensions answer
+   `400 Only .3mf files are supported yet` (upstream supports gcode/STL/images/PDF with
+   dedicated parsers, deferred).
+3. `.3mf` content must start with `PK\x03\x04` and parse as a readable ZIP (same parser as
+   archives; see `docs/ARCHIVES.md`), else `400 This .3mf file isn't a valid ZIP container. 3MF
+   files are ZIP archives - either the file is corrupted or it's raw gcode renamed to .3mf.
+   Re-export from your slicer using its 'Export Plate Sliced File' action.`
+4. `file_metadata` JSON stores the extracted 3MF fields minus the title/print_name (upstream
+   `_without_print_name` on import): `print_time_seconds`, `filament_used_grams`,
+   `filament_type`, `filament_color`, `layer_height`, `nozzle_diameter`, `bed_type`,
+   `sliced_for_model` (only present keys; `null` metadata when nothing extracted). Because
+   `print_name` is stripped, `FileResponse.print_name` / list `print_name` are `null` and
+   metadata-derived fields come from `metadata`.
+5. Thumbnail from `Metadata/plate_1.png` / `Metadata/thumbnail.png` (PNG only) stored next to
+   the upload as `library/library_<hex>.png` (`thumbnail_path` null when absent).
+6. Duplicate detection: SHA-256 `file_hash`; `duplicate_of` = id of the oldest active file with
+   the same hash (or `null`); list/detail `duplicate_count` / `duplicates` ignore trashed rows.
+
+## PUT body (FileUpdate subset)
+
+Absent fields stay unchanged; `null` is ignored (`IgnoresNullForRequiredColumns`-style; clearing
+is done with `""` / `0` / `false`):
+
+| Field | Rules |
+| --- | --- |
+| `filename` | string 1..255, same filename validation (`400` reason on invalid characters); DB name only, stored bytes keep their `library_...` path |
+| `folder_id` | int; `0` clears the folder (already `null` here); any other id -> `404 Folder not found` (folders deferred) |
+| `project_id` | int; `0` clears; any other id -> `404 Project not found` |
+| `notes` | string <= 100000; `""` -> `null` |
+| `external_url` | string <= 500, trimmed; `""` -> `null`; otherwise must start `http://` or `https://` (case-insensitive) else `422 Invalid request` |
+| `clears_plate` | bool; switching `false -> true` requires `printers:clear_plate` (`403 Setting clears_plate requires printers:clear_plate`) |
+
+Validation errors: `422 Invalid request` (wrong type/range), malformed JSON `400 Invalid JSON
+body`, non-object JSON `422 Invalid request`, body > 16 KiB `400 Invalid request body`.
+
+## Response shapes
+
+`FileUploadResponse`: `id, filename, file_type ("3mf"), file_size, thumbnail_path,
+duplicate_of, metadata`.
+
+`FileResponse` (`GET /files/{id}`, `PUT`): `id, folder_id, folder_name (null), project_id,
+project_name (null), is_external (false), filename, file_path (relative
+`library/library_<hex>.3mf`), file_type, file_size, file_hash, thumbnail_path, metadata,
+print_count (0), last_printed_at (null), notes, external_url, clears_plate, photos ([]),
+source_url (null), duplicates (array of `{id, filename, folder_id, folder_name, created_at}` or
+null), duplicate_count, created_by_id, created_by_username, created_at, updated_at (ISO
+`YYYY-MM-DDTHH:MM:SS`), print_name (null), print_time_seconds, filament_used_grams,
+sliced_for_model`.
+
+`FileListResponse` (`GET /files`): `id, folder_id, is_external, filename, file_type,
+file_size, thumbnail_path, print_count, duplicate_count, created_by_id, created_by_username,
+created_at, fs_modified_at (null), print_name, print_time_seconds, filament_used_grams,
+sliced_for_model, tags ([]), variant_group_id (null), variant_count (0), variant_group_name
+(null), variant_position (null), variant_group_editable (null), variant_elsewhere (false),
+folder_name (null), external_url, clears_plate, has_notes, photo_count (0)`.
+
+## Queue integration (`library_file_id`)
+
+`POST /api/v1/queue` accepts `library_file_id` as the source instead of `archive_id` (both
+sent: the archive wins and `library_file_id` stays `null`). Gates: `queue:create`; file must be
+active (`404 Library file not found`); with auth enabled the caller needs `library:read_all` or
+own the file (`404 Library file not found` otherwise; API keys act as their owner for
+`created_by_id`). No reprint permission is required for library sources. The cross-model G-code
+gate uses `file_metadata.sliced_for_model`; `required_filament_types` (model-targeted jobs)
+uses `file_metadata.filament_type` + override types; `print_time_seconds` cache and response
+engine fields (`print_time_seconds`, `filament_used_grams`, `filament_type`, `filament_color`,
+`layer_height`, `nozzle_diameter`, `sliced_for_model`, `bed_type`) come from the metadata;
+`library_file_name` = `file_metadata.print_name` else `filename`, `library_file_thumbnail` =
+`thumbnail_path`; `clears_plate` inherits the library file's flag unless the request sends an
+explicit value (turning it on for a file that does not clear needs `printers:clear_plate`).
+Existing queue rows keep their `library_file_id` after the file is trashed (trash only hides
+the file from library listings).
+
+## Deferred
+
+Folders (`/library/folders*`, external folders, scanning), tags (`/library/tags*`),
+trash list/restore/purge/sweeper endpoints, non-3MF file types (`.gcode`, `.gcode.3mf`, STL,
+images, PDF), `POST /files/extract-zip|combine|add-to-queue|move|bulk-delete`,
+`GET /files/{id}/plates|plate-thumbnail|filament-requirements|gcode`, slicer download tokens
+(`/files/{id}/slicer-token`, `/dl/{token}/{filename}`), photos, variant groups, browser
+preview thumbnails, library file stdout printing, `/library/stats`. `folder_id`, `project_id`,
+`source_*`, `variant_*`, `photos`, `last_printed_at` stay `null`/`[]`/0 until those slices.

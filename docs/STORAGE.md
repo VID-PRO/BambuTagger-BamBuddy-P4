@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v11, 25 tables, upstream-compatible; see
+Schema created on first open (schema v12, 26 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -243,10 +243,24 @@ CREATE TABLE IF NOT EXISTS print_queue (
 );
 CREATE INDEX IF NOT EXISTS ix_print_queue_printer_id ON print_queue (printer_id);
 CREATE INDEX IF NOT EXISTS ix_print_queue_archive_id ON print_queue (archive_id);
+
+-- Phase 2c: library files core, schema_version -> '12'
+CREATE TABLE IF NOT EXISTS library_files (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, folder_id INTEGER, project_id INTEGER, is_external BOOLEAN NOT NULL DEFAULT 0,
+  filename VARCHAR(255) NOT NULL, file_path VARCHAR(500) NOT NULL, file_type VARCHAR(10) NOT NULL DEFAULT '3mf',
+  file_size INTEGER NOT NULL DEFAULT 0, file_hash VARCHAR(64), thumbnail_path VARCHAR(500), file_metadata TEXT,
+  print_count INTEGER NOT NULL DEFAULT 0, last_printed_at DATETIME, notes TEXT, clears_plate BOOLEAN NOT NULL DEFAULT 0,
+  external_url VARCHAR(500), photos TEXT, source_type VARCHAR(32), source_url VARCHAR(512), variant_group_id INTEGER,
+  variant_position INTEGER NOT NULL DEFAULT 0, variant_target_model VARCHAR(50),
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, deleted_at DATETIME,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_library_files_deleted_at ON library_files (deleted_at);
+CREATE INDEX IF NOT EXISTS ix_library_files_file_hash ON library_files (file_hash);
 ```
 
-The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/library/project/queue-batch
-relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `filaments` rows
+The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch/
+library-folder relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `filaments` rows
 are standalone (no filament-preset links yet); `spool_assignment` holds one spool per
 `(printer_id, ams_id, tray_id)` slot; `printer_locations` only adds styled entries for the
 free-text `printers.location` values (ungrouped printers keep `location = NULL`). `secret` in

@@ -119,8 +119,8 @@ class AuthFlowTests(SimAuthTestCase):
         self.assertEqual(names, ["Administrators", "Operators", "Viewers"])
         self.assertEqual(admin_group["is_system"], 1)
         self.assertGreater(len(sim.json.loads(admin_group["permissions"])), 100)
-        self.assertEqual(version, "11")
-        self.assertEqual(tables, 25)
+        self.assertEqual(version, "12")
+        self.assertEqual(tables, 26)
 
     def test_setup_validation(self) -> None:
         status, body = sim.auth_setup({"auth_enabled": True})

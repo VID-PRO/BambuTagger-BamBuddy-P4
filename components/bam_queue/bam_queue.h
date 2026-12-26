@@ -23,6 +23,7 @@ typedef struct {
   bool can_archive_read_all;
   bool can_archive_reprint_all;
   bool can_archive_reprint_own;
+  bool can_library_read_all;
   bool can_start_unreviewed;
   bool can_queue_update_all;
   bool can_clear_plate;
