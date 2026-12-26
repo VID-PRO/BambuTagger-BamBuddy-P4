@@ -268,8 +268,19 @@ bool create_auth_schema_locked() {
       "expires_at DATETIME);",
       "CREATE INDEX IF NOT EXISTS ix_api_keys_user_id ON api_keys (user_id);",
 
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '3') "
-      "ON CONFLICT(key) DO UPDATE SET value='3';",
+      "CREATE TABLE IF NOT EXISTS user_totp ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+      "user_id INTEGER NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE, "
+      "secret VARCHAR(64) NOT NULL, "
+      "is_enabled BOOLEAN DEFAULT 0, "
+      "backup_codes_json TEXT, "
+      "last_totp_counter INTEGER, "
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+      "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+      "CREATE UNIQUE INDEX IF NOT EXISTS ix_user_totp_user_id ON user_totp (user_id);",
+
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '4') "
+      "ON CONFLICT(key) DO UPDATE SET value='4';",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return false;
@@ -645,13 +656,56 @@ cJSON *bam_auth_login_json(const cJSON *request, const char *client_ip, int *sta
     return error_body(401, "Incorrect username or password", status, www_auth, true);
   }
 
+  // TOTP 2FA check (mirrors upstream /auth/login: rate-limit buckets for the
+  // password step are cleared first, then a pre-auth token is issued instead
+  // of an access token when the user has a confirmed authenticator).
+  bool totp_required = false;
   int expire_minutes = kAccessTokenMinutes;
   {
     DbLock lock;
     clear_rate_limit_events_locked(user_bucket, "login_attempt");
     clear_rate_limit_events_locked(ip_bucket, "login_ip");
-    expire_minutes = session_max_minutes_locked();
+    totp_required = totp_enabled_for_user_locked(user.id);
+    if (!totp_required) expire_minutes = session_max_minutes_locked();
     touch_clock_locked();
+  }
+  if (totp_required) {
+    std::string pre_token;
+    {
+      DbLock lock;
+      sqlite3 *db = bam_storage_db();
+      if (db == nullptr) return error_body(503, kStorageNotReadyDetail, status, www_auth, false);
+      exec_sql_locked(
+          "DELETE FROM auth_ephemeral_tokens WHERE token_type='pre_auth' AND expires_at < datetime('now');");
+      pre_token = random_token_urlsafe(32);
+      const std::string expires = format_sqlite_datetime_utc(now_utc() + 300);
+      sqlite3_stmt *st = nullptr;
+      const char *sql =
+          "INSERT INTO auth_ephemeral_tokens (token, token_type, username, challenge_id, expires_at, created_at) "
+          "VALUES (?1, 'pre_auth', ?2, NULL, ?3, CURRENT_TIMESTAMP);";
+      bool ok = false;
+      if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, pre_token.c_str(), static_cast<int>(pre_token.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, user.username.c_str(), static_cast<int>(user.username.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 3, expires.c_str(), static_cast<int>(expires.size()), SQLITE_TRANSIENT);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+        sqlite3_finalize(st);
+      }
+      if (!ok) return error_body(500, "Could not create access token", status, www_auth, false);
+    }
+    ESP_LOGI(kTag, "Login for '%s' requires 2FA (pre-auth token issued)", user.username.c_str());
+    cJSON *obj = cJSON_CreateObject();
+    if (obj == nullptr) return nullptr;
+    cJSON_AddNullToObject(obj, "access_token");
+    cJSON_AddStringToObject(obj, "token_type", "bearer");
+    cJSON_AddNullToObject(obj, "user");
+    cJSON_AddBoolToObject(obj, "requires_2fa", true);
+    cJSON_AddStringToObject(obj, "pre_auth_token", pre_token.c_str());
+    cJSON *methods = cJSON_AddArrayToObject(obj, "two_fa_methods");
+    cJSON_AddItemToArray(methods, cJSON_CreateString("totp"));
+    cJSON_AddItemToArray(methods, cJSON_CreateString("backup"));
+    if (status != nullptr) *status = 200;
+    return obj;
   }
   const int64_t now = now_utc();
   const std::string token = jwt_create(user.username, now, expire_minutes, random_hex(16));

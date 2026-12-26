@@ -38,6 +38,24 @@ cJSON *bam_auth_setup_json(const cJSON *request, int *status);
 // POST /api/v1/auth/login. `client_ip` is used for the per-IP rate-limit bucket.
 cJSON *bam_auth_login_json(const cJSON *request, const char *client_ip, int *status, bool *www_auth);
 
+// Same as bam_auth_login_json, but when the account has TOTP enabled it binds
+// the pre-auth token to a fresh challenge id and returns it in `challenge_out`
+// (caller sends `Set-Cookie: 2fa_challenge=<value>; HttpOnly; Path=/api/v1/auth/2fa;
+// Max-Age=300; SameSite=Lax`). Pass challenge_out=NULL for no cookie binding.
+cJSON *bam_auth_login_2fa_json(const cJSON *request, const char *client_ip, int *status, bool *www_auth,
+                               char *challenge_out, size_t challenge_len);
+
+// ---- /api/v1/auth/2fa/* (TOTP subset, Phase 1d; JWT required) --------------
+cJSON *bam_auth_2fa_status_json(const char *authorization, int *status, bool *www_auth);
+cJSON *bam_auth_2fa_totp_setup_json(const char *authorization, const cJSON *body, int *status, bool *www_auth);
+cJSON *bam_auth_2fa_totp_enable_json(const char *authorization, const cJSON *body, int *status, bool *www_auth);
+cJSON *bam_auth_2fa_totp_disable_json(const char *authorization, const cJSON *body, int *status, bool *www_auth);
+cJSON *bam_auth_2fa_totp_regenerate_json(const char *authorization, const cJSON *body, int *status, bool *www_auth);
+// POST /api/v1/auth/2fa/verify: exchanges a pre-auth token + TOTP/backup code
+// for a full access token. `challenge_cookie` is the value of the 2fa_challenge
+// cookie (empty when absent).
+cJSON *bam_auth_2fa_verify_json(const cJSON *body, const char *challenge_cookie, int *status, bool *www_auth);
+
 // GET /api/v1/auth/me. `authorization` is the raw header value ("Bearer ..."),
 // `x_api_key` the optional X-API-Key header.
 cJSON *bam_auth_me_json(const char *authorization, const char *x_api_key, int *status, bool *www_auth);

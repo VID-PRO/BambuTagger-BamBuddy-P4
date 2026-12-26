@@ -51,8 +51,8 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v3, 10 tables, upstream-compatible; see
-`components/bam_storage` and `components/bam_auth`):
+Schema created on first open (schema v5, 14 tables, upstream-compatible; see
+`components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
 -- Phase 1a: settings + internal metadata
@@ -104,7 +104,50 @@ CREATE TABLE IF NOT EXISTS api_keys (
   enabled BOOLEAN DEFAULT 1, last_used DATETIME,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP, expires_at DATETIME
 );
+
+-- Phase 1d: TOTP 2FA, schema_version -> '4'
+CREATE TABLE IF NOT EXISTS user_totp (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+  secret VARCHAR(64) NOT NULL, is_enabled BOOLEAN DEFAULT 0, backup_codes_json TEXT,
+  last_totp_counter INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Phase 2a: domain tables (subset of upstream printer/location/spool models), schema_version -> '5'
+CREATE TABLE IF NOT EXISTS printers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL, serial_number VARCHAR(50) NOT NULL UNIQUE,
+  ip_address VARCHAR(253) NOT NULL, access_code VARCHAR(20) NOT NULL, model VARCHAR(50), location VARCHAR(100),
+  nozzle_count INTEGER DEFAULT 1, is_active BOOLEAN DEFAULT 1, auto_archive BOOLEAN DEFAULT 1,
+  print_hours_offset REAL DEFAULT 0, wear_cost_per_hour REAL, dispatch_priority INTEGER,
+  runtime_seconds INTEGER DEFAULT 0, print_count INTEGER DEFAULT 0, filament_grams_total REAL DEFAULT 0,
+  external_camera_url VARCHAR(500), external_camera_type VARCHAR(20), external_camera_enabled BOOLEAN DEFAULT 0,
+  external_camera_snapshot_url VARCHAR(500), camera_rotation INTEGER DEFAULT 0, camera_light_auto BOOLEAN DEFAULT 0,
+  plate_detection_enabled BOOLEAN DEFAULT 0, plate_capacity INTEGER, plates_remaining INTEGER,
+  plate_changer_show_count BOOLEAN DEFAULT 1, require_plate_clear BOOLEAN,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS locations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL UNIQUE, name_key VARCHAR(255) NOT NULL UNIQUE,
+  identifier VARCHAR(100), created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS spool (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, material VARCHAR(50) NOT NULL, subtype VARCHAR(50), color_name VARCHAR(100),
+  rgba VARCHAR(8), extra_colors VARCHAR(255), effect_type VARCHAR(20), brand VARCHAR(100),
+  label_weight INTEGER DEFAULT 1000, core_weight INTEGER DEFAULT 250, core_weight_catalog_id INTEGER,
+  weight_used REAL DEFAULT 0, weight_used_baseline REAL DEFAULT 0, weight_locked BOOLEAN DEFAULT 0,
+  last_scale_weight INTEGER, last_weighed_at DATETIME, slicer_filament VARCHAR(50), slicer_filament_name VARCHAR(100),
+  nozzle_temp_min INTEGER, nozzle_temp_max INTEGER, note VARCHAR(500), added_full BOOLEAN, category VARCHAR(50),
+  low_stock_threshold_pct INTEGER, material_number VARCHAR(64), cost_per_kg REAL, storage_location VARCHAR(255),
+  location_id INTEGER REFERENCES locations (id) ON DELETE SET NULL, last_used DATETIME, last_dried_at DATETIME,
+  last_dried_temp INTEGER, last_dried_hours REAL, encode_time DATETIME, tag_uid VARCHAR(32), tray_uuid VARCHAR(32),
+  data_origin VARCHAR(20), tag_type VARCHAR(20), archived_at DATETIME,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 ```
+
+The Phase-2a tables are a **subset** of the upstream SQLAlchemy models (no MQTT/queue/archive
+relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `secret` in
+`user_totp` is stored as plain base32 today (MFA encryption key deferred); backup codes are
+stored as passlib hashes in `backup_codes_json`.
 
 Upstream system groups (**Administrators**, **Operators**, **Viewers**) are seeded from
 `components/bam_auth/default_groups.json`; the permission catalog/categories and the API-key

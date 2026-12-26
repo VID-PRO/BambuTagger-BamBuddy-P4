@@ -148,19 +148,19 @@
       <span>⚠</span>
       <div>
         <strong>Simulation, kein echtes Gerät:</strong> Diese Seite läuft auf dem PC und bildet den
-        Phase-1c-HTTP-Server der ESP32-P4-Firmware nach (<code>/api/health</code>,
-        <code>/api/v1/settings</code> aus SQLite, Auth-Kern und Admin-APIs unter <code>/api/v1/*</code>,
-        SPA-Hosting). Die echte Bambuddy-Web-UI (React-SPA vom Upstream) wird später von der
+        Phase-1d/2-HTTP-Server der ESP32-P4-Firmware nach (<code>/api/health</code>,
+        <code>/api/v1/settings</code> aus SQLite, Auth-Kern inkl. TOTP-2FA, Admin-APIs und
+        Domain-APIs unter <code>/api/v1/*</code>, SPA-Hosting). Die echte Bambuddy-Web-UI (React-SPA vom Upstream) wird später von der
         SD-Karte unter <code>/sdcard/bambuddy/static</code> ausgeliefert und hier nicht dargestellt.
       </div>
     </div>
 
     <section class="hero">
       <div>
-        <h2>Systemstatus <span class="accent">· Phase 1c</span></h2>
-        <p>Simulierter Zugriff auf den P4-Server über Port 8080: Boot-Skelett mit NVS, microSD,
-           SQLite-Datenbank (Schema v3), 100-Mbit-Ethernet, Settings-API, Auth-Kern (PBKDF2/JWT)
-           sowie API-Keys, Benutzer- und Gruppenverwaltung mit Permission-Gate. Kein Flashen erforderlich.</p>
+        <h2>Systemstatus <span class="accent">· Phase 1d/2</span></h2>
+        <p>Simulierter Zugriff auf den P4-Server über Port 8080: microSD, SQLite (Schema v5),
+           100-Mbit-Ethernet, Settings-API, Auth-Kern mit TOTP-2FA, API-Keys/Benutzer/Gruppen
+           sowie Drucker- und Spool-Inventar-API. Kein Flashen erforderlich.</p>
       </div>
       <div class="scan-line">
         <button class="btn primary" id="btn-refresh" type="button">Health abrufen</button>
@@ -196,8 +196,9 @@
           <dt>Medium</dt><dd>SDMMC 4-bit · GPIO 39–44 · Power 45</dd>
         </dl>
         <p class="note">SQLite-VFS auf SD (<code>DELETE</code>-Journal, <code>synchronous=FULL</code>,
-          1 MiB PSRAM-Page-Cache, Schema v3). Settings, Benutzer, Gruppen, API-Keys und widerrufene
-          Tokens liegen in Upstream-kompatiblen Tabellen (siehe <code>docs/STORAGE.md</code>).</p>
+          1 MiB PSRAM-Page-Cache, Schema v5). Settings, Benutzer, Gruppen, API-Keys, TOTP-Secrets,
+          Drucker, Lagerorte und Spulen liegen in Upstream-kompatiblen Tabellen
+          (siehe <code>docs/STORAGE.md</code>).</p>
       </div>
 
       <div class="card">
@@ -226,13 +227,14 @@
           <dl class="kv">
             <dt>Auth aktiv</dt><dd id="auth-enabled" class="mono">–</dd>
             <dt>Setup nötig</dt><dd id="auth-requires" class="mono">–</dd>
-            <dt>Endpunkte</dt><dd class="mono small">POST /api/v1/auth/setup · /login · /logout · /disable<br>GET /api/v1/auth/status · /me</dd>
+            <dt>Endpunkte</dt><dd class="mono small">POST /api/v1/auth/setup · /login · /logout · /disable<br>GET /api/v1/auth/status · /me<br>POST /api/v1/auth/2fa/totp/setup · enable · disable · regenerate-backup-codes<br>POST /api/v1/auth/2fa/verify</dd>
             <dt>Verfahren</dt><dd class="small">PBKDF2-SHA256 (29000 Runden, passlib-Format) · HS256-JWT (24 h,
               <code>jti</code>-Widerruf) · Login-Ratelimit (10/Benutzer, 20/IP pro 15 min) · Clock-Floor auf SD</dd>
           </dl>
-          <p class="note">API-Keys (<code>bb_…</code>), Benutzer- und Gruppenverwaltung sind ab Phase 1c
-            aktiv (Admin-Login Demo: <code>admin</code> / <code>Admin123!</code>). 2FA, Passwort-Reset
-            und E-Mail-Flows folgen in Phase 1d.</p>
+          <p class="note">API-Keys, Benutzer- und Gruppenverwaltung sowie TOTP-2FA (Authenticator-App,
+            10 Backup-Codes, <code>2fa_challenge</code>-Cookie + Pre-Auth-Token) sind aktiv.
+            E-Mail-OTP, Passwort-Reset und OIDC folgen später. Admin-Login Demo:
+            <code>admin</code> / <code>Admin123!</code>.</p>
         </div>
         <div>
           <div class="scan-line" style="margin-top: 0;">
@@ -279,6 +281,31 @@
         Admin-Rolle. Der volle API-Key wird nur einmal bei der Erstellung angezeigt.</p>
     </div>
 
+    <div class="card" style="margin-top: 14px;">
+      <div class="card-head">
+        <div><div class="eyebrow">Phase 2 · Domain</div><h3>Drucker &amp; Spool-Inventar</h3></div>
+        <span class="pill" id="domain-pill"><span class="dot"></span> Login erforderlich</span>
+      </div>
+      <div class="grid" style="gap: 14px;">
+        <div>
+          <div class="eyebrow" style="margin-bottom: 6px;">Drucker <span class="muted" id="printers-count"></span></div>
+          <ul class="tree" id="printers-list"><li><span class="path muted">GET /api/v1/printers</span></li></ul>
+        </div>
+        <div>
+          <div class="eyebrow" style="margin-bottom: 6px;">Lagerorte <span class="muted" id="locations-count"></span></div>
+          <ul class="tree" id="locations-list"><li><span class="path muted">GET /api/v1/inventory/locations</span></li></ul>
+        </div>
+        <div>
+          <div class="eyebrow" style="margin-bottom: 6px;">Spulen <span class="muted" id="spools-count"></span></div>
+          <ul class="tree" id="spools-list"><li><span class="path muted">GET /api/v1/inventory/spools</span></li></ul>
+        </div>
+      </div>
+      <p class="note">Phase-2-Teilmenge: Drucker-CRUD (<code>/api/v1/printers</code>, ohne MQTT-Verbindungstest),
+        Lagerorte (<code>/api/v1/inventory/locations</code>, Umbenennen kaskadiert auf Spulen) und Spulen
+        (<code>/api/v1/inventory/spools</code>, inkl. automatischem <code>storage_location</code>-Abgleich).
+        Live-Telemetrie (MQTT/FTPS), Archive/3MF, Queue und WebSocket-Updates folgen in Phase 2b.</p>
+    </div>
+
     <div class="grid two" style="margin-top: 14px;">
       <div class="card">
         <div class="card-head">
@@ -322,14 +349,16 @@
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1a:</strong> SQLite auf SD, Settings-API (<code>/api/v1/settings</code>), statische SPA-Auslieferung von <code>/sdcard/bambuddy/static</code> inkl. Platzhalter-Seite.</span></div>
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1b:</strong> Auth-Kern: Setup/Login/Logout/Me/Disable, PBKDF2-SHA256 (passlib-kompatibel), HS256-JWT mit <code>jti</code>-Widerruf, Login-Ratelimit, Clock-Floor + SNTP.</span></div>
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1c:</strong> API-Keys (CRUD, <code>bb_…</code>, Prefix-Lookup, Scopes, <code>X-API-Key</code>), Benutzer-/Gruppenverwaltung, Permission-Gate für Settings, Schema v3.</span></div>
-        <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 1d:</strong> 2FA, Passwort-Reset/E-Mail, WS-/Media-Tokens, weitere <code>/api/v1</code>-Routen, ESP32-C5 Wi-Fi 6 via ESP-Hosted.</span></div>
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1d:</strong> TOTP-2FA: Setup/Enable/Disable/Backup-Codes, Login-Challenge mit <code>2fa_challenge</code>-Cookie, <code>/auth/2fa/verify</code>, Replay-Schutz, Schema v4.</span></div>
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2a:</strong> Drucker-CRUD, Lagerorte, Spulen-Inventar (Schema v5, Teilmengen der Upstream-Modelle, Permission-Gate).</span></div>
+        <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 2b:</strong> MQTT/FTPS-Druckeranbindung, 3MF-Archive, Queue, WebSocket-Updates, E-Mail-2FA/Passwort-Reset/OIDC, ESP32-C5 Wi-Fi 6 via ESP-Hosted.</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 2:</strong> Drucker, MQTT/FTPS, Inventar/Spulen, Archive/3MF, WebSocket-Updates.</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Upstream-Sync:</strong> <code>python scripts/import_upstream.py report --ref main</code> → Änderungen gezielt auf den P4-Port abbilden.</span></div>
       </div>
     </div>
 
     <footer>
-      <span class="footer-brand"><img src="/assets/klein.png" class="footer-logo" alt="BambuTagger">BambuTagger-BamBuddy-P4 · Host-Simulation der Phase-1c-Web-UI</span>
+      <span class="footer-brand"><img src="/assets/klein.png" class="footer-logo" alt="BambuTagger">BambuTagger-BamBuddy-P4 · Host-Simulation der Phase-1d/2-Web-UI</span>
       <span><a href="https://github.com/VID-PRO/BambuTagger-BamBuddy-P4" target="_blank" rel="noreferrer">GitHub-Repository</a></span>
     </footer>
   </div>
@@ -383,6 +412,53 @@
       $('groups-list').innerHTML = '<li><span class="path muted">GET /api/v1/groups</span></li>';
       $('keys-list').innerHTML = '<li><span class="path muted">GET /api/v1/api-keys</span></li>';
       setPill($('admin-pill'), false, 'Login erforderlich');
+      $('printers-count').textContent = '';
+      $('locations-count').textContent = '';
+      $('spools-count').textContent = '';
+      $('printers-list').innerHTML = '<li><span class="path muted">GET /api/v1/printers</span></li>';
+      $('locations-list').innerHTML = '<li><span class="path muted">GET /api/v1/inventory/locations</span></li>';
+      $('spools-list').innerHTML = '<li><span class="path muted">GET /api/v1/inventory/spools</span></li>';
+      setPill($('domain-pill'), false, 'Login erforderlich');
+    }
+
+    async function loadDomainData() {
+      if (!authToken) return;
+      try {
+        const [printers, locations, spools] = await Promise.all([
+          authCall('GET', '/api/v1/printers', undefined, authToken),
+          authCall('GET', '/api/v1/inventory/locations', undefined, authToken),
+          authCall('GET', '/api/v1/inventory/spools', undefined, authToken),
+        ]);
+        if (Array.isArray(printers.body)) {
+          $('printers-count').textContent = `(${printers.body.length})`;
+          const ul = $('printers-list');
+          ul.innerHTML = '';
+          if (!printers.body.length) ul.appendChild(listRow('Noch keine Drucker', ''));
+          printers.body.forEach((p) => ul.appendChild(listRow(
+            `${p.name} · ${p.ip_address}`,
+            `${p.model || 'Modell ?'}${p.location ? ' · ' + p.location : ''}${p.is_active ? '' : ' · inaktiv'}`)));
+        }
+        if (Array.isArray(locations.body)) {
+          $('locations-count').textContent = `(${locations.body.length})`;
+          const ul = $('locations-list');
+          ul.innerHTML = '';
+          if (!locations.body.length) ul.appendChild(listRow('Noch keine Lagerorte', ''));
+          locations.body.forEach((l) => ul.appendChild(listRow(l.name, `${l.spool_count} Spulen`)));
+        }
+        if (Array.isArray(spools.body)) {
+          $('spools-count').textContent = `(${spools.body.length})`;
+          const ul = $('spools-list');
+          ul.innerHTML = '';
+          if (!spools.body.length) ul.appendChild(listRow('Noch keine Spulen', ''));
+          spools.body.forEach((s) => ul.appendChild(listRow(
+            `${s.material}${s.color_name ? ' · ' + s.color_name : ''}${s.brand ? ' · ' + s.brand : ''}`,
+            `${s.weight_used}/${s.label_weight} g${s.storage_location ? ' · ' + s.storage_location : ''}`)));
+        }
+        const ok = printers.status === 200 && locations.status === 200 && spools.status === 200;
+        setPill($('domain-pill'), ok, ok ? 'geladen · Phase 2a' : `HTTP ${printers.status}/${locations.status}/${spools.status}`);
+      } catch (err) {
+        setPill($('domain-pill'), false, 'Fehler');
+      }
     }
 
     function listRow(left, right) {
@@ -444,6 +520,7 @@
       } catch (err) {
         setPill($('admin-pill'), false, 'Fehler');
       }
+      await loadDomainData();
     }
 
     async function createDemoKey() {

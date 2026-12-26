@@ -4,6 +4,7 @@ idf_component_register(
     REQUIRES
         bam_storage
         bam_auth
+        bam_domain
         esp_http_server
         esp_eth
         esp_netif

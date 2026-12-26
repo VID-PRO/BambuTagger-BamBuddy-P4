@@ -170,6 +170,81 @@ Protected routes so far:
   `permissions.py` + `core/auth.py` and embedded into the firmware (`EMBED_TXTFILES`); the
   simulator reads the same file.
 
+## Phase 1d: TOTP two-factor authentication
+
+TOTP (RFC 6238, SHA-1, 30 s steps, 6 digits, ±1 step window — the `pyotp.TOTP`
+defaults) with backup codes and the pre-auth login challenge. Code:
+`components/bam_auth/bam_auth_totp.cpp` + `bam_auth.cpp` login branch; tables
+`user_totp` (schema v4). All management routes require a **JWT** (API-key bearers are rejected
+with `401 Could not validate credentials`).
+
+| Method | Path | Body | Result |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/auth/2fa/status` | – | `{"totp_enabled": bool, "email_otp_enabled": false, "backup_codes_remaining": int}` |
+| `POST` | `/api/v1/auth/2fa/totp/setup` | `{}` or `{"code": "<current 6-digit code>"}` when replacing an active authenticator | `{"secret": "<base32>", "qr_code_b64": "", "issuer": "Bambuddy", "otpauth_uri": "otpauth://totp/..."}` (pending, not yet enabled) |
+| `POST` | `/api/v1/auth/2fa/totp/enable` | `{"code": "123456"}` | `{"message": "TOTP enabled successfully. Store your backup codes in a safe place.", "backup_codes": [10 × 8 chars]}` |
+| `POST` | `/api/v1/auth/2fa/totp/disable` | `{"code": "<TOTP or backup code>"}` | `{"message": "TOTP disabled"}` |
+| `POST` | `/api/v1/auth/2fa/totp/regenerate-backup-codes` | `{"code": "<TOTP or backup code>"}` | `{"backup_codes": [10 × 8 chars], "message": "Backup codes regenerated. Store them safely — they will not be shown again."}` |
+| `POST` | `/api/v1/auth/2fa/verify` | `{"pre_auth_token": "...", "code": "123456", "method": "totp"|"email"|"backup"}` + `Cookie: 2fa_challenge=...` | `{"access_token": "...", "token_type": "bearer", "user": UserResponse}` |
+
+### Setup / enable / disable / regenerate
+
+- Setup requires auth to be enabled (`400 Authentication is not enabled`). A new 20-byte random
+  secret (32 base32 chars) is generated and stored as a **pending** record. If an active
+  authenticator already exists, the current TOTP code is required in the body
+  (`400 Current TOTP code required to replace an active authenticator`) and the accepted counter
+  is kept, mirroring upstream M-R7-A.
+- Enable checks the code (`422 TOTP code must be exactly 6 digits` for bad format,
+  `400 Invalid TOTP code`, `400 TOTP code already used` for a replayed step), sets
+  `is_enabled=1`, generates **10 backup codes** (8 uppercase alphanumeric chars each), returns
+  them once and stores only passlib `pbkdf2_sha256` hashes in `backup_codes_json`.
+- Disable and regenerate accept a valid TOTP code (replay-checked) or any backup code
+  (`400 TOTP is not enabled`, `400 Invalid code` / `Invalid TOTP or backup code`).
+- **Replay protection:** `user_totp.last_totp_counter` stores the last accepted 30 s step; a
+  code is only accepted when its counter is strictly greater (`400 TOTP code already used`).
+- **Rate limit:** failed 2fa attempts share the `2fa_attempt` bucket per username (5 failures /
+  15 min → `429 Too many failed attempts. Please try again later.`) for setup-replacement,
+  enable, disable, regenerate and verify; a successful step clears the bucket.
+
+### Login challenge and `/auth/2fa/verify`
+
+- `POST /api/v1/auth/login` with a TOTP-enabled account (password still verified first, login
+  failure buckets cleared) returns
+  `{"access_token": null, "token_type": "bearer", "user": null, "requires_2fa": true,
+  "pre_auth_token": "<43-char token>", "two_fa_methods": ["totp", "backup"]}` and sets
+  `Set-Cookie: 2fa_challenge=<random>; HttpOnly; Path=/api/v1/auth/2fa; Max-Age=300; SameSite=Lax`.
+- The pre-auth token is stored in `auth_ephemeral_tokens` (`token_type='pre_auth'`, username,
+  `challenge_id`, `expires_at = now + 300 s`) and is single-use.
+- `/auth/2fa/verify` validates the body (`code` is trimmed/uppercased; must match
+  `^[A-Za-z0-9]{6,8}$` → else `422 Code must be 6-8 alphanumeric characters`), then peeks the
+  pre-auth token and enforces the `2fa_challenge` cookie when the stored token is bound to one
+  (`401 Invalid or expired pre-auth token`). Order of checks mirrors upstream: rate limit →
+  user active (`401 User not found or inactive`) → method:
+  - `totp`: enabled check (`400 TOTP is not enabled for this user`), code match
+    (`401 Invalid TOTP code`), replay guard (`400 TOTP code already used`; the counter is
+    persisted before the token is consumed), then the pre-auth token is consumed atomically.
+  - `backup`: enabled check, constant-iteration hash check (`401 Invalid backup code`),
+    consume the pre-auth token first, then remove the matched code.
+  - `email`: not implemented; answers like upstream when no OTP exists
+    (`401 No valid OTP code found. Request a new one.`).
+- On success the `2fa_attempt` bucket is cleared and a normal HS256 access token + `UserResponse`
+  are returned.
+
+### Deviations / deferred TOTP parts
+
+- **QR PNG:** the P4 firmware has no QR encoder; `qr_code_b64` is an empty string and the
+  provisioning URI is returned as an extra field `otpauth_uri` (the simulator behaves the same).
+  A client/companion can render the QR from `otpauth_uri` or the user can type `secret` manually.
+- **Email OTP / OIDC / LDAP / WebAuthn** are not implemented; `email_otp_enabled` is always
+  `false` and `/auth/2fa/verify` with `method=email` answers as above.
+- `/auth/2fa/admin/{user_id}` (admin reset with re-auth), `/auth/2fa/email/*`, `/auth/oidc/*`
+  are not ported.
+- `user_totp.secret` is stored as plain base32 (no `MFA_ENCRYPTION_KEY`; at-rest encryption is
+  a future hardening item, see STORAGE.md). Backup codes are hashed like passwords.
+- The simulator runs `init_db()` with the same schema and identical TOTP/cookie logic
+  (`tests/test_simulator_twofa.py` pins RFC 6238 vectors, the replay guard, backup-code
+  consumption, cookie binding and the verify rate limit).
+
 ## Password hashing
 
 - **passlib `pbkdf2_sha256` format**, verified against passlib 1.7.4:
@@ -253,8 +328,15 @@ loss. To keep JWTs, `password_changed_at` and rate limits consistent:
   can_manage_maintenance, can_manage_archives, can_manage_projects, can_access_cloud,
   can_update_energy_cost, can_send_notifications, printer_ids, enabled, last_used, created_at,
   expires_at`
-- `auth_ephemeral_tokens` — revoked `jti` rows now; pre-auth/websocket/media/OTP tokens later
-- `auth_rate_limit_events` — `username, event_type, occurred_at` (login + password-change buckets)
+- `user_totp` — `id, user_id (UNIQUE), secret, is_enabled, backup_codes_json,
+  last_totp_counter, created_at, updated_at` (schema v4; TOTP 2FA, see the TOTP section)
+- `auth_ephemeral_tokens` — revoked `jti` rows and single-use `pre_auth` challenge rows
+  (`challenge_id`, 5-minute expiry); pre-auth/websocket/media/OTP tokens later
+- `auth_rate_limit_events` — `username, event_type, occurred_at` (login, password-change and
+  `2fa_attempt` buckets)
+
+Phase 2a adds the domain tables (`printers`, `locations`, `spool`) and bumps the schema to v5 —
+see [DOMAIN.md](DOMAIN.md) and `docs/STORAGE.md` (14 tables in total).
 
 Auth state flags (`auth_enabled`, `setup_completed`, `session_max_hours`,
 `local_login_enabled`, `advanced_auth_enabled`) are stored in the existing `settings` table,
@@ -263,10 +345,9 @@ schema is 10 tables in total (3 base + 7 auth/admin).
 
 ## Not ported yet / known deviations
 
-- **2FA** (TOTP/backup codes/email OTP), forgot/reset-password, SMTP, LDAP/OIDC,
-  `/auth/ws-token`, `/auth/media-token`, long-lived camera-stream tokens and the remaining auth
-  sub-routes are deferred to Phase 1d/2. `login` therefore always returns
-  `requires_2fa: false`.
+- **Email OTP**, forgot/reset-password, SMTP, LDAP/OIDC, `/auth/ws-token`, `/auth/media-token`,
+  long-lived camera-stream tokens and the remaining auth sub-routes are deferred to later
+  phases (`login` reports `requires_2fa: true` only for TOTP; see the TOTP section above).
 - `advanced_auth_enabled=true` is rejected by user creation/update/e-mail removal with
   `400 ... not supported yet` / upstream email-required messages; the email-OTP/auto-generated
   password flow is not implemented.

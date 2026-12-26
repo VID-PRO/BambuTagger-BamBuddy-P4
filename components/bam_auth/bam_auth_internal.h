@@ -286,6 +286,122 @@ inline std::string random_token_urlsafe(size_t bytes) {
   return b64_encode(buf.data(), buf.size(), true, false);
 }
 
+// ---- TOTP helpers (RFC 6238, mirrors pyotp.TOTP defaults: SHA-1, 30 s, 6 digits) ----
+
+inline constexpr char kBase32Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+inline std::string base32_encode(const unsigned char *data, size_t len) {
+  std::string out;
+  out.reserve((len * 8 + 4) / 5);
+  uint32_t acc = 0;
+  int bits = 0;
+  for (size_t i = 0; i < len; i++) {
+    acc = (acc << 8) | data[i];
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += kBase32Alphabet[(acc >> bits) & 0x1F];
+    }
+  }
+  if (bits > 0) out += kBase32Alphabet[(acc << (5 - bits)) & 0x1F];
+  return out;
+}
+
+inline int base32_value(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a';
+  if (c >= '2' && c <= '7') return c - '2' + 26;
+  return -1;
+}
+
+inline bool base32_decode(const std::string &in, std::string &out) {
+  out.clear();
+  uint32_t acc = 0;
+  int bits = 0;
+  for (char c : in) {
+    if (c == '=' || c == ' ' || c == '-') continue;
+    const int v = base32_value(c);
+    if (v < 0) return false;
+    acc = (acc << 5) | static_cast<uint32_t>(v);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out += static_cast<char>((acc >> bits) & 0xFF);
+    }
+  }
+  return !out.empty();
+}
+
+inline bool hmac_sha1(const std::string &key, const std::string &msg, unsigned char out[20]) {
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+  if (info == nullptr) return false;
+  return mbedtls_md_hmac(info, reinterpret_cast<const unsigned char *>(key.data()), key.size(),
+                         reinterpret_cast<const unsigned char *>(msg.data()), msg.size(), out) == 0;
+}
+
+inline int totp_code_for_counter(const std::string &secret_b32, int64_t counter) {
+  std::string key;
+  if (counter < 0 || !base32_decode(secret_b32, key) || key.empty()) return -1;
+  std::string msg;
+  msg.resize(8);
+  const uint64_t c = static_cast<uint64_t>(counter);
+  for (int i = 7; i >= 0; i--) msg[7 - i] = static_cast<char>((c >> (i * 8)) & 0xFF);
+  unsigned char mac[20];
+  if (!hmac_sha1(key, msg, mac)) return -1;
+  const int offset = mac[19] & 0x0F;
+  const uint32_t bin = (static_cast<uint32_t>(mac[offset] & 0x7F) << 24) |
+                       (static_cast<uint32_t>(mac[offset + 1]) << 16) |
+                       (static_cast<uint32_t>(mac[offset + 2]) << 8) | static_cast<uint32_t>(mac[offset + 3]);
+  return static_cast<int>(bin % 1000000u);
+}
+
+// Returns the matched 30 s time-step counter within +-1 step of `now`, or -1.
+inline int64_t totp_match_counter(const std::string &secret_b32, const std::string &code, int64_t now) {
+  if (code.size() != 6) return -1;
+  for (char c : code) {
+    if (c < '0' || c > '9') return -1;
+  }
+  const int64_t step = now / 30;
+  const int deltas[] = {0, -1, 1};
+  for (int d : deltas) {
+    const int64_t counter = step + d;
+    if (counter < 0) continue;
+    const int value = totp_code_for_counter(secret_b32, counter);
+    if (value < 0) continue;
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%06d", value);
+    if (code == buf) return counter;
+  }
+  return -1;
+}
+
+inline std::string totp_generate_secret() {
+  unsigned char buf[20];
+  esp_fill_random(buf, sizeof(buf));
+  return base32_encode(buf, sizeof(buf));
+}
+
+// Parses the "2fa_challenge" cookie value from a raw Cookie header.
+inline std::string cookie_value(const char *cookie_header, const char *name) {
+  if (cookie_header == nullptr || name == nullptr) return "";
+  const std::string header(cookie_header);
+  const std::string needle = std::string(name) + "=";
+  size_t pos = 0;
+  while (pos < header.size()) {
+    size_t end = header.find(';', pos);
+    if (end == std::string::npos) end = header.size();
+    size_t start = pos;
+    while (start < end && (header[start] == ' ' || header[start] == '\t')) start++;
+    if (end - start >= needle.size() && header.compare(start, needle.size(), needle) == 0) {
+      std::string value = header.substr(start + needle.size(), end - start - needle.size());
+      while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
+      return value;
+    }
+    pos = end + 1;
+  }
+  return "";
+}
+
 // ---- JWT (HS256, PyJWT-compatible claims: sub, exp, jti, iat) ----------------
 
 struct JwtClaims {
@@ -459,6 +575,19 @@ inline bool setting_set_locked(const char *key, const std::string &value) {
 inline bool is_auth_enabled_locked() { return setting_bool_locked("auth_enabled", false); }
 inline bool is_setup_completed_locked() { return setting_bool_locked("setup_completed", false); }
 inline bool advanced_auth_enabled_locked() { return setting_bool_locked("advanced_auth_enabled", false); }
+
+// Whether the user has confirmed (enabled) TOTP 2FA.
+inline bool totp_enabled_for_user_locked(int64_t user_id) {
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return false;
+  sqlite3_stmt *st = nullptr;
+  const char *sql = "SELECT 1 FROM user_totp WHERE user_id = ?1 AND is_enabled = 1 LIMIT 1;";
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_int64(st, 1, user_id);
+  const bool enabled = sqlite3_step(st) == SQLITE_ROW;
+  sqlite3_finalize(st);
+  return enabled;
+}
 
 inline bool meta_get_locked(const char *key, std::string &out) {
   sqlite3 *db = bam_storage_db();

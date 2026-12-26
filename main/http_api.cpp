@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "bam_auth.h"
+#include "bam_auth_internal.h"
+#include "bam_domain.h"
 #include "bam_storage.h"
 #include "board_config.h"
 #include "cJSON.h"
@@ -299,10 +301,94 @@ esp_err_t auth_login_post_handler(httpd_req_t *req) {
   if (doc == nullptr) return send_error_json(req, 400, "Invalid JSON body");
   int status = 500;
   bool www_auth = false;
+  char challenge[96] = "";
   const std::string ip = peer_ip(req);
-  cJSON *resp = bam_auth_login_json(doc, ip.c_str(), &status, &www_auth);
+  cJSON *resp = bam_auth_login_2fa_json(doc, ip.c_str(), &status, &www_auth, challenge, sizeof(challenge));
   cJSON_Delete(doc);
-  return send_auth_result(req, resp, status, www_auth);
+  if (www_auth) httpd_resp_set_hdr(req, "WWW-Authenticate", "Bearer");
+  if (challenge[0] != '\0') {
+    char cookie[192];
+    snprintf(cookie, sizeof(cookie),
+             "2fa_challenge=%s; HttpOnly; Path=/api/v1/auth/2fa; Max-Age=300; SameSite=Lax", challenge);
+    httpd_resp_set_hdr(req, "Set-Cookie", cookie);
+  }
+  return send_json_obj(req, resp, status);
+}
+
+// ---- /api/v1/auth/2fa/* (TOTP subset, Phase 1d) ----------------------------
+
+esp_err_t auth_2fa_status_get_handler(httpd_req_t *req) {
+  int status = 500;
+  bool www = false;
+  const std::string auth = get_header(req, "Authorization");
+  cJSON *resp = bam_auth_2fa_status_json(auth.c_str(), &status, &www);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_2fa_totp_setup_post_handler(httpd_req_t *req) {
+  const std::string auth = get_header(req, "Authorization");
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (req->content_len == 0) {
+    doc = cJSON_CreateObject();
+    if (doc == nullptr) return send_error_json(req, 500, "out of memory");
+  } else if (!read_json_object(req, &doc, &send_err)) {
+    return send_err;
+  }
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_2fa_totp_setup_json(auth.c_str(), doc, &status, &www);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_2fa_totp_enable_post_handler(httpd_req_t *req) {
+  const std::string auth = get_header(req, "Authorization");
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_2fa_totp_enable_json(auth.c_str(), doc, &status, &www);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_2fa_totp_disable_post_handler(httpd_req_t *req) {
+  const std::string auth = get_header(req, "Authorization");
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_2fa_totp_disable_json(auth.c_str(), doc, &status, &www);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_2fa_totp_regenerate_post_handler(httpd_req_t *req) {
+  const std::string auth = get_header(req, "Authorization");
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_2fa_totp_regenerate_json(auth.c_str(), doc, &status, &www);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_2fa_verify_post_handler(httpd_req_t *req) {
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  const std::string cookie_header = get_header(req, "Cookie");
+  const std::string challenge = bamauth::cookie_value(cookie_header.c_str(), "2fa_challenge");
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_2fa_verify_json(doc, challenge.c_str(), &status, &www);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www);
 }
 
 esp_err_t auth_me_get_handler(httpd_req_t *req) {
@@ -723,6 +809,210 @@ esp_err_t groups_add_member_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- /api/v1/printers (Phase 2) --------------------------------------------
+
+bool printer_id_from_request(httpd_req_t *req, int64_t *id, esp_err_t *send_err) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/printers");
+  if (segs.size() == 1 && parse_positive_id(segs[0], id)) return true;
+  *send_err = send_error_json(req, 404, "Not Found");
+  return false;
+}
+
+bool caller_sees_printer_secrets(const bam_auth_caller_t &caller) {
+  return !caller.auth_enabled || caller.is_admin || caller.via_jwt;
+}
+
+esp_err_t printers_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:read"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printers_list_json(caller_sees_printer_secrets(caller), &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t printers_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printers_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t printers_get_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!printer_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"printers:read"};
+  bam_auth_caller_t caller = {};
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printers_get_json(id, caller_sees_printer_secrets(caller), &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t printers_patch_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!printer_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"printers:update"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printers_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t printers_delete_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!printer_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"printers:delete"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printers_delete_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+// ---- /api/v1/inventory (Phase 2: locations + spools) -----------------------
+
+bool inventory_id_from_request(httpd_req_t *req, const char *prefix, int64_t *id, esp_err_t *send_err) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), prefix);
+  if (segs.size() == 1 && parse_positive_id(segs[0], id)) return true;
+  *send_err = send_error_json(req, 404, "Not Found");
+  return false;
+}
+
+bool query_flag(httpd_req_t *req, const char *name) {
+  const std::string raw = request_path(req);
+  (void) raw;
+  std::string uri(req->uri);
+  const size_t q = uri.find('?');
+  if (q == std::string::npos) return false;
+  const std::string needle = std::string(name) + "=";
+  size_t pos = q + 1;
+  while (pos < uri.size()) {
+    size_t end = uri.find('&', pos);
+    if (end == std::string::npos) end = uri.size();
+    if (end - pos >= needle.size() && uri.compare(pos, needle.size(), needle) == 0) {
+      const std::string value = uri.substr(pos + needle.size(), end - pos - needle.size());
+      return value == "true" || value == "True" || value == "1";
+    }
+    pos = end + 1;
+  }
+  return false;
+}
+
+esp_err_t locations_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"inventory:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_locations_list_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t locations_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"inventory:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_locations_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t locations_patch_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!inventory_id_from_request(req, "/api/v1/inventory/locations", &id, &send_err)) return send_err;
+  static const char *const perms[] = {"inventory:update"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_locations_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t locations_delete_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!inventory_id_from_request(req, "/api/v1/inventory/locations", &id, &send_err)) return send_err;
+  static const char *const perms[] = {"inventory:update"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_locations_delete_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t spools_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"inventory:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_spools_list_json(query_flag(req, "include_archived"), &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t spools_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"inventory:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_spools_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t spools_get_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!inventory_id_from_request(req, "/api/v1/inventory/spools", &id, &send_err)) return send_err;
+  static const char *const perms[] = {"inventory:read"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_spools_get_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t spools_patch_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!inventory_id_from_request(req, "/api/v1/inventory/spools", &id, &send_err)) return send_err;
+  static const char *const perms[] = {"inventory:update"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_spools_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t spools_delete_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!inventory_id_from_request(req, "/api/v1/inventory/spools", &id, &send_err)) return send_err;
+  static const char *const perms[] = {"inventory:update"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_spools_delete_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -744,7 +1034,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.server_port = BAM_HTTP_PORT;
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 48;
+  cfg.max_uri_handlers = 80;
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
@@ -764,6 +1054,38 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/auth/me", HTTP_GET, auth_me_get_handler);
   register_uri(s_httpd, "/api/v1/auth/logout", HTTP_POST, auth_logout_post_handler);
   register_uri(s_httpd, "/api/v1/auth/disable", HTTP_POST, auth_disable_post_handler);
+  // Phase-1d TOTP 2FA.
+  register_uri(s_httpd, "/api/v1/auth/2fa/status", HTTP_GET, auth_2fa_status_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/totp/setup", HTTP_POST, auth_2fa_totp_setup_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/totp/enable", HTTP_POST, auth_2fa_totp_enable_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/totp/disable", HTTP_POST, auth_2fa_totp_disable_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/totp/regenerate-backup-codes", HTTP_POST,
+               auth_2fa_totp_regenerate_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/verify", HTTP_POST, auth_2fa_verify_post_handler);
+
+  // Phase-2 domain APIs: printers + inventory locations/spools.
+  register_uri(s_httpd, "/api/v1/printers", HTTP_GET, printers_list_handler);
+  register_uri(s_httpd, "/api/v1/printers/", HTTP_GET, printers_list_handler);
+  register_uri(s_httpd, "/api/v1/printers", HTTP_POST, printers_create_handler);
+  register_uri(s_httpd, "/api/v1/printers/", HTTP_POST, printers_create_handler);
+  register_uri(s_httpd, "/api/v1/printers/*", HTTP_GET, printers_get_handler);
+  register_uri(s_httpd, "/api/v1/printers/*", HTTP_PATCH, printers_patch_handler);
+  register_uri(s_httpd, "/api/v1/printers/*", HTTP_DELETE, printers_delete_handler);
+
+  register_uri(s_httpd, "/api/v1/inventory/locations", HTTP_GET, locations_list_handler);
+  register_uri(s_httpd, "/api/v1/inventory/locations/", HTTP_GET, locations_list_handler);
+  register_uri(s_httpd, "/api/v1/inventory/locations", HTTP_POST, locations_create_handler);
+  register_uri(s_httpd, "/api/v1/inventory/locations/", HTTP_POST, locations_create_handler);
+  register_uri(s_httpd, "/api/v1/inventory/locations/*", HTTP_PATCH, locations_patch_handler);
+  register_uri(s_httpd, "/api/v1/inventory/locations/*", HTTP_DELETE, locations_delete_handler);
+
+  register_uri(s_httpd, "/api/v1/inventory/spools", HTTP_GET, spools_list_handler);
+  register_uri(s_httpd, "/api/v1/inventory/spools/", HTTP_GET, spools_list_handler);
+  register_uri(s_httpd, "/api/v1/inventory/spools", HTTP_POST, spools_create_handler);
+  register_uri(s_httpd, "/api/v1/inventory/spools/", HTTP_POST, spools_create_handler);
+  register_uri(s_httpd, "/api/v1/inventory/spools/*", HTTP_GET, spools_get_handler);
+  register_uri(s_httpd, "/api/v1/inventory/spools/*", HTTP_PATCH, spools_patch_handler);
+  register_uri(s_httpd, "/api/v1/inventory/spools/*", HTTP_DELETE, spools_delete_handler);
   // Phase-1c admin API: API keys, users, groups (permission-gated).
   register_uri(s_httpd, "/api/v1/api-keys", HTTP_GET, api_keys_list_handler);
   register_uri(s_httpd, "/api/v1/api-keys/", HTTP_GET, api_keys_list_handler);

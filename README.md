@@ -41,9 +41,9 @@ and configuration). Only a small boot/recovery NVS partition stays in flash. Det
 
 ### Web-UI-Simulation (Host, ohne ESP32-P4)
 
-Der aktuelle Server (Phase 1c) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
-Health-API, SQLite-Status, Settings, Auth-Kern und Admin-APIs (API-Keys, Benutzer, Gruppen,
-Permission-Gate):
+Der aktuelle Server (Phase 1d/2a) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
+Health-API, SQLite-Status, Settings, Auth-Kern mit TOTP-2FA, Admin-APIs (API-Keys, Benutzer,
+Gruppen, Permission-Gate) und Domain-APIs (Drucker, Lagerorte, Spulen-Inventar):
 
 ```powershell
 python tools/simulate_p4.py
@@ -54,21 +54,21 @@ python tools/simulate_p4.py
 Die Seite ruft `GET /api/health` und `GET /api/v1/auth/status` per `fetch()` ab (gleiches
 JSON-Schema wie die Firmware) und zeigt Board, Speicher auf microSD (`/sdcard/bambuddy/...`),
 SQLite-Status, Ethernet/C5-WLAN-Status, den Auth-Status mit Login-Testformular, nach dem Login
-die geladenen Benutzer, Gruppen und API-Keys (inkl. „API-Key erstellen“), die rohe API-Antwort
-und das geplante SD-Kartenlayout. Die spätere echte Bambuddy-React-SPA wird von der SD-Karte
-unter `/sdcard/bambuddy/static` ausgeliefert.
+Benutzer, Gruppen, API-Keys sowie Drucker, Lagerorte und Spulen (inkl. „API-Key erstellen“),
+die rohe API-Antwort und das geplante SD-Kartenlayout. Die spätere echte Bambuddy-React-SPA
+wird von der SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
 
 #### Screenshots der Simulation
 
 ![BambuTagger-BamBuddy-P4 Simulation – Übersicht](docs/screenshots/simulation-overview.png)
 
-*Dashboard-Ansicht: simuliertes Board, microSD-Speicher, Ethernet/WLAN und Auth-Kern
-(1280×1010).*
+*Dashboard-Ansicht: simuliertes Board, microSD-Speicher, Ethernet/WLAN und Auth-Kern inkl.
+2FA-Endpunkten (1280×1120).*
 
 ![BambuTagger-BamBuddy-P4 Simulation – vollständige Seite](docs/screenshots/simulation-full.png)
 
-*Vollständige Seite inkl. Demo-Login, Benutzer/Gruppen/API-Keys, API-Antwort, SD-Layout und
-Roadmap (1280×2140).*
+*Vollständige Seite inkl. Demo-Login, Benutzer/Gruppen/API-Keys, Drucker/Lagerorte/Spulen,
+API-Antwort, SD-Layout und Roadmap (1280×2620).*
 
 Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 
@@ -136,8 +136,32 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `permissions.json` generated from upstream `permissions.py` + `core/auth.py`
 - [x] Simulator mirrors the admin APIs and serves an authenticated preview (`?demo=1`);
   tests in `tests/test_simulator_admin.py`
-- [ ] Phase 1d: 2FA (TOTP/email), forgot/reset password, SMTP, LDAP/OIDC, ws/media tokens,
-  advanced-auth mode, printer/filament scope enforcement (needs printer tables)
+
+**Phase 1d (TOTP 2FA) — done** (details: [docs/AUTH.md](docs/AUTH.md))
+
+- [x] `GET /api/v1/auth/2fa/status`, `POST /api/v1/auth/2fa/totp/setup`,
+  `/totp/enable`, `/totp/disable`, `/totp/regenerate-backup-codes`, `POST
+  /api/v1/auth/2fa/verify`
+- [x] RFC 6238 TOTP (SHA-1, 30 s, 6 digits, ±1 window) with strictly increasing replay
+  counter; 10 single-use backup codes (passlib hashes); `2fa_attempt` rate-limit bucket
+- [x] Login challenge: `requires_2fa: true` + single-use pre-auth token bound to an HttpOnly
+  `2fa_challenge` cookie; verify exchanges it for a normal JWT; schema v4 (`user_totp`)
+- [x] Simulator mirrors the TOTP flow (`tests/test_simulator_twofa.py`, RFC 6238 vectors)
+
+**Phase 2a (printers & core inventory) — done** (details: [docs/DOMAIN.md](docs/DOMAIN.md))
+
+- [x] Printers CRUD (`/api/v1/printers`, `/api/v1/printers/{id}`): subset of upstream fields,
+  `printers:*` permissions, `access_code` hidden from API keys; no MQTT connection test yet
+- [x] Inventory locations CRUD (`/api/v1/inventory/locations`), case-insensitive duplicate
+  check, rename cascade to spool `storage_location`, delete guarded while spools are assigned
+- [x] Spool inventory CRUD (`/api/v1/inventory/spools`, `?include_archived=true`): defaults
+  and validation, weight auto-lock, drying-date semantics, location resolution rules
+- [x] Schema v5 (`printers`, `locations`, `spool`; 14 tables total); simulator mirrors the
+  APIs (`tests/test_simulator_domain.py`), preview shows a Phase-2 domain card
+- [ ] Phase 1e: email OTP, forgot/reset password, SMTP, LDAP/OIDC, ws/media tokens,
+  advanced-auth mode, TOTP QR PNG rendering, `user_totp.secret` encryption
+- [ ] Phase 2b: MQTT/FTPS printer connectivity, status/telemetry endpoints, 3MF archives,
+  filaments/colors catalog, queue, WebSocket updates, printer/filament scope enforcement
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
@@ -213,17 +237,19 @@ sdkconfig.defaults         P4 board defaults (16 MB flash, 32 MB PSRAM, FATFS LF
 partitions.csv             two OTA app slots (~7.5 MB each), NVS, coredata
 components/
   bam_storage/             SQLite on SD + settings table/subset + DB access helpers (esp_sqlite3)
-  bam_auth/                auth core + admin APIs: setup/login/JWT/PBKDF2/API keys/users/groups
+  bam_auth/                auth core + admin APIs + TOTP 2FA (setup/login/JWT/API keys/users/groups)
     default_groups.json    generated upstream system groups (seeded into `groups`)
     permissions.json       generated upstream permission catalog + API-key scope map
+  bam_domain/              Phase-2a domain: printers, inventory locations, spool inventory
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
-  main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth init, SNTP, HTTP start
-  http_api.h/.cpp          /api/* routes (health, settings, auth, api-keys, users, groups) + SPA
+  main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP
+  http_api.h/.cpp          /api/* routes (health, settings, auth, 2fa, admin, domain) + SPA
   idf_component.yml        managed dependency chunlinboss/esp_sqlite3 ^0.3.3
 docs/
   ARCHITECTURE.md          native port architecture + upstream mapping
-  AUTH.md                  auth/admin contract: endpoints, permission gate, hashing/JWT, limits
+  AUTH.md                  auth/admin/2FA contract: endpoints, gate, hashing/JWT/TOTP, limits
+  DOMAIN.md                Phase-2a contract: printers, locations, spools, deviations
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority
@@ -232,15 +258,15 @@ docs/
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (health, settings, auth + admin APIs, schema v3)
-  sim_web/index.html       Phase-1c Web-UI preview (auth/admin cards, demo login, roadmap)
+  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, schema v5)
+  sim_web/index.html       Phase-1d/2 Web-UI preview (auth, admin, domain cards, demo login)
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules
 upstream/inventory.json    generated file/domain inventory
 upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
-tests/                     unittest suite (import tooling + simulator auth/admin contract)
+tests/                     unittest suite (import tooling + simulator auth/2FA/admin/domain contract)
 .upstream/                 git-ignored blobless upstream git cache
 ```
 

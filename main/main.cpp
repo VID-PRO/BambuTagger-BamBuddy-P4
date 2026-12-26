@@ -15,6 +15,7 @@
 #include <sys/time.h>
 
 #include "bam_auth.h"
+#include "bam_domain.h"
 #include "bam_storage.h"
 #include "board_config.h"
 #include "http_api.h"
@@ -252,6 +253,8 @@ extern "C" void app_main(void) {
       ESP_LOGW(TAG, "SQLite storage unavailable: %s", esp_err_to_name(err));
     } else if (bam_auth_init(BAM_SD_DATA_DIR) != ESP_OK) {
       ESP_LOGW(TAG, "Auth core unavailable (login/setup disabled)");
+    } else if (bam_domain_init() != ESP_OK) {
+      ESP_LOGW(TAG, "Domain tables unavailable (printers/inventory disabled)");
     }
   } else {
     ESP_LOGW(TAG, "Continuing without SD card; storage-dependent features are unavailable");

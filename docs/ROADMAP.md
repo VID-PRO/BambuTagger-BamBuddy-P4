@@ -14,7 +14,7 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
 
 **Exit criteria:** firmware builds; board boots, mounts SD, gets Ethernet IP, serves `/api/health`.
 
-## Phase 1 — Core server & storage foundation (current: 1a–1c done, 1d open)
+## Phase 1 — Core server & storage foundation (1a–1d core done, 1e open)
 
 - [x] SQLite 3 on SD via `chunlinboss/esp_sqlite3` 0.3.3 (SQLite 3.54.1, custom ESP-IDF VFS,
       PSRAM-preferred allocator, rollback journal `DELETE`, `synchronous=FULL`, foreign keys,
@@ -50,9 +50,18 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
         and filament rules stored/validated
       - schema v3 (`api_keys`, `group_printers`, `group_locations`; 10 tables total)
       - simulator mirrors everything (`?demo=1` preview, tests in `tests/test_simulator_admin.py`)
-- [ ] Auth follow-ups (Phase 1d): 2FA (TOTP/backup codes/email OTP), forgot/reset password,
-      SMTP, LDAP/OIDC, ws/media tokens, long-lived tokens, advanced-auth mode; enforce
-      printer/filament scopes once printer tables exist.
+- [x] **Phase 1d: TOTP two-factor authentication** (contract in `docs/AUTH.md`):
+      - `/api/v1/auth/2fa/status`, `/2fa/totp/setup`, `/2fa/totp/enable`, `/2fa/totp/disable`,
+        `/2fa/totp/regenerate-backup-codes`, `/2fa/verify`
+      - RFC 6238 TOTP (SHA-1, 30 s, 6 digits, ±1 window) with strictly increasing replay counter,
+        10 single-use backup codes (passlib hashes), `2fa_attempt` rate-limit bucket
+      - login challenge: `requires_2fa`, single-use pre-auth token (`auth_ephemeral_tokens`),
+        `2fa_challenge` HttpOnly cookie binding; verify exchanges it for a JWT
+      - schema v4 (`user_totp`); simulator + `tests/test_simulator_twofa.py` (RFC vectors)
+- [ ] Auth/identity follow-ups (Phase 1e): email OTP 2FA, forgot/reset password, SMTP,
+      LDAP/OIDC, `/auth/ws-token`, `/auth/media-token`, long-lived tokens, advanced-auth
+      mode, `/auth/2fa/admin/{user_id}`; TOTP QR PNG rendering (QR encoder/companion);
+      `user_totp.secret` encryption at rest.
 - [ ] More `/api/v1/*` routes/models from `upstream/routes.json` and an API conformance
       harness against upstream fixtures (simulator covers health/settings/auth/admin APIs).
 - [ ] Native host-side C++ tests for storage/auth logic (current host tests cover the Python
@@ -62,14 +71,23 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
 **Exit criteria:** credentials/auth flow works; settings persist across reboot on SD; SPA
 loads from SD and talks to the ported API; core jobs survive network loss.
 
-## Phase 2 — Printers & core inventory
+## Phase 2 — Printers & core inventory (2a done, 2b open)
 
-- Printer CRUD, MQTT status/telemetry client (Bambu local protocol, TLS), FTPS file client for
-  print jobs/timelapse/bed mesh (mbedTLS), printer discovery (SSDP/ARP/mDNS).
-- AMS trays, spools/inventory CRUD, spoolman integration (if required), storage locations.
-- Print archive upload flow (slicer → server) and core archive metadata; 3MF parser (zip/miniz,
-  XML/JSON metadata).
-- WebSocket/SSE live updates used by the upstream frontend (dashboard/printer pages).
+- [x] **Phase 2a: domain foundation** (`components/bam_domain`, contract in `docs/DOMAIN.md`):
+      - printers CRUD (`/api/v1/printers`, `/api/v1/printers/{id}`; subset of upstream fields,
+        no MQTT connection test yet, `printer:*` permissions, `access_code` hidden from API keys)
+      - inventory locations CRUD (`/api/v1/inventory/locations`, rename cascade to spool
+        `storage_location`, delete blocked while spools are assigned)
+      - spool inventory CRUD (`/api/v1/inventory/spools`, `?include_archived=true`), weight
+        auto-lock, drying-date semantics, location resolution, validation/defaults
+      - schema v5 (`printers`, `locations`, `spool`), simulator + `tests/test_simulator_domain.py`
+- [ ] Printer connectivity (Phase 2b): MQTT status/telemetry client (Bambu local protocol, TLS),
+      FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
+      SSDP/ARP/mDNS discovery; printer/filament scope enforcement for groups and API keys.
+- [ ] Print archive upload flow (slicer → server) and core archive metadata; 3MF parser
+      (zip/miniz, XML/JSON metadata); filaments catalog, colors catalog, spool assignments.
+- [ ] WebSocket/SSE live updates used by the upstream frontend (dashboard/printer pages).
+- [ ] AMS trays, spool usage history/K-profiles/suppliers, queue/scheduler integration.
 
 ## Phase 3 — Library, archives, queue, automation
 
@@ -105,13 +123,13 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 
 ## Next immediate steps
 
-1. Flash and verify the Phase-1c firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v3), settings + auth persistence
-   across reboot, PBKDF2 login/API-key timing, permission gate with real JWTs, SNTP sync and
-   clock-floor restore.
+1. Flash and verify the Phase-1d/2a firmware on the board: SD mount (GPIO45), Ethernet IP101 link
+   (address 1, reset 51), SQLite DB creation on SD (schema v5), settings + auth persistence
+   across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs, domain CRUD,
+   SNTP sync and clock-floor restore.
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
-   `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin flow on the
-   device.
-3. Phase 1d: 2FA (TOTP), forgot/reset password, ws/media tokens, then port further
-   `/api/v1/*` routes/models from `upstream/routes.json` (printers, inventory, archives).
+   `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
+   printer/spool inventory flow on the device.
+3. Phase 2b: MQTT/FTPS printer connectivity, status/telemetry endpoints, 3MF archive ingestion,
+   WebSocket updates; Phase 1e: email OTP, password reset, ws/media tokens.
 4. Add API conformance fixtures and CI artifact upload for the P4 firmware.

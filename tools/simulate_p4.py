@@ -30,13 +30,15 @@ import calendar
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import sqlite3
+import struct
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 SIM_WEB = ROOT / "tools" / "sim_web"
@@ -184,8 +186,104 @@ CREATE TABLE IF NOT EXISTS api_keys (
   expires_at DATETIME
 );
 CREATE INDEX IF NOT EXISTS ix_api_keys_user_id ON api_keys (user_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '3')
-  ON CONFLICT(key) DO UPDATE SET value='3';
+CREATE TABLE IF NOT EXISTS user_totp (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+  secret VARCHAR(64) NOT NULL,
+  is_enabled BOOLEAN DEFAULT 0,
+  backup_codes_json TEXT,
+  last_totp_counter INTEGER,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_user_totp_user_id ON user_totp (user_id);
+CREATE TABLE IF NOT EXISTS printers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(100) NOT NULL,
+  serial_number VARCHAR(50) NOT NULL UNIQUE,
+  ip_address VARCHAR(253) NOT NULL,
+  access_code VARCHAR(20) NOT NULL,
+  model VARCHAR(50),
+  location VARCHAR(100),
+  nozzle_count INTEGER DEFAULT 1,
+  is_active BOOLEAN DEFAULT 1,
+  auto_archive BOOLEAN DEFAULT 1,
+  print_hours_offset REAL DEFAULT 0,
+  wear_cost_per_hour REAL,
+  dispatch_priority INTEGER,
+  runtime_seconds INTEGER DEFAULT 0,
+  print_count INTEGER DEFAULT 0,
+  filament_grams_total REAL DEFAULT 0,
+  external_camera_url VARCHAR(500),
+  external_camera_type VARCHAR(20),
+  external_camera_enabled BOOLEAN DEFAULT 0,
+  external_camera_snapshot_url VARCHAR(500),
+  camera_rotation INTEGER DEFAULT 0,
+  camera_light_auto BOOLEAN DEFAULT 0,
+  plate_detection_enabled BOOLEAN DEFAULT 0,
+  plate_capacity INTEGER,
+  plates_remaining INTEGER,
+  plate_changer_show_count BOOLEAN DEFAULT 1,
+  require_plate_clear BOOLEAN,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_printers_serial_number ON printers (serial_number);
+CREATE INDEX IF NOT EXISTS ix_printers_name ON printers (name);
+CREATE TABLE IF NOT EXISTS locations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(255) NOT NULL UNIQUE,
+  name_key VARCHAR(255) NOT NULL UNIQUE,
+  identifier VARCHAR(100),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_locations_name_key ON locations (name_key);
+CREATE TABLE IF NOT EXISTS spool (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  material VARCHAR(50) NOT NULL,
+  subtype VARCHAR(50),
+  color_name VARCHAR(100),
+  rgba VARCHAR(8),
+  extra_colors VARCHAR(255),
+  effect_type VARCHAR(20),
+  brand VARCHAR(100),
+  label_weight INTEGER DEFAULT 1000,
+  core_weight INTEGER DEFAULT 250,
+  core_weight_catalog_id INTEGER,
+  weight_used REAL DEFAULT 0,
+  weight_used_baseline REAL DEFAULT 0,
+  weight_locked BOOLEAN DEFAULT 0,
+  last_scale_weight INTEGER,
+  last_weighed_at DATETIME,
+  slicer_filament VARCHAR(50),
+  slicer_filament_name VARCHAR(100),
+  nozzle_temp_min INTEGER,
+  nozzle_temp_max INTEGER,
+  note VARCHAR(500),
+  added_full BOOLEAN,
+  category VARCHAR(50),
+  low_stock_threshold_pct INTEGER,
+  material_number VARCHAR(64),
+  cost_per_kg REAL,
+  storage_location VARCHAR(255),
+  location_id INTEGER REFERENCES locations (id) ON DELETE SET NULL,
+  last_used DATETIME,
+  last_dried_at DATETIME,
+  last_dried_temp INTEGER,
+  last_dried_hours REAL,
+  encode_time DATETIME,
+  tag_uid VARCHAR(32),
+  tray_uuid VARCHAR(32),
+  data_origin VARCHAR(20),
+  tag_type VARCHAR(20),
+  archived_at DATETIME,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_spool_location_id ON spool (location_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '5')
+  ON CONFLICT(key) DO UPDATE SET value='5';
 """
 
 STATE: dict[str, object] = {}
@@ -710,6 +808,26 @@ def auth_login(payload: object, client_ip: str) -> tuple[int, dict, bool]:
         con.execute("DELETE FROM auth_rate_limit_events WHERE username = ? AND event_type = ?", (user_bucket, "login_attempt"))
         con.execute("DELETE FROM auth_rate_limit_events WHERE username = ? AND event_type = ?", (ip_bucket, "login_ip"))
         con.commit()
+        totp_row = _totp_row(con, user["id"])
+        if totp_row is not None and totp_row["enabled"]:
+            # TOTP 2FA: issue a single-use pre-auth token instead of a JWT.
+            con.execute("DELETE FROM auth_ephemeral_tokens WHERE token_type = 'pre_auth' AND expires_at < datetime('now')")
+            pre_token = secrets.token_urlsafe(32)
+            con.execute(
+                "INSERT INTO auth_ephemeral_tokens (token, token_type, username, challenge_id, expires_at, created_at) "
+                "VALUES (?, 'pre_auth', ?, NULL, ?, CURRENT_TIMESTAMP)",
+                (pre_token, user["username"], _utc_from_epoch(_now() + 300)),
+            )
+            con.commit()
+            body = {
+                "access_token": None,
+                "token_type": "bearer",
+                "user": None,
+                "requires_2fa": True,
+                "pre_auth_token": pre_token,
+                "two_fa_methods": ["totp", "backup"],
+            }
+            return 200, body, False
         expire_minutes = _session_max_minutes(con)
         token = jwt_create(user["username"], _now(), expire_minutes, secrets.token_hex(16))
         body = {
@@ -1970,6 +2088,1094 @@ def authorize(authorization: str | None, x_api_key: str | None, permissions: tup
         con.close()
 
 
+# ---- Phase-1d: TOTP 2FA (mirrors components/bam_auth/bam_auth_totp.cpp) ----
+
+TWO_FA_EVENT = "2fa_attempt"
+MAX_TWO_FA_ATTEMPTS = 5
+_B32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+_BACKUP_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+_ALLOWED_EFFECT_TYPES = frozenset({
+    "sparkle", "wood", "marble", "glow", "matte", "silk", "galaxy", "rainbow", "metal", "translucent",
+    "gradient", "dual-color", "tri-color", "multicolor",
+})
+
+
+def _b32_encode(data: bytes) -> str:
+    out: list[str] = []
+    acc = 0
+    bits = 0
+    for byte in data:
+        acc = (acc << 8) | byte
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            out.append(_B32_ALPHABET[(acc >> bits) & 0x1F])
+    if bits > 0:
+        out.append(_B32_ALPHABET[(acc << (5 - bits)) & 0x1F])
+    return "".join(out)
+
+
+def _b32_decode(text: str) -> bytes | None:
+    acc = 0
+    bits = 0
+    out = bytearray()
+    for ch in text:
+        if ch in "= -":
+            continue
+        idx = _B32_ALPHABET.find(ch.upper())
+        if idx < 0:
+            return None
+        acc = (acc << 5) | idx
+        bits += 5
+        if bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+    return bytes(out) if out else None
+
+
+def totp_generate_secret() -> str:
+    return _b32_encode(secrets.token_bytes(20))
+
+
+def totp_code_for_counter(secret_b32: str, counter: int) -> str | None:
+    if counter < 0:
+        return None
+    key = _b32_decode(secret_b32)
+    if not key:
+        return None
+    mac = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = mac[19] & 0x0F
+    value = ((mac[offset] & 0x7F) << 24) | (mac[offset + 1] << 16) | (mac[offset + 2] << 8) | mac[offset + 3]
+    return f"{value % 1_000_000:06d}"
+
+
+def totp_match_counter(secret_b32: str, code: object, now: int | None = None) -> int | None:
+    if not isinstance(code, str) or len(code) != 6 or not code.isdigit():
+        return None
+    current = (_now() if now is None else now) // 30
+    for counter in (current, current - 1, current + 1):
+        if counter < 0:
+            continue
+        expected = totp_code_for_counter(secret_b32, counter)
+        if expected is not None and hmac.compare_digest(code, expected):
+            return counter
+    return None
+
+
+def _generate_backup_codes() -> tuple[list[str], list[str]]:
+    plain = ["".join(secrets.choice(_BACKUP_ALPHABET) for _ in range(8)) for _ in range(10)]
+    return plain, [password_hash_create(code) for code in plain]
+
+
+def _totp_row(con: sqlite3.Connection, user_id: int) -> dict | None:
+    row = con.execute(
+        "SELECT secret, is_enabled, backup_codes_json, last_totp_counter FROM user_totp WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    hashes: list[str] = []
+    if row["backup_codes_json"]:
+        try:
+            parsed = json.loads(row["backup_codes_json"])
+            if isinstance(parsed, list):
+                hashes = [h for h in parsed if isinstance(h, str)]
+        except json.JSONDecodeError:
+            hashes = []
+    return {
+        "secret": row["secret"],
+        "enabled": bool(row["is_enabled"]),
+        "hashes": hashes,
+        "counter": None if row["last_totp_counter"] is None else int(row["last_totp_counter"]),
+    }
+
+
+def _store_totp(con: sqlite3.Connection, user_id: int, row: dict) -> None:
+    con.execute(
+        "INSERT INTO user_totp (user_id, secret, is_enabled, backup_codes_json, last_totp_counter, created_at, "
+        "updated_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
+        "ON CONFLICT(user_id) DO UPDATE SET secret=excluded.secret, is_enabled=excluded.is_enabled, "
+        "backup_codes_json=excluded.backup_codes_json, last_totp_counter=excluded.last_totp_counter, "
+        "updated_at=CURRENT_TIMESTAMP",
+        (user_id, row["secret"], 1 if row["enabled"] else 0,
+         json.dumps(row["hashes"], separators=(",", ":")), row["counter"]),
+    )
+
+
+def _clear_two_fa_events(con: sqlite3.Connection, bucket: str) -> None:
+    con.execute("DELETE FROM auth_rate_limit_events WHERE username = ? AND event_type = ?", (bucket, TWO_FA_EVENT))
+
+
+def _require_jwt_user(authorization: str | None):
+    """Returns (user, error(status, detail, www)). JWT only, like upstream."""
+    token = _extract_bearer(authorization)
+    if not token:
+        return None, (401, "Authentication required", True)
+    if token.startswith("bb_"):
+        return None, (401, "Could not validate credentials", True)
+    claims = jwt_decode_verify(token)
+    if claims is None or _now() >= claims["exp"]:
+        return None, (401, "Could not validate credentials", True)
+    con = db_connect()
+    try:
+        if con.execute(
+            "SELECT 1 FROM auth_ephemeral_tokens WHERE token = ? AND token_type = 'revoked_jti' LIMIT 1",
+            (claims["jti"],),
+        ).fetchone():
+            return None, (401, "Could not validate credentials", True)
+        user = _load_user(con, "username", claims["sub"])
+        if user is None or not user["is_active"] or not _token_is_fresh(claims["iat"], user):
+            return None, (401, "Could not validate credentials", True)
+        return user, None
+    finally:
+        con.close()
+
+
+def _2fa_err(err: tuple[int, str, bool]) -> tuple[int, dict, bool]:
+    return err[0], {"detail": err[1]}, err[2]
+
+
+def auth_2fa_status(authorization: str | None) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    con = db_connect()
+    try:
+        row = _totp_row(con, user["id"])
+        return 200, {
+            "totp_enabled": bool(row and row["enabled"]),
+            "email_otp_enabled": False,
+            "backup_codes_remaining": len(row["hashes"]) if row else 0,
+        }, False
+    finally:
+        con.close()
+
+
+def auth_2fa_totp_setup(authorization: str | None, payload: object) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    if payload is not None and not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}, False
+    supplied = ""
+    if isinstance(payload, dict) and payload.get("code") is not None:
+        if not isinstance(payload["code"], str) or len(payload["code"]) > 8:
+            return 422, {"detail": "Invalid request"}, False
+        supplied = payload["code"].strip()
+    bucket = user["username"].lower()
+    con = db_connect()
+    try:
+        if not _is_auth_enabled(con):
+            return 400, {"detail": "Authentication is not enabled"}, False
+        existing = _totp_row(con, user["id"])
+        keep_counter: int | None = None
+        if existing and existing["enabled"]:
+            if _rate_limited(con, bucket, TWO_FA_EVENT, MAX_TWO_FA_ATTEMPTS):
+                return 429, {"detail": "Too many failed attempts. Please try again later."}, False
+            counter = totp_match_counter(existing["secret"], supplied)
+            if counter is None:
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 400, {"detail": "Current TOTP code required to replace an active authenticator"}, False
+            if existing["counter"] is not None and counter <= existing["counter"]:
+                return 400, {"detail": "TOTP code already used"}, False
+            _clear_two_fa_events(con, bucket)
+            con.commit()
+            keep_counter = counter
+        secret = totp_generate_secret()
+        _store_totp(con, user["id"], {"secret": secret, "enabled": False, "hashes": [], "counter": keep_counter})
+        con.commit()
+        uri = "otpauth://totp/" + quote("Bambuddy:" + user["username"], safe="") + "?secret=" + secret + "&issuer=Bambuddy"
+        return 200, {"secret": secret, "qr_code_b64": "", "issuer": "Bambuddy", "otpauth_uri": uri}, False
+    finally:
+        con.close()
+
+
+def auth_2fa_totp_enable(authorization: str | None, payload: object) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    if not isinstance(payload, dict) or not isinstance(payload.get("code"), str):
+        return 422, {"detail": "Invalid request"}, False
+    code = payload["code"].strip()
+    if len(code) != 6 or not code.isdigit():
+        return 422, {"detail": "TOTP code must be exactly 6 digits"}, False
+    bucket = user["username"].lower()
+    con = db_connect()
+    try:
+        if _rate_limited(con, bucket, TWO_FA_EVENT, MAX_TWO_FA_ATTEMPTS):
+            return 429, {"detail": "Too many failed attempts. Please try again later."}, False
+        rec = _totp_row(con, user["id"])
+        if rec is None:
+            return 400, {"detail": "TOTP setup not initiated. Call /auth/2fa/totp/setup first."}, False
+        counter = totp_match_counter(rec["secret"], code)
+        if counter is None:
+            _record_rate_limit(con, bucket, TWO_FA_EVENT)
+            return 400, {"detail": "Invalid TOTP code"}, False
+        if rec["counter"] is not None and counter <= rec["counter"]:
+            _record_rate_limit(con, bucket, TWO_FA_EVENT)
+            return 400, {"detail": "TOTP code already used"}, False
+        plain, hashes = _generate_backup_codes()
+        _store_totp(con, user["id"], {"secret": rec["secret"], "enabled": True, "hashes": hashes, "counter": counter})
+        _clear_two_fa_events(con, bucket)
+        con.commit()
+        return 200, {
+            "message": "TOTP enabled successfully. Store your backup codes in a safe place.",
+            "backup_codes": plain,
+        }, False
+    finally:
+        con.close()
+
+
+def auth_2fa_totp_disable(authorization: str | None, payload: object) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    if not isinstance(payload, dict) or not isinstance(payload.get("code"), str) or len(payload["code"]) > 128:
+        return 422, {"detail": "Invalid request"}, False
+    code = payload["code"].strip()
+    bucket = user["username"].lower()
+    con = db_connect()
+    try:
+        if _rate_limited(con, bucket, TWO_FA_EVENT, MAX_TWO_FA_ATTEMPTS):
+            return 429, {"detail": "Too many failed attempts. Please try again later."}, False
+        rec = _totp_row(con, user["id"])
+        if rec is None or not rec["enabled"]:
+            return 400, {"detail": "TOTP is not enabled"}, False
+        counter = totp_match_counter(rec["secret"], code)
+        if counter is not None:
+            if rec["counter"] is not None and counter <= rec["counter"]:
+                return 400, {"detail": "TOTP code already used"}, False
+        else:
+            matched = False
+            for hashed in rec["hashes"]:
+                if password_hash_verify(code, hashed):
+                    matched = True
+            if not matched:
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 400, {"detail": "Invalid code"}, False
+        con.execute("DELETE FROM user_totp WHERE user_id = ?", (user["id"],))
+        _clear_two_fa_events(con, bucket)
+        con.commit()
+        return 200, {"message": "TOTP disabled"}, False
+    finally:
+        con.close()
+
+
+def auth_2fa_totp_regenerate(authorization: str | None, payload: object) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    if not isinstance(payload, dict) or not isinstance(payload.get("code"), str) or len(payload["code"]) > 128:
+        return 422, {"detail": "Invalid request"}, False
+    code = payload["code"].strip()
+    bucket = user["username"].lower()
+    con = db_connect()
+    try:
+        if _rate_limited(con, bucket, TWO_FA_EVENT, MAX_TWO_FA_ATTEMPTS):
+            return 429, {"detail": "Too many failed attempts. Please try again later."}, False
+        rec = _totp_row(con, user["id"])
+        if rec is None or not rec["enabled"]:
+            return 400, {"detail": "TOTP is not enabled"}, False
+        counter = totp_match_counter(rec["secret"], code)
+        if counter is not None:
+            if rec["counter"] is not None and counter <= rec["counter"]:
+                return 400, {"detail": "TOTP code already used"}, False
+            new_counter = counter
+        else:
+            matched = False
+            for hashed in rec["hashes"]:
+                if password_hash_verify(code, hashed):
+                    matched = True
+            if not matched:
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 400, {"detail": "Invalid TOTP or backup code"}, False
+            new_counter = rec["counter"]
+        plain, hashes = _generate_backup_codes()
+        _store_totp(con, user["id"], {"secret": rec["secret"], "enabled": True, "hashes": hashes, "counter": new_counter})
+        _clear_two_fa_events(con, bucket)
+        con.commit()
+        return 200, {
+            "backup_codes": plain,
+            "message": "Backup codes regenerated. Store them safely \u2014 they will not be shown again.",
+        }, False
+    finally:
+        con.close()
+
+
+def auth_2fa_verify(payload: object, challenge: str | None = None) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}, False
+    pre_token = payload.get("pre_auth_token")
+    code_raw = payload.get("code")
+    if not isinstance(pre_token, str) or not pre_token or len(pre_token) > 128 or not isinstance(code_raw, str):
+        return 422, {"detail": "Invalid request"}, False
+    code = code_raw.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{6,8}", code):
+        return 422, {"detail": "Code must be 6-8 alphanumeric characters"}, False
+    method = payload.get("method", "totp")
+    if method is None:
+        method = "totp"
+    if not isinstance(method, str) or method not in ("totp", "email", "backup"):
+        return 422, {"detail": "Invalid request"}, False
+    challenge = challenge or ""
+    con = db_connect()
+    try:
+        row = con.execute(
+            "SELECT username, challenge_id FROM auth_ephemeral_tokens WHERE token = ? AND token_type = 'pre_auth' "
+            "AND expires_at > datetime('now') LIMIT 1",
+            (pre_token,),
+        ).fetchone()
+        username = None
+        if row is not None and row["username"]:
+            stored_challenge = row["challenge_id"]
+            if stored_challenge is None or stored_challenge == challenge:
+                username = row["username"]
+        if not username:
+            return 401, {"detail": "Invalid or expired pre-auth token"}, False
+        bucket = username.lower()
+        if _rate_limited(con, bucket, TWO_FA_EVENT, MAX_TWO_FA_ATTEMPTS):
+            return 429, {"detail": "Too many failed attempts. Please try again later."}, False
+        user = _load_user(con, "username", username)
+        if user is None or not user["is_active"]:
+            return 401, {"detail": "User not found or inactive"}, False
+
+        def consume_token() -> bool:
+            cur = con.execute(
+                "DELETE FROM auth_ephemeral_tokens WHERE token = ? AND token_type = 'pre_auth' "
+                "AND expires_at > datetime('now') AND (challenge_id IS NULL OR challenge_id = ?)",
+                (pre_token, challenge),
+            )
+            con.commit()
+            return cur.rowcount == 1
+
+        if method == "email":
+            _record_rate_limit(con, bucket, TWO_FA_EVENT)
+            return 401, {"detail": "No valid OTP code found. Request a new one."}, False
+
+        if method == "totp":
+            rec = _totp_row(con, user["id"])
+            if rec is None or not rec["enabled"]:
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 400, {"detail": "TOTP is not enabled for this user"}, False
+            counter = totp_match_counter(rec["secret"], code)
+            if counter is None:
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 401, {"detail": "Invalid TOTP code"}, False
+            if rec["counter"] is not None and counter <= rec["counter"]:
+                return 400, {"detail": "TOTP code already used"}, False
+            rec["counter"] = counter
+            _store_totp(con, user["id"], rec)
+            con.commit()
+            if not consume_token():
+                return 401, {"detail": "Invalid or expired pre-auth token"}, False
+        else:  # backup
+            rec = _totp_row(con, user["id"])
+            if rec is None or not rec["enabled"]:
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 400, {"detail": "TOTP is not enabled for this user"}, False
+            matched_index: int | None = None
+            for idx, hashed in enumerate(rec["hashes"]):
+                if password_hash_verify(code, hashed) and matched_index is None:
+                    matched_index = idx
+            if matched_index is None:
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 401, {"detail": "Invalid backup code"}, False
+            if not consume_token():
+                return 401, {"detail": "Invalid or expired pre-auth token"}, False
+            rec["hashes"] = [h for i, h in enumerate(rec["hashes"]) if i != matched_index]
+            _store_totp(con, user["id"], rec)
+            con.commit()
+
+        _clear_two_fa_events(con, bucket)
+        con.commit()
+        minutes = _session_max_minutes(con)
+        access_token = jwt_create(user["username"], _now(), minutes, secrets.token_hex(16))
+        return 200, {"access_token": access_token, "token_type": "bearer", "user": _user_to_response(user)}, False
+    finally:
+        con.close()
+
+
+# ---- Phase-2 domain: printers, locations, spools ---------------------------
+# Mirrors components/bam_domain/bam_domain.cpp (subset of upstream
+# models/printer.py, spool.py, location.py and their routes).
+
+
+class _ValidationError(Exception):
+    def __init__(self, status: int = 422, detail: str = "Invalid request"):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def _is_integer(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _req_str(payload: dict, key: str, max_len: int) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or len(value) > max_len or value == "":
+        raise _ValidationError(422)
+    return value
+
+
+def _opt_str(payload: dict, key: str, max_len: int) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > max_len:
+        raise _ValidationError(422)
+    return value
+
+
+def _opt_bool(payload: dict, key: str, default: bool | None) -> bool | None:
+    value = payload.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise _ValidationError(422)
+    return value
+
+
+def _opt_int(payload: dict, key: str, default: int | None = None, min_v: int | None = None,
+             max_v: int | None = None) -> int | None:
+    value = payload.get(key)
+    if value is None:
+        return default
+    if not _is_integer(value):
+        raise _ValidationError(422)
+    if (min_v is not None and value < min_v) or (max_v is not None and value > max_v):
+        raise _ValidationError(422)
+    return value
+
+
+def _opt_num(payload: dict, key: str, default: float | None = None, min_v: float | None = None,
+             max_v: float | None = None) -> float | None:
+    value = payload.get(key)
+    if value is None:
+        return default
+    if not _is_number(value):
+        raise _ValidationError(422)
+    f = float(value)
+    if (min_v is not None and f < min_v) or (max_v is not None and f > max_v):
+        raise _ValidationError(422)
+    return f
+
+
+def _opt_dt(payload: dict, key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _ValidationError(422)
+    parsed = _parse_dt_input(value)
+    if parsed is None:
+        raise _ValidationError(422)
+    return parsed
+
+
+# -- Printers -----------------------------------------------------------------
+
+_PRINTER_COLUMNS = (
+    "id, name, serial_number, ip_address, access_code, model, location, nozzle_count, is_active, auto_archive, "
+    "print_hours_offset, wear_cost_per_hour, dispatch_priority, runtime_seconds, print_count, filament_grams_total, "
+    "external_camera_url, external_camera_type, external_camera_enabled, external_camera_snapshot_url, "
+    "camera_rotation, camera_light_auto, plate_detection_enabled, plate_capacity, plates_remaining, "
+    "plate_changer_show_count, require_plate_clear, created_at, updated_at"
+)
+
+
+def _load_printer(con: sqlite3.Connection, printer_id: int) -> dict | None:
+    row = con.execute(f"SELECT {_PRINTER_COLUMNS} FROM printers WHERE id = ?", (printer_id,)).fetchone()
+    return None if row is None else dict(row)
+
+
+def _printer_response(p: dict, include_secret: bool) -> dict:
+    out: dict[str, object] = {
+        "name": p["name"], "serial_number": p["serial_number"], "ip_address": p["ip_address"],
+    }
+    if include_secret:
+        out["access_code"] = p["access_code"]
+    out.update({
+        "model": p["model"], "location": p["location"], "auto_archive": bool(p["auto_archive"]),
+        "external_camera_url": p["external_camera_url"], "external_camera_type": p["external_camera_type"],
+        "external_camera_enabled": bool(p["external_camera_enabled"]),
+        "external_camera_snapshot_url": p["external_camera_snapshot_url"],
+        "camera_rotation": int(p["camera_rotation"]), "camera_light_auto": bool(p["camera_light_auto"]),
+        "wled_config": None, "id": int(p["id"]), "is_active": bool(p["is_active"]),
+        "nozzle_count": int(p["nozzle_count"]), "supports_nozzle_flow_type": True,
+        "print_hours_offset": float(p["print_hours_offset"]), "wear_cost_per_hour": p["wear_cost_per_hour"],
+        "dispatch_priority": p["dispatch_priority"],
+        "require_plate_clear": None if p["require_plate_clear"] is None else bool(p["require_plate_clear"]),
+        "plate_detection_enabled": bool(p["plate_detection_enabled"]), "plate_detection_roi": None,
+        "plate_capacity": p["plate_capacity"], "plates_remaining": p["plates_remaining"],
+        "plate_changer_show_count": bool(p["plate_changer_show_count"]),
+        "created_at": _iso(p["created_at"]), "updated_at": _iso(p["updated_at"]),
+    })
+    return out
+
+
+def printers_list(include_secrets: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute(f"SELECT {_PRINTER_COLUMNS} FROM printers ORDER BY name, id").fetchall()
+        return 200, [_printer_response(dict(r), include_secrets) for r in rows]
+    finally:
+        con.close()
+
+
+def printers_get(printer_id: int, include_secrets: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        printer = _load_printer(con, printer_id)
+        if printer is None:
+            return 404, {"detail": "Printer not found"}
+        return 200, _printer_response(printer, include_secrets)
+    finally:
+        con.close()
+
+
+def printers_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        plate_capacity = _opt_int(payload, "plate_capacity", None, 1, 999)
+        plates_remaining = _opt_int(payload, "plates_remaining", None, 0, 999)
+        if plate_capacity is not None and plates_remaining is not None and plates_remaining > plate_capacity:
+            raise _ValidationError(400, "plates_remaining cannot exceed plate_capacity")
+        fields = {
+            "name": _req_str(payload, "name", 100),
+            "serial_number": _req_str(payload, "serial_number", 50),
+            "ip_address": _req_str(payload, "ip_address", 253),
+            "access_code": _req_str(payload, "access_code", 20),
+            "model": _opt_str(payload, "model", 50),
+            "location": _opt_str(payload, "location", 100),
+            "auto_archive": _opt_bool(payload, "auto_archive", True),
+            "external_camera_url": _opt_str(payload, "external_camera_url", 500),
+            "external_camera_type": _opt_str(payload, "external_camera_type", 20),
+            "external_camera_enabled": _opt_bool(payload, "external_camera_enabled", False),
+            "external_camera_snapshot_url": _opt_str(payload, "external_camera_snapshot_url", 500),
+            "camera_rotation": _opt_int(payload, "camera_rotation", 0),
+            "camera_light_auto": _opt_bool(payload, "camera_light_auto", False),
+            "plate_detection_enabled": _opt_bool(payload, "plate_detection_enabled", False),
+            "plate_capacity": plate_capacity,
+            "plates_remaining": plates_remaining,
+            "plate_changer_show_count": _opt_bool(payload, "plate_changer_show_count", True),
+            "require_plate_clear": _opt_bool(payload, "require_plate_clear", None),
+        }
+        con = db_connect()
+        try:
+            if con.execute("SELECT 1 FROM printers WHERE serial_number = ?", (fields["serial_number"],)).fetchone():
+                raise _ValidationError(400, "Printer with this serial number already exists")
+            columns = list(fields.keys())
+            cur = con.execute(
+                f"INSERT INTO printers ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+                [fields[c] for c in columns],
+            )
+            con.commit()
+            printer = _load_printer(con, int(cur.lastrowid))
+            return 200, _printer_response(printer, True)
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def printers_update(printer_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _load_printer(con, printer_id)
+        if row is None:
+            return 404, {"detail": "Printer not found"}
+        try:
+            if not isinstance(payload, dict):
+                raise _ValidationError(422)
+            updates: dict[str, object] = {}
+            if payload.get("name") is not None:
+                updates["name"] = _req_str(payload, "name", 100)
+            if payload.get("ip_address") is not None:
+                updates["ip_address"] = _req_str(payload, "ip_address", 253)
+            if payload.get("access_code") is not None:
+                updates["access_code"] = _req_str(payload, "access_code", 20)
+            for key, max_len in (("model", 50), ("location", 100), ("external_camera_url", 500),
+                                 ("external_camera_type", 20), ("external_camera_snapshot_url", 500)):
+                if payload.get(key) is not None:
+                    updates[key] = _opt_str(payload, key, max_len)
+            for key in ("is_active", "auto_archive", "external_camera_enabled", "camera_light_auto",
+                        "plate_detection_enabled", "plate_changer_show_count", "require_plate_clear"):
+                if payload.get(key) is not None:
+                    updates[key] = _opt_bool(payload, key, None)
+            if payload.get("print_hours_offset") is not None:
+                updates["print_hours_offset"] = _opt_num(payload, "print_hours_offset", 0.0)
+            if payload.get("wear_cost_per_hour") is not None:
+                updates["wear_cost_per_hour"] = _opt_num(payload, "wear_cost_per_hour", 0.0, 0, 100000)
+            if payload.get("dispatch_priority") is not None:
+                updates["dispatch_priority"] = _opt_int(payload, "dispatch_priority", 0, 0, 100000)
+            if payload.get("camera_rotation") is not None:
+                updates["camera_rotation"] = _opt_int(payload, "camera_rotation", 0)
+            capacity = row["plate_capacity"]
+            remaining = row["plates_remaining"]
+            if payload.get("plate_capacity") is not None:
+                capacity = _opt_int(payload, "plate_capacity", None, 1, 999)
+                updates["plate_capacity"] = capacity
+                if payload.get("plates_remaining") is None and (row["plate_capacity"] is None or row["plates_remaining"] is None):
+                    remaining = capacity
+                    updates["plates_remaining"] = remaining
+            if payload.get("plates_remaining") is not None:
+                remaining = _opt_int(payload, "plates_remaining", None, 0, 999)
+                updates["plates_remaining"] = remaining
+            if capacity is not None and remaining is not None and remaining > capacity:
+                raise _ValidationError(400, "plates_remaining cannot exceed plate_capacity")
+            if updates:
+                assignments = ", ".join(f"{k} = ?" for k in updates)
+                con.execute(
+                    f"UPDATE printers SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    [*updates.values(), printer_id],
+                )
+                con.commit()
+            return 200, _printer_response(_load_printer(con, printer_id), True)
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+    finally:
+        con.close()
+
+
+def printers_delete(printer_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _load_printer(con, printer_id) is None:
+            return 404, {"detail": "Printer not found"}
+        con.execute("DELETE FROM group_printers WHERE printer_id = ?", (printer_id,))
+        con.execute("DELETE FROM printers WHERE id = ?", (printer_id,))
+        con.commit()
+        return 200, {"message": "Printer deleted successfully"}
+    finally:
+        con.close()
+
+
+# -- Inventory locations ------------------------------------------------------
+
+def _location_key(name: str) -> str:
+    return name.strip().lower()
+
+
+def _location_response(con: sqlite3.Connection, row: sqlite3.Row | dict) -> dict:
+    count = con.execute(
+        "SELECT count(*) FROM spool WHERE location_id = ? AND archived_at IS NULL", (row["id"],)
+    ).fetchone()[0]
+    return {
+        "id": int(row["id"]), "name": row["name"], "identifier": row["identifier"],
+        "spool_count": int(count), "created_at": _iso(row["created_at"]), "updated_at": _iso(row["updated_at"]),
+    }
+
+
+def locations_list() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute("SELECT * FROM locations").fetchall()
+        rows = sorted(rows, key=lambda r: (r["name"].lower(), r["id"]))
+        return 200, [_location_response(con, r) for r in rows]
+    finally:
+        con.close()
+
+
+def locations_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        name = _req_str(payload, "name", 255).strip()
+        if not name:
+            raise _ValidationError(422)
+        identifier = _opt_str(payload, "identifier", 100)
+        key = _location_key(name)
+        con = db_connect()
+        try:
+            if con.execute("SELECT 1 FROM locations WHERE name_key = ?", (key,)).fetchone():
+                return 409, {"detail": "A location with this name already exists"}
+            cur = con.execute(
+                "INSERT INTO locations (name, name_key, identifier, created_at, updated_at) "
+                "VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                (name, key, identifier if identifier else None),
+            )
+            con.commit()
+            row = con.execute("SELECT * FROM locations WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return 201, _location_response(con, row)
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def locations_update(location_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT * FROM locations WHERE id = ?", (location_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Location not found"}
+        try:
+            if not isinstance(payload, dict):
+                raise _ValidationError(422)
+            new_name = row["name"]
+            new_key = row["name_key"]
+            if payload.get("name") is not None:
+                candidate = _req_str(payload, "name", 255).strip()
+                if not candidate:
+                    raise _ValidationError(422)
+                if candidate != row["name"]:
+                    key = _location_key(candidate)
+                    other = con.execute("SELECT id FROM locations WHERE name_key = ?", (key,)).fetchone()
+                    if other is not None and int(other["id"]) != location_id:
+                        return 409, {"detail": "A location with this name already exists"}
+                    new_name = candidate
+                    new_key = key
+            identifier = row["identifier"]
+            if payload.get("identifier") is not None:
+                identifier = _opt_str(payload, "identifier", 100) or None
+            con.execute(
+                "UPDATE locations SET name = ?, name_key = ?, identifier = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (new_name, new_key, identifier, location_id),
+            )
+            if new_name != row["name"]:
+                con.execute(
+                    "UPDATE spool SET storage_location = ?, updated_at = CURRENT_TIMESTAMP WHERE location_id = ?",
+                    (new_name, location_id),
+                )
+            con.commit()
+            fresh = con.execute("SELECT * FROM locations WHERE id = ?", (location_id,)).fetchone()
+            return 200, _location_response(con, fresh)
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+    finally:
+        con.close()
+
+
+def locations_delete(location_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if con.execute("SELECT 1 FROM locations WHERE id = ?", (location_id,)).fetchone() is None:
+            return 404, {"detail": "Location not found"}
+        count = con.execute(
+            "SELECT count(*) FROM spool WHERE location_id = ? AND archived_at IS NULL", (location_id,)
+        ).fetchone()[0]
+        if count > 0:
+            return 409, {"detail": "Location has spools assigned and cannot be deleted"}
+        con.execute("DELETE FROM locations WHERE id = ?", (location_id,))
+        con.commit()
+        return 200, {"status": "deleted"}
+    finally:
+        con.close()
+
+
+# -- Inventory spools ---------------------------------------------------------
+
+_SPOOL_COLUMNS = (
+    "id, material, subtype, color_name, rgba, extra_colors, effect_type, brand, label_weight, core_weight, "
+    "core_weight_catalog_id, weight_used, weight_used_baseline, weight_locked, last_scale_weight, last_weighed_at, "
+    "slicer_filament, slicer_filament_name, nozzle_temp_min, nozzle_temp_max, note, added_full, category, "
+    "low_stock_threshold_pct, material_number, cost_per_kg, storage_location, location_id, last_used, last_dried_at, "
+    "last_dried_temp, last_dried_hours, encode_time, tag_uid, tray_uuid, data_origin, tag_type, archived_at, "
+    "created_at, updated_at"
+)
+_SPOOL_WRITE_COLUMNS = [c.strip() for c in _SPOOL_COLUMNS.split(",") if c.strip() not in ("id", "created_at", "updated_at")]
+
+
+def _load_spool(con: sqlite3.Connection, spool_id: int) -> dict | None:
+    row = con.execute(f"SELECT {_SPOOL_COLUMNS} FROM spool WHERE id = ?", (spool_id,)).fetchone()
+    return None if row is None else dict(row)
+
+
+def _spool_response(s: dict) -> dict:
+    return {
+        "material": s["material"], "subtype": s["subtype"] or "", "color_name": s["color_name"] or "",
+        "rgba": s["rgba"], "extra_colors": s["extra_colors"] or "", "effect_type": s["effect_type"] or "",
+        "brand": s["brand"] or "", "label_weight": int(s["label_weight"]), "core_weight": int(s["core_weight"]),
+        "core_weight_catalog_id": s["core_weight_catalog_id"],
+        "weight_used": float(s["weight_used"]), "weight_used_baseline": float(s["weight_used_baseline"]),
+        "slicer_filament": s["slicer_filament"] or "", "slicer_filament_name": s["slicer_filament_name"] or "",
+        "nozzle_temp_min": s["nozzle_temp_min"], "nozzle_temp_max": s["nozzle_temp_max"],
+        "note": s["note"] or "", "tag_uid": s["tag_uid"] or "", "tray_uuid": s["tray_uuid"] or "",
+        "data_origin": s["data_origin"] or "", "tag_type": s["tag_type"] or "", "cost_per_kg": s["cost_per_kg"],
+        "weight_locked": bool(s["weight_locked"]), "last_scale_weight": s["last_scale_weight"],
+        "last_weighed_at": _iso(s["last_weighed_at"]), "category": s["category"] or "",
+        "low_stock_threshold_pct": s["low_stock_threshold_pct"], "material_number": s["material_number"] or "",
+        "storage_location": s["storage_location"] or "", "location_id": s["location_id"], "id": int(s["id"]),
+        "added_full": None if s["added_full"] is None else bool(s["added_full"]),
+        "last_used": _iso(s["last_used"]), "last_dried_at": _iso(s["last_dried_at"]),
+        "last_dried_temp": s["last_dried_temp"], "last_dried_hours": s["last_dried_hours"],
+        "encode_time": _iso(s["encode_time"]), "archived_at": _iso(s["archived_at"]),
+        "created_at": _iso(s["created_at"]), "updated_at": _iso(s["updated_at"]),
+        "k_profiles": [], "suppliers": [],
+    }
+
+
+def _normalize_extra_colors(raw: str) -> str | None:
+    tokens: list[str] = []
+    for tok in raw.split(","):
+        t = tok.strip().lstrip("#").lower()
+        if not t:
+            continue
+        if len(t) not in (6, 8):
+            return None
+        try:
+            int(t, 16)
+        except ValueError:
+            return None
+        tokens.append(t)
+    if not tokens:
+        return ""
+    if len(tokens) > 8:
+        return None
+    return ",".join(tokens)
+
+
+def _normalize_effect_type(raw: str) -> str | None:
+    t = raw.strip().lower().replace("_", "-").replace(" ", "-")
+    if not t:
+        return ""
+    return t if t in _ALLOWED_EFFECT_TYPES else None
+
+
+def _resolve_spool_location(con: sqlite3.Connection, payload: dict, values: dict) -> None:
+    if "location_id" in payload:
+        v = payload["location_id"]
+        if v is None:
+            values["location_id"] = None
+            values["storage_location"] = None
+            return
+        if not _is_integer(v) or v <= 0:
+            raise _ValidationError(422)
+        loc = con.execute("SELECT id, name FROM locations WHERE id = ?", (v,)).fetchone()
+        if loc is None:
+            raise _ValidationError(400, f"Location {v} not found")
+        values["location_id"] = int(loc["id"])
+        values["storage_location"] = loc["name"]
+        return
+    if "storage_location" in payload:
+        v = payload["storage_location"]
+        if v is None:
+            values["location_id"] = None
+            values["storage_location"] = None
+            return
+        if not isinstance(v, str):
+            raise _ValidationError(422)
+        raw = v.strip()
+        if not raw:
+            values["location_id"] = None
+            values["storage_location"] = None
+            return
+        loc = con.execute("SELECT id, name FROM locations WHERE name_key = ?", (_location_key(raw),)).fetchone()
+        if loc is not None:
+            values["location_id"] = int(loc["id"])
+            values["storage_location"] = loc["name"]
+        else:
+            values["location_id"] = None
+            values["storage_location"] = None
+
+
+def spools_list(include_archived: bool = False) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        sql = f"SELECT {_SPOOL_COLUMNS} FROM spool "
+        if not include_archived:
+            sql += "WHERE archived_at IS NULL "
+        sql += "ORDER BY material, brand, color_name, id"
+        return 200, [_spool_response(dict(r)) for r in con.execute(sql).fetchall()]
+    finally:
+        con.close()
+
+
+def spools_get(spool_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        spool = _load_spool(con, spool_id)
+        if spool is None:
+            return 404, {"detail": "Spool not found"}
+        return 200, _spool_response(spool)
+    finally:
+        con.close()
+
+
+def _spool_validate_common(payload: dict) -> dict:
+    """Validates the shared optional fields and returns column overrides."""
+    values: dict[str, object] = {}
+    for key, max_len in (("subtype", 50), ("color_name", 100), ("brand", 100), ("slicer_filament", 50),
+                         ("slicer_filament_name", 100), ("note", 500), ("category", 50), ("tag_uid", 32),
+                         ("tray_uuid", 32), ("data_origin", 20), ("tag_type", 20)):
+        if key in payload and payload[key] is not None:
+            values[key] = _opt_str(payload, key, max_len) or None
+    if payload.get("rgba") is not None:
+        rgba = _opt_str(payload, "rgba", 8)
+        if rgba:
+            if len(rgba) != 8:
+                raise _ValidationError(422)
+            try:
+                int(rgba, 16)
+            except ValueError:
+                raise _ValidationError(422) from None
+            values["rgba"] = rgba
+        else:
+            values["rgba"] = None
+    if payload.get("extra_colors") is not None:
+        raw = _opt_str(payload, "extra_colors", 255) or ""
+        cleaned = _normalize_extra_colors(raw)
+        if cleaned is None:
+            raise _ValidationError(422)
+        values["extra_colors"] = cleaned or None
+    if payload.get("effect_type") is not None:
+        raw = _opt_str(payload, "effect_type", 50) or ""
+        cleaned = _normalize_effect_type(raw)
+        if cleaned is None:
+            raise _ValidationError(422)
+        values["effect_type"] = cleaned or None
+    if payload.get("material_number") is not None:
+        values["material_number"] = (_opt_str(payload, "material_number", 64) or "").strip() or None
+    if "label_weight" in payload and payload["label_weight"] is not None:
+        values["label_weight"] = _opt_int(payload, "label_weight", 1000)
+    if "core_weight" in payload and payload["core_weight"] is not None:
+        values["core_weight"] = _opt_int(payload, "core_weight", 250)
+    if "core_weight_catalog_id" in payload and payload["core_weight_catalog_id"] is not None:
+        values["core_weight_catalog_id"] = _opt_int(payload, "core_weight_catalog_id", None)
+    if "nozzle_temp_min" in payload and payload["nozzle_temp_min"] is not None:
+        values["nozzle_temp_min"] = _opt_int(payload, "nozzle_temp_min", None)
+    if "nozzle_temp_max" in payload and payload["nozzle_temp_max"] is not None:
+        values["nozzle_temp_max"] = _opt_int(payload, "nozzle_temp_max", None)
+    if "low_stock_threshold_pct" in payload and payload["low_stock_threshold_pct"] is not None:
+        values["low_stock_threshold_pct"] = _opt_int(payload, "low_stock_threshold_pct", None, 1, 99)
+    if "cost_per_kg" in payload and payload["cost_per_kg"] is not None:
+        values["cost_per_kg"] = _opt_num(payload, "cost_per_kg", None, 0)
+    if "weight_used_baseline" in payload and payload["weight_used_baseline"] is not None:
+        values["weight_used_baseline"] = _opt_num(payload, "weight_used_baseline", 0.0)
+    if "added_full" in payload and payload["added_full"] is not None:
+        values["added_full"] = 1 if _opt_bool(payload, "added_full", None) else 0
+    if "weight_locked" in payload and payload["weight_locked"] is not None:
+        values["weight_locked"] = 1 if _opt_bool(payload, "weight_locked", None) else 0
+    return values
+
+
+def spools_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        values: dict[str, object] = {c: None for c in _SPOOL_WRITE_COLUMNS}
+        values.update({
+            "material": _req_str(payload, "material", 50), "label_weight": 1000, "core_weight": 250,
+            "weight_used": 0.0, "weight_used_baseline": 0.0, "weight_locked": 0,
+        })
+        weight_used = _opt_num(payload, "weight_used", 0.0, 0)
+        values["weight_used"] = weight_used
+        values.update({k: (None if v is None else v) for k, v in _spool_validate_common(payload).items()})
+        last_dried = _opt_dt(payload, "last_dried_at")
+        if last_dried is not None:
+            values["last_dried_at"] = last_dried
+        if payload.get("weight_locked") is None and (weight_used or 0) > 0:
+            values["weight_locked"] = 1
+        con = db_connect()
+        try:
+            _resolve_spool_location(con, payload, values)
+            columns = _SPOOL_WRITE_COLUMNS
+            cur = con.execute(
+                f"INSERT INTO spool ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+                [values[c] for c in columns],
+            )
+            con.commit()
+            return 200, _spool_response(_load_spool(con, int(cur.lastrowid)))
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def spools_update(spool_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        existing = _load_spool(con, spool_id)
+        if existing is None:
+            return 404, {"detail": "Spool not found"}
+        try:
+            if not isinstance(payload, dict):
+                raise _ValidationError(422)
+            values = {c: existing[c] for c in _SPOOL_WRITE_COLUMNS}
+            if payload.get("material") is not None:
+                values["material"] = _req_str(payload, "material", 50)
+            values.update({k: v for k, v in _spool_validate_common(payload).items()})
+            if payload.get("weight_used") is not None:
+                values["weight_used"] = _opt_num(payload, "weight_used", 0.0, 0)
+                if payload.get("weight_locked") is None:
+                    values["weight_locked"] = 1
+            if payload.get("last_dried_at") is not None:
+                last_dried = _opt_dt(payload, "last_dried_at")
+                values["last_dried_at"] = last_dried
+                values["last_dried_temp"] = None
+                values["last_dried_hours"] = None
+            _resolve_spool_location(con, payload, values)
+            assignments = ", ".join(f"{c} = ?" for c in _SPOOL_WRITE_COLUMNS)
+            con.execute(
+                f"UPDATE spool SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [*[values[c] for c in _SPOOL_WRITE_COLUMNS], spool_id],
+            )
+            con.commit()
+            return 200, _spool_response(_load_spool(con, spool_id))
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+    finally:
+        con.close()
+
+
+def spools_delete(spool_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _load_spool(con, spool_id) is None:
+            return 404, {"detail": "Spool not found"}
+        con.execute("DELETE FROM spool WHERE id = ?", (spool_id,))
+        con.commit()
+        return 200, {"status": "deleted"}
+    finally:
+        con.close()
+
+
 # ---- settings subset (mirrors components/bam_storage/bam_storage.cpp) ------
 
 
@@ -2164,24 +3370,21 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, code: int, obj: object, www_auth: bool = False) -> None:
+    def _json(self, code: int, obj: object, www_auth: bool = False,
+              headers: dict[str, str] | None = None) -> None:
+        body = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         if www_auth:
-            # Header must be sent before end_headers(); replicate _send here.
-            body = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
             self.send_header("WWW-Authenticate", "Bearer")
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-            return
-        self._send(
-            code,
-            "application/json; charset=utf-8",
-            (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"),
-        )
+        if headers:
+            for key, value in headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _error(self, code: int, detail: str) -> None:
         self._json(code, {"detail": detail})
@@ -2226,20 +3429,67 @@ class Handler(BaseHTTPRequestHandler):
     def _auth_endpoint(self, path: str) -> bool:
         if not path.startswith("/api/v1/auth/"):
             return False
-        if path == "/api/v1/auth/status" and self.command in ("GET", "HEAD"):
-            self._json(200, auth_status())
-            return True
-        if path == "/api/v1/auth/me" and self.command in ("GET", "HEAD"):
-            status, body, www = auth_me(self.headers.get("Authorization"), self.headers.get("X-API-Key"))
-            self._json(status, body, www)
-            return True
+        auth = self.headers.get("Authorization")
+        if self.command in ("GET", "HEAD"):
+            if path == "/api/v1/auth/status":
+                self._json(200, auth_status())
+                return True
+            if path == "/api/v1/auth/me":
+                status, body, www = auth_me(auth, self.headers.get("X-API-Key"))
+                self._json(status, body, www)
+                return True
+            if path == "/api/v1/auth/2fa/status":
+                status, body, www = auth_2fa_status(auth)
+                self._json(status, body, www)
+                return True
         if self.command == "POST":
             if path == "/api/v1/auth/logout":
-                status, body = auth_logout(self.headers.get("Authorization"))
+                status, body = auth_logout(auth)
                 self._json(status, body)
                 return True
             if path == "/api/v1/auth/disable":
-                status, body, www = auth_disable(self.headers.get("Authorization"))
+                status, body, www = auth_disable(auth)
+                self._json(status, body, www)
+                return True
+            if path == "/api/v1/auth/2fa/verify":
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                challenge = ""
+                for part in self.headers.get("Cookie", "").split(";"):
+                    key, _, value = part.strip().partition("=")
+                    if key == "2fa_challenge":
+                        challenge = value.strip()
+                status, body, www = auth_2fa_verify(payload, challenge)
+                self._json(status, body, www)
+                return True
+            if path == "/api/v1/auth/2fa/totp/setup":
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    payload_setup: object = {}
+                else:
+                    payload_setup, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                status, body, www = auth_2fa_totp_setup(auth, payload_setup)
+                self._json(status, body, www)
+                return True
+            two_fa_posts = {
+                "/api/v1/auth/2fa/totp/enable": auth_2fa_totp_enable,
+                "/api/v1/auth/2fa/totp/disable": auth_2fa_totp_disable,
+                "/api/v1/auth/2fa/totp/regenerate-backup-codes": auth_2fa_totp_regenerate,
+            }
+            if path in two_fa_posts:
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                status, body, www = two_fa_posts[path](auth, payload)
                 self._json(status, body, www)
                 return True
             if path in ("/api/v1/auth/setup", "/api/v1/auth/login"):
@@ -2250,9 +3500,26 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/v1/auth/setup":
                     status, body = auth_setup(payload)
                     self._json(status, body)
-                else:
-                    status, body, www = auth_login(payload, self.client_address[0])
-                    self._json(status, body, www)
+                    return True
+                status, body, www = auth_login(payload, self.client_address[0])
+                headers: dict[str, str] = {}
+                if status == 200 and isinstance(body, dict) and body.get("requires_2fa"):
+                    # Bind the pre-auth token to a challenge cookie (upstream 2fa_challenge).
+                    challenge = secrets.token_urlsafe(32)
+                    con = db_connect()
+                    try:
+                        con.execute(
+                            "UPDATE auth_ephemeral_tokens SET challenge_id = ? "
+                            "WHERE token = ? AND token_type = 'pre_auth'",
+                            (challenge, body["pre_auth_token"]),
+                        )
+                        con.commit()
+                    finally:
+                        con.close()
+                    headers["Set-Cookie"] = (
+                        f"2fa_challenge={challenge}; HttpOnly; Path=/api/v1/auth/2fa; Max-Age=300; SameSite=Lax"
+                    )
+                self._json(status, body, www, headers=headers)
                 return True
         self._error(404, "Not Found")
         return True
@@ -2406,6 +3673,161 @@ class Handler(BaseHTTPRequestHandler):
             self._route_groups(method, rest)
         return True
 
+    @staticmethod
+    def _sees_printer_secrets(caller: dict) -> bool:
+        return (not caller.get("auth_enabled")) or bool(caller.get("is_admin")) or bool(caller.get("via_jwt"))
+
+    def _domain_request(self, path: str, method: str, query: str = "") -> bool:
+        printer_prefixes = ("/api/v1/printers", "/api/v1/inventory/locations", "/api/v1/inventory/spools")
+        if not any(path == prefix or path.startswith(prefix + "/") for prefix in printer_prefixes):
+            return False
+        segs = [s for s in path.split("/") if s]
+        if path == "/api/v1/printers" or path.startswith("/api/v1/printers/"):
+            rest = segs[3:]
+            if not rest:
+                if method == "GET":
+                    res = self._authorize(("printers:read",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    self._result(*printers_list(self._sees_printer_secrets(res["caller"])))
+                    return True
+                if method == "POST":
+                    res = self._authorize(("printers:create",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    payload, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                    self._result(*printers_create(payload))
+                    return True
+                self._error(405, "Method Not Allowed")
+                return True
+            if len(rest) != 1 or not rest[0].isdigit():
+                self._error(404, "Not Found")
+                return True
+            printer_id = int(rest[0])
+            spec = {"GET": (("printers:read",), False), "PATCH": (("printers:update",), False),
+                    "DELETE": (("printers:delete",), False)}.get(method)
+            if spec is None:
+                self._error(405, "Method Not Allowed")
+                return True
+            res = self._authorize(spec[0])
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return True
+            if method == "GET":
+                self._result(*printers_get(printer_id, self._sees_printer_secrets(res["caller"])))
+                return True
+            if method == "PATCH":
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*printers_update(printer_id, payload))
+                return True
+            self._result(*printers_delete(printer_id))
+            return True
+
+        if path == "/api/v1/inventory/locations" or path.startswith("/api/v1/inventory/locations/"):
+            rest = segs[4:]
+            if not rest:
+                if method == "GET":
+                    res = self._authorize(("inventory:read",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    self._result(*locations_list())
+                    return True
+                if method == "POST":
+                    res = self._authorize(("inventory:update",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    payload, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                    self._result(*locations_create(payload))
+                    return True
+                self._error(405, "Method Not Allowed")
+                return True
+            if len(rest) != 1 or not rest[0].isdigit():
+                self._error(404, "Not Found")
+                return True
+            location_id = int(rest[0])
+            if method not in ("PATCH", "DELETE"):
+                self._error(405, "Method Not Allowed")
+                return True
+            res = self._authorize(("inventory:update",))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return True
+            if method == "DELETE":
+                self._result(*locations_delete(location_id))
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            self._result(*locations_update(location_id, payload))
+            return True
+
+        # /api/v1/inventory/spools
+        rest = segs[4:]
+        if not rest:
+            if method == "GET":
+                res = self._authorize(("inventory:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                include_archived = False
+                for pair in query.split("&"):
+                    key, _, value = pair.partition("=")
+                    if key == "include_archived" and value in ("true", "True", "1"):
+                        include_archived = True
+                self._result(*spools_list(include_archived))
+                return True
+            if method == "POST":
+                res = self._authorize(("inventory:update",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*spools_create(payload))
+                return True
+            self._error(405, "Method Not Allowed")
+            return True
+        if len(rest) != 1 or not rest[0].isdigit():
+            self._error(404, "Not Found")
+            return True
+        spool_id = int(rest[0])
+        spec = {"GET": ("inventory:read",), "PATCH": ("inventory:update",), "DELETE": ("inventory:update",)}.get(method)
+        if spec is None:
+            self._error(405, "Method Not Allowed")
+            return True
+        res = self._authorize((spec,))
+        if not res["allowed"]:
+            self._send_gate_failure(res)
+            return True
+        if method == "GET":
+            self._result(*spools_get(spool_id))
+            return True
+        if method == "PATCH":
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            self._result(*spools_update(spool_id, payload))
+            return True
+        self._result(*spools_delete(spool_id))
+        return True
+
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
@@ -2424,6 +3846,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._auth_endpoint(path):
             return
         if self._admin_request(path, "GET"):
+            return
+        if self._domain_request(path, "GET", urlparse(self.path).query):
             return
         if path in ("/", "/index.html"):
             self._serve_file(SIM_WEB / "index.html", "text/html; charset=utf-8", cache=False)
@@ -2472,6 +3896,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._admin_request(path, method):
             return
+        if self._domain_request(path, method, urlparse(self.path).query):
+            return
         self._error(404, "Not Found")
 
     def do_PUT(self) -> None:  # noqa: N802
@@ -2481,16 +3907,20 @@ class Handler(BaseHTTPRequestHandler):
         self._handle_settings_update("PATCH")
 
     def do_DELETE(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
-        if self._admin_request(path, "DELETE"):
+        parsed = urlparse(self.path)
+        if self._admin_request(parsed.path, "DELETE"):
+            return
+        if self._domain_request(parsed.path, "DELETE", parsed.query):
             return
         self._error(404, "Not Found")
 
     def do_POST(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
-        if self._auth_endpoint(path):
+        parsed = urlparse(self.path)
+        if self._auth_endpoint(parsed.path):
             return
-        if self._admin_request(path, "POST"):
+        if self._admin_request(parsed.path, "POST"):
+            return
+        if self._domain_request(parsed.path, "POST", parsed.query):
             return
         self._error(404, "Not Found")
 
@@ -2522,13 +3952,15 @@ def main() -> int:
         _load_or_create_jwt_secret()
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"BambuTagger-BamBuddy-P4 simulation (Phase 1c) listening on http://{args.host}:{args.port}")
+    print(f"BambuTagger-BamBuddy-P4 simulation (Phase 1d/2) listening on http://{args.host}:{args.port}")
     print("  GET  /api/health                      -> simulated P4 health JSON (incl. database)")
     print("  GET/PUT/PATCH /api/v1/settings        -> SQLite-backed settings subset (.sim/bambuddy.db)")
     print("  GET  /api/v1/auth/status              -> auth state (setup_completed/auth_enabled)")
     print("  POST /api/v1/auth/setup|login|logout|disable, GET /api/v1/auth/me")
+    print("  POST /api/v1/auth/2fa/totp/setup|enable|disable|regenerate-backup-codes, /2fa/verify")
     print("  /api/v1/api-keys, /api/v1/users, /api/v1/groups -> Phase-1c admin APIs (permission-gated)")
-    print("  GET  /                                -> Phase-1c web UI preview")
+    print("  /api/v1/printers, /api/v1/inventory/locations|spools -> Phase-2 domain APIs")
+    print("  GET  /                                -> Phase-1d/2 web UI preview")
     print(f"  SD mount: {'disabled (--no-sd)' if args.no_sd else 'simulated mounted at /sdcard/bambuddy'}")
     print("Press Ctrl+C to stop.")
     try:
