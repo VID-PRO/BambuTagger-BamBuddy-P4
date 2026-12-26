@@ -1,7 +1,8 @@
 idf_component_register(
-    SRCS "main.cpp"
+    SRCS "main.cpp" "http_api.cpp"
     INCLUDE_DIRS "."
     REQUIRES
+        bam_storage
         esp_http_server
         esp_eth
         esp_netif

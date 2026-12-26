@@ -38,24 +38,42 @@ installation's data can be copied to the card. `main/board_config.h` defines
 
 ## SQLite on SD
 
-The database is a normal SQLite 3 file opened through a custom VFS on top of ESP-IDF FATFS
-(plus a memory/PSRAM page cache). Planned settings:
+Implemented in Phase 1 using the managed component `chunlinboss/esp_sqlite3` (0.3.3, SQLite
+3.54.1; see `main/idf_component.yml` and `components/bam_storage/`). The component provides an
+ESP-IDF VFS adapter (real `.journal` files, locks, `ftruncate`, WAL/FTS5 compile options) and a
+PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`):
 
 - `PRAGMA page_size=4096;`
-- `PRAGMA journal_mode=DELETE;` (or `TRUNCATE`) — avoid WAL by default because FatFS lacks
-  POSIX shared-memory locking semantics; WAL requires careful single-writer/SD-flush handling.
-- `PRAGMA synchronous=NORMAL;` (review trade-off; use `FULL` if power loss safety matters more
-  than write performance).
-- `PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000;`
-- `PRAGMA foreign_keys=ON;` for schema compatibility.
-- A single DB worker task owns writes; readers either use the same serialized connection or a
-  dedicated read connection with strict busy handling. Never hold SQLite locks across network or
-  HTTP work.
-- SQLite's page cache can be sized in PSRAM (e.g. 4–8 MB); the file stays on SD.
-- SD card wear/corruption: minimize write amplification (batch commits, avoid synchronous log
-  writes on every event), keep VACUUM/backup features off the hot path, offer a maintenance
-  "backup DB" action (SQLite online backup to `backups/`), and always write config/DB temp files
-  via rename where FatFS allows.
+- `PRAGMA journal_mode=DELETE;` — rollback journal instead of WAL on FatFS/SD
+- `PRAGMA synchronous=FULL;` — durability first; tune to NORMAL later after power-loss testing
+- `PRAGMA foreign_keys=ON;`
+- `PRAGMA temp_store=MEMORY;`
+- `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
+- `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
+
+Schema created on first open (upstream-compatible base):
+
+```sql
+CREATE TABLE IF NOT EXISTS settings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  key VARCHAR(100) NOT NULL UNIQUE,
+  value TEXT NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_settings_key ON settings (key);
+CREATE TABLE IF NOT EXISTS bam_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT OR IGNORE INTO bam_meta (key, value) VALUES ('schema_version', '1');
+```
+
+The SQLite compile profile is `FULL` (WAL-capable build, FTS5, RTREE, JSON) so later phases
+can use FTS5 for archive search; the current runtime opens with `DELETE` journal mode.
+
+- A single DB mutex serializes access inside the firmware; future service workers should go
+  through a DB worker/task rather than long-blocking HTTP handlers.
+- SD card wear/corruption: minimize write amplification, keep VACUUM/backup off the hot path,
+  offer a maintenance "backup DB" action (SQLite online backup to `backups/`), and always
+  write config/DB temp files via rename where FatFS allows.
 
 ## Flash / NVS split
 

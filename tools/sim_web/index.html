@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BambuTagger · BamBuddy P4 · Simulation</title>
+  <link rel="icon" href="/favicon.ico">
+  <style>
+    :root {
+      --bg: #111312;
+      --panel: #1b1e1c;
+      --panel-2: #242824;
+      --line: #343a35;
+      --text: #f2f5f2;
+      --soft: #b9c3ba;
+      --muted: #7d8a80;
+      --accent: #00c64d;
+      --accent-2: #00ae42;
+      --amber: #ffb84a;
+      --blue: #65b8ff;
+      --red: #ff6b7a;
+      --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(1200px 600px at 15% -10%, rgba(0, 198, 77, .14), transparent 60%), var(--bg);
+      color: var(--text);
+      font: 14px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre, .mono { font-family: var(--mono); }
+    code { color: #b8f5cf; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 56px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-logo {
+      width: 42px; height: 42px; object-fit: contain; flex-shrink: 0;
+      filter: drop-shadow(0 8px 20px rgba(0, 198, 77, .22));
+    }
+    .brand h1 { font-size: 19px; margin: 0; line-height: 1.15; letter-spacing: .2px; }
+    .brand-sub { color: var(--muted); font-size: 11.5px; letter-spacing: 1.4px; text-transform: uppercase; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px;
+      font-size: 12px; border: 1px solid var(--line); background: var(--panel); color: var(--soft);
+      white-space: nowrap;
+    }
+    .pill.is-sim { border-color: rgba(255, 184, 74, .45); color: var(--amber); background: rgba(255, 184, 74, .08); }
+    .pill.is-ok { border-color: rgba(0, 198, 77, .45); color: var(--accent); background: rgba(0, 198, 77, .08); }
+    .pill.is-off { border-color: rgba(255, 107, 122, .45); color: var(--red); background: rgba(255, 107, 122, .08); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 10px currentColor; }
+    .banner {
+      border: 1px solid rgba(255, 184, 74, .35); background: linear-gradient(90deg, rgba(255, 184, 74, .12), rgba(255, 184, 74, .03));
+      border-radius: 14px; padding: 12px 14px; display: flex; gap: 10px; align-items: flex-start;
+      color: #f4d6a2; margin-bottom: 18px; font-size: 13px;
+    }
+    .banner strong { color: var(--amber); }
+    .hero {
+      display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap;
+      margin: 22px 0 14px;
+    }
+    .hero h2 { margin: 0; font-size: 26px; letter-spacing: -.3px; }
+    .hero p { margin: 4px 0 0; color: var(--muted); max-width: 720px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; }
+    .grid.two { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+    .card {
+      border: 1px solid var(--line); border-radius: 16px; background: linear-gradient(180deg, var(--panel-2), var(--panel));
+      padding: 16px; box-shadow: 0 10px 30px rgba(0, 0, 0, .22);
+    }
+    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+    .eyebrow { font-size: 10.5px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+    .card h3 { margin: 2px 0 0; font-size: 16px; }
+    .kv { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 6px 10px; font-size: 13px; }
+    .kv dt { color: var(--muted); }
+    .kv dd { margin: 0; overflow-wrap: anywhere; }
+    .big-value { font-size: 25px; font-weight: 700; letter-spacing: -.3px; }
+    .muted { color: var(--muted); }
+    .small { font-size: 12px; }
+    .accent { color: var(--accent); }
+    .amber { color: var(--amber); }
+    .status-list { display: grid; gap: 8px; margin-top: 12px; }
+    .status-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12.5px; }
+    .status-row .name { display: flex; align-items: center; gap: 8px; color: var(--soft); }
+    .scan-line { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+    .btn {
+      appearance: none; border: 1px solid var(--line); background: #151815; color: var(--text);
+      padding: 9px 12px; border-radius: 10px; cursor: pointer; font: inherit; font-size: 13px;
+      display: inline-flex; align-items: center; gap: 7px; transition: border-color .15s, background .15s;
+    }
+    .btn:hover { border-color: rgba(0, 198, 77, .6); background: rgba(0, 198, 77, .08); }
+    .btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #04130a; border-color: transparent; font-weight: 700; }
+    .btn.primary:hover { filter: brightness(1.06); }
+    .btn[disabled] { opacity: .55; cursor: wait; }
+    pre {
+      margin: 10px 0 0; padding: 12px; border-radius: 10px; border: 1px solid var(--line);
+      background: #0c0f0d; color: #c8f3d8; font-size: 12px; overflow: auto; max-height: 290px;
+      white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .tree { list-style: none; padding: 0; margin: 10px 0 0; font-size: 12.5px; }
+    .tree li {
+      display: flex; justify-content: space-between; gap: 12px; padding: 7px 9px; border-bottom: 1px dashed rgba(255, 255, 255, .07);
+    }
+    .tree li:last-child { border-bottom: 0; }
+    .tree .path { color: var(--soft); overflow-wrap: anywhere; }
+    .tree .size { color: var(--muted); white-space: nowrap; }
+    .tree .dir { color: var(--blue); margin-right: 5px; }
+    .note { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+    .roadmap { display: grid; gap: 8px; margin-top: 10px; }
+    .roadmap-row { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; color: var(--soft); }
+    .roadmap-row .tick { color: var(--accent); font-weight: 700; }
+    .roadmap-row .todo { color: var(--muted); }
+    .error { color: var(--red); }
+    footer { margin-top: 26px; color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .footer-brand { display: inline-flex; align-items: center; gap: 10px; }
+    .footer-logo { height: 17px; width: auto; opacity: .85; }
+    .pulse { animation: pulse 1.8s ease-in-out infinite; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
+    @media (max-width: 560px) {
+      .wrap { padding: 16px 12px 40px; }
+      .kv { grid-template-columns: 105px minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <img src="/assets/logo.png" class="brand-logo" alt="BambuTagger Logo">
+        <div>
+          <h1>BambuTagger <span class="accent">·</span> BamBuddy P4</h1>
+          <div class="brand-sub">ESP32-P4-NANO-WIFI6-DB · Web-UI-Simulation</div>
+        </div>
+      </div>
+      <div class="scan-line">
+        <span class="pill is-sim"><span class="dot"></span> HOST-SIMULATION</span>
+        <span class="pill" id="conn-pill"><span class="dot"></span> verbinde …</span>
+      </div>
+    </header>
+
+    <div class="banner">
+      <span>⚠</span>
+      <div>
+        <strong>Simulation, kein echtes Gerät:</strong> Diese Seite läuft auf dem PC und bildet den
+        Phase-1-HTTP-Server der ESP32-P4-Firmware nach (<code>/api/health</code>,
+        <code>/api/v1/settings</code> aus SQLite, <code>/api/v1/auth/status</code>, SPA-Hosting).
+        Die echte Bambuddy-Web-UI (React-SPA vom Upstream) wird später von der SD-Karte unter
+        <code>/sdcard/bambuddy/static</code> ausgeliefert und hier nicht dargestellt.
+      </div>
+    </div>
+
+    <section class="hero">
+      <div>
+        <h2>Systemstatus <span class="accent">· Phase 1</span></h2>
+        <p>Simulierter Zugriff auf den P4-Server über Port 8080: Boot-Skelett mit NVS, microSD,
+           SQLite-Datenbank, 100-Mbit-Ethernet, Settings-API und SPA-Hosting. Kein Flashen erforderlich.</p>
+      </div>
+      <div class="scan-line">
+        <button class="btn primary" id="btn-refresh" type="button">Health abrufen</button>
+        <button class="btn" id="btn-log" type="button">Antwort anzeigen</button>
+      </div>
+    </section>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-head">
+          <div><div class="eyebrow">Board</div><h3>ESP32-P4</h3></div>
+          <span class="pill is-ok"><span class="dot"></span> simuliert online</span>
+        </div>
+        <dl class="kv">
+          <dt>Board</dt><dd id="board">–</dd>
+          <dt>Firmware</dt><dd id="fw" class="mono">–</dd>
+          <dt>Upstream-Ziel</dt><dd>Bambuddy <span id="upstream" class="mono">–</span></dd>
+          <dt>Laufzeit</dt><dd id="uptime" class="mono">–</dd>
+          <dt>CPU / RAM</dt><dd>2× RISC-V HP + LP · 32 MB PSRAM</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><div class="eyebrow">Speicher</div><h3>microSD-Karte</h3></div>
+          <span class="pill is-ok" id="sd-pill"><span class="dot"></span> gemountet</span>
+        </div>
+        <dl class="kv">
+          <dt>Mountpoint</dt><dd id="sd-mount" class="mono">–</dd>
+          <dt>Datenwurzel</dt><dd id="sd-data" class="mono">–</dd>
+          <dt>Datenbank</dt><dd id="sd-db" class="mono">–</dd>
+          <dt>SQLite</dt><dd id="db-state" class="mono">–</dd>
+          <dt>Medium</dt><dd>SDMMC 4-bit · GPIO 39–44 · Power 45</dd>
+        </dl>
+        <p class="note">SQLite-VFS auf SD (<code>DELETE</code>-Journal, <code>synchronous=FULL</code>,
+          1 MiB PSRAM-Page-Cache, Schema v1). Settings liegen in der Upstream-kompatiblen
+          <code>settings</code>-Tabelle (siehe <code>docs/STORAGE.md</code>).</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><div class="eyebrow">Netzwerk</div><h3>Ethernet &amp; WLAN</h3></div>
+          <span class="pill is-ok" id="eth-pill"><span class="dot"></span> Link simuliert</span>
+        </div>
+        <dl class="kv">
+          <dt>Ethernet IPv4</dt><dd id="eth-ip" class="mono">–</dd>
+          <dt>PHY</dt><dd>IP101GRI · RMII · Adresse 1</dd>
+          <dt>HTTP-Port</dt><dd class="mono">8080 (Simulation) · Gerät: 8000</dd>
+          <dt>Wi-Fi 6 / BLE</dt><dd id="wifi" class="small muted">–</dd>
+        </dl>
+        <p class="note">ESP32-C5-MINI-1U über ESP-Hosted/SDIO ist im Board verdrahtet, in Phase 0 aber
+          noch nicht gestartet.</p>
+      </div>
+    </div>
+
+    <div class="grid two" style="margin-top: 14px;">
+      <div class="card">
+        <div class="card-head">
+          <div><div class="eyebrow">API-Zugriff</div><h3>GET /api/health</h3></div>
+          <span class="pill" id="api-pill"><span class="dot"></span> bereit</span>
+        </div>
+        <p class="small muted" style="margin:0;">
+          Der Button ruft den simulierten P4-Endpunkt per <code>fetch()</code> ab – wie ein Browser
+          oder Monitoring-Tool auf das echte Gerät zugreift.
+        </p>
+        <pre id="raw">Noch nicht abgerufen. Klicke „Health abrufen“.</pre>
+        <p class="note" id="last-call">Noch keine Anfrage.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><div class="eyebrow">Vorschau</div><h3>SD-Kartenlayout</h3></div>
+          <span class="pill is-sim">Demo-Daten</span>
+        </div>
+        <ul class="tree">
+          <li><span class="path"><span class="dir">📁</span>bambuddy.db</span><span class="size">SQLite</span></li>
+          <li><span class="path"><span class="dir">📁</span>archives/</span><span class="size">3MF-Archive</span></li>
+          <li><span class="path"><span class="dir">📁</span>library/</span><span class="size">Dateibibliothek</span></li>
+          <li><span class="path"><span class="dir">📁</span>uploads/</span><span class="size">Uploads / Temp</span></li>
+          <li><span class="path"><span class="dir">📁</span>backups/</span><span class="size">DB-/Datenbackups</span></li>
+          <li><span class="path"><span class="dir">📁</span>logs/</span><span class="size">rotierende Logs</span></li>
+          <li><span class="path"><span class="dir">📁</span>static/</span><span class="size">Upstream-SPA (später)</span></li>
+          <li><span class="path"><span class="dir">📁</span>virtual_printer/</span><span class="size">Certs/Config</span></li>
+        </ul>
+        <p class="note">Pfade unter <code>/sdcard/bambuddy/</code> – kompatibel zum Upstream-DATA_DIR
+          (Details in <code>docs/STORAGE.md</code>).</p>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="card-head">
+        <div><div class="eyebrow">Nächste Schritte</div><h3>Vom Phase-0-Skelett zur vollständigen Weboberfläche</h3></div>
+      </div>
+      <div class="roadmap">
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 0:</strong> Boot, SD-Mount, Ethernet, <code>/api/health</code> (kompiliert, Simulation läuft).</span></div>
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1a:</strong> SQLite auf SD, Settings-API (<code>/api/v1/settings</code>), statische SPA-Auslieferung von <code>/sdcard/bambuddy/static</code> inkl. Platzhalter-Seite.</span></div>
+        <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 1b:</strong> Auth-Kern (Setup/Login/JWT/API-Keys), weitere <code>/api/v1</code>-Routen, ESP32-C5 Wi-Fi 6 via ESP-Hosted.</span></div>
+        <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 2:</strong> Drucker, MQTT/FTPS, Inventar/Spulen, Archive/3MF, WebSocket-Updates.</span></div>
+        <div class="roadmap-row"><span class="todo">○</span><span><strong>Upstream-Sync:</strong> <code>python scripts/import_upstream.py report --ref main</code> → Änderungen gezielt auf den P4-Port abbilden.</span></div>
+      </div>
+    </div>
+
+    <footer>
+      <span class="footer-brand"><img src="/assets/klein.png" class="footer-logo" alt="BambuTagger">BambuTagger-BamBuddy-P4 · Host-Simulation der Phase-0-Web-UI</span>
+      <span><a href="https://github.com/VID-PRO/BambuTagger-BamBuddy-P4" target="_blank" rel="noreferrer">GitHub-Repository</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let busy = false;
+
+    function fmtUptime(ms) {
+      const s = Math.floor(ms / 1000);
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      return `${h}h ${String(m).padStart(2, '0')}m ${String(r).padStart(2, '0')}s`;
+    }
+
+    function setPill(el, ok, text) {
+      el.classList.toggle('is-ok', ok);
+      el.classList.toggle('is-off', !ok);
+      el.innerHTML = `<span class="dot"></span> ${text}`;
+    }
+
+    function render(data, rawText) {
+      $('board').textContent = data.board || '–';
+      $('fw').textContent = data.firmware_version || '–';
+      $('upstream').textContent = data.upstream_target || '–';
+      $('uptime').textContent = fmtUptime(data.uptime_ms || 0);
+      const st = data.storage || {};
+      $('sd-mount').textContent = st.mount || '–';
+      $('sd-data').textContent = st.data_dir || '–';
+      $('sd-db').textContent = st.database || '–';
+      setPill($('sd-pill'), !!st.sdcard_mounted, st.sdcard_mounted ? 'gemountet' : 'nicht gemountet');
+      const db = data.database || {};
+      $('db-state').textContent = db.ready
+        ? `${db.sqlite_version} · ${db.journal_mode} · v${db.schema_version} · ${db.table_count} Tabellen`
+        : (db.error || 'nicht bereit');
+      const net = data.network || {};
+      $('eth-ip').textContent = net.ethernet_ip || '–';
+      $('wifi').textContent = net.wifi || '–';
+      setPill($('eth-pill'), !!net.ethernet_has_ip, net.ethernet_has_ip ? 'Link simuliert' : 'kein Link');
+      if (typeof rawText === 'string') $('raw').textContent = rawText;
+    }
+
+    async function fetchHealth(showRaw = true) {
+      if (busy) return;
+      busy = true;
+      $('btn-refresh').disabled = true;
+      $('btn-log').disabled = true;
+      setPill($('api-pill'), true, 'lädt …');
+      const started = performance.now();
+      try {
+        const res = await fetch('/api/health', { cache: 'no-store' });
+        const text = await res.text();
+        const data = JSON.parse(text);
+        const ms = Math.round(performance.now() - started);
+        render(data, showRaw ? text.trim() : undefined);
+        setPill($('conn-pill'), true, 'verbunden');
+        setPill($('api-pill'), res.ok, res.ok ? `HTTP ${res.status}` : `HTTP ${res.status}`);
+        $('last-call').textContent =
+          `Zuletzt: GET /api/health → HTTP ${res.status} in ${ms} ms · ${new Date().toLocaleTimeString('de-DE')}`;
+      } catch (err) {
+        setPill($('conn-pill'), false, 'nicht erreichbar');
+        setPill($('api-pill'), false, 'Fehler');
+        $('last-call').textContent = `Fehler: ${err}`;
+        $('raw').textContent = String(err);
+      } finally {
+        busy = false;
+        $('btn-refresh').disabled = false;
+        $('btn-log').disabled = false;
+      }
+    }
+
+    $('btn-refresh').addEventListener('click', () => fetchHealth(true));
+    $('btn-log').addEventListener('click', () => fetchHealth(true));
+    fetchHealth(true);
+    setInterval(() => { if (!busy && !document.hidden) fetchHealth(false); }, 5000);
+  </script>
+</body>
+</html>

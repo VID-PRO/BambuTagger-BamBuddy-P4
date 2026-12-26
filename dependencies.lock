@@ -1,0 +1,32 @@
+dependencies:
+  chunlinboss/esp_sqlite3:
+    component_hash: 46e78a378ec9e05602fe77edab21e8799bbc7720157f13f3eac54dcb20e926f2
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.5'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32
+    - esp32s2
+    - esp32s3
+    - esp32c2
+    - esp32c3
+    - esp32c5
+    - esp32c6
+    - esp32c61
+    - esp32h2
+    - esp32p4
+    version: 0.3.3
+  idf:
+    source:
+      type: idf
+    version: 5.5.1
+direct_dependencies:
+- chunlinboss/esp_sqlite3
+- idf
+manifest_hash: 2cbfbdb4ed928fe77a643c3e38d8fbb5cf3eb5773a0e048a12e507ae26e3546e
+target: esp32p4
+version: 2.0.0

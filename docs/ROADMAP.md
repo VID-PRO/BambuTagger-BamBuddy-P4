@@ -4,7 +4,7 @@ The migration is intentionally split into phases. Each phase keeps the upstream 
 (`upstream/routes.json`, `upstream/inventory.json`) as the source of truth and updates the port
 map/report workflow. "Complete" means feature/API parity for the server, not running Python.
 
-## Phase 0 — Bootstrap (current)
+## Phase 0 — Bootstrap (done)
 
 - ESP-IDF project for `esp32p4` targeting Waveshare ESP32-P4-NANO-WIFI6-DB.
 - NVS, microSD mount at `/sdcard/bambuddy` (FatFS, 4-bit SDMMC, GPIO45 power enable).
@@ -14,16 +14,26 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
 
 **Exit criteria:** firmware builds; board boots, mounts SD, gets Ethernet IP, serves `/api/health`.
 
-## Phase 1 — Core server & storage foundation
+## Phase 1 — Core server & storage foundation (current, partially implemented)
 
-- SQLite 3 on SD via custom VFS with PSRAM page cache; single-writer worker.
-- Config/settings model + `/api/v1/settings*` subset; encryption/secret storage.
-- Auth core: user/login/session or JWT, API keys, permissions skeleton matching upstream paths.
-- HTTP app framework for JSON routes with path params/query validation; route registration
-  matching `upstream/routes.json`.
-- Serve upstream SPA from `/sdcard/bambuddy/static` (history fallback).
-- Host-side tests for core/storage; API conformance harness against upstream fixtures.
-- Wi-Fi 6 via ESP32-C5 / ESP-Hosted as optional second network interface.
+- [x] SQLite 3 on SD via `chunlinboss/esp_sqlite3` 0.3.3 (SQLite 3.54.1, custom ESP-IDF VFS,
+      PSRAM-preferred allocator, rollback journal `DELETE`, `synchronous=FULL`, foreign keys,
+      1 MiB page cache, mutex serialization, `bam_meta` schema version).
+- [x] Upstream-compatible `settings` table (`id, key, value, created_at, updated_at`) and a
+      14-field Phase-1 subset of `AppSettings` with typed validation and defaults.
+- [x] HTTP endpoints: `GET /api/health` (+ `database` block), `GET/PUT/PATCH /api/v1/settings`,
+      `GET /api/v1/auth/status` placeholder.
+- [x] Static SPA hosting from `/sdcard/bambuddy/static` with history fallback and built-in
+      Logo placeholder page when the SPA is not installed yet; SD directory layout auto-created.
+- [ ] Auth core: first-run setup, users/login, sessions/JWT, API keys, permissions, MFA,
+      password hashing (mbedTLS), secret storage.
+- [ ] More `/api/v1/*` routes/models from `upstream/routes.json` and an API conformance
+      harness against upstream fixtures.
+- [ ] Optional Wi-Fi 6 / BLE via ESP32-C5 (ESP-Hosted SDIO) as second network interface.
+- [ ] Host-side C++ tests for storage/settings logic and expanded simulator parity.
+
+**Exit criteria:** credentials/auth flow works; settings persist across reboot on SD; SPA
+loads from SD and talks to the ported API; core jobs survive network loss.
 
 ## Phase 2 — Printers & core inventory
 

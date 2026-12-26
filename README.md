@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="Logo/klein.png" alt="BambuTagger" width="220">
+</p>
+
 # BambuTagger-BamBuddy-P4
 
 Native ESP-IDF port of the **[Bambuddy](https://github.com/maziggy/bambuddy)** server to the
@@ -35,22 +39,70 @@ Repository: <https://github.com/VID-PRO/BambuTagger-BamBuddy-P4> · Upstream: <h
 and configuration). Only a small boot/recovery NVS partition stays in flash. Details:
 [docs/STORAGE.md](docs/STORAGE.md), pin map: [docs/HARDWARE.md](docs/HARDWARE.md).
 
-## Current state — Phase 0 (bootstrap)
+### Web-UI-Simulation (Host, ohne ESP32-P4)
 
+Der Phase-0-Server lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau, Health-API und
+SD-/Netzwerk-Status:
+
+```powershell
+python tools/simulate_p4.py
+# -> http://127.0.0.1:8080  (--port, --ip, --no-sd siehe docs/SIMULATION.md)
+```
+
+Die Seite ruft `GET /api/health` per `fetch()` ab (gleiches JSON-Schema wie die Firmware) und
+zeigt Board, Speicher auf microSD (`/sdcard/bambuddy/...`), Ethernet/C5-WLAN-Status, die rohe
+API-Antwort und das geplante SD-Kartenlayout. Die spätere echte Bambuddy-React-SPA wird von der
+SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
+
+#### Screenshots der Simulation
+
+![BambuTagger-BamBuddy-P4 Simulation – Übersicht](docs/screenshots/simulation-overview.png)
+
+*Dashboard-Ansicht: simuliertes Board, microSD-Speicher, Ethernet/WLAN, API-Antwort und
+SD-Kartenlayout (1280×900).*
+
+![BambuTagger-BamBuddy-P4 Simulation – vollständige Seite](docs/screenshots/simulation-full.png)
+
+*Vollständige Seite inkl. SD-Layout und Roadmap (1280×1240).*
+
+Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
+
+## Current state — Phase 1 (storage & API foundation, in progress)
+
+**Phase 0 (bootstrap) — done**
 - [x] Upstream baseline pinned in `upstream.lock.json` (Bambuddy `1.4.1`)
 - [x] Blobless upstream cache + import/report/inventory tooling (`scripts/import_upstream.py`)
 - [x] Upstream route/file inventory generated from the pinned commit
-- [x] ESP-IDF project skeleton for `esp32p4`:
-  - NVS init
-  - microSD mount (`/sdcard`, data root `/sdcard/bambuddy`)
-  - Ethernet (internal EMAC + IP101GRI, DHCP)
-  - HTTP server on port 8000 with `GET /api/health` and `/` (boot/storage/network status)
-- [ ] Authentication, database VFS/schema, `/api/v1/*` routes, services, frontend serving
-  (see [docs/ROADMAP.md](docs/ROADMAP.md))
+- [x] ESP-IDF skeleton for `esp32p4`: NVS, microSD (`/sdcard/bambuddy`), Ethernet
+  (internal EMAC + IP101GRI, DHCP), HTTP server on port 8000
 
-> Phase 0 compiles successfully with ESP-IDF 5.5.1 (`idf.py set-target esp32p4 && idf.py build`);
-> runtime verification on the board (SD mount, Ethernet link, `/api/health`) is the next step.
-> Build outputs are in `build/` (ignored by git).
+**Phase 1 (storage & API foundation) — implemented so far**
+- [x] **SQLite on microSD** via managed component `chunlinboss/esp_sqlite3` 0.3.3
+  (SQLite 3.54.1, PSRAM-preferred allocator): `/sdcard/bambuddy/bambuddy.db`,
+  rollback journal (`DELETE`), `synchronous=FULL`, foreign keys on, 1 MiB page cache,
+  mutex-serialized single-process access, schema version in `bam_meta`
+- [x] Upstream-compatible `settings` table (`id, key, value, created_at, updated_at`) and a
+  14-field Phase-1 subset of `AppSettings` (`auto_archive`, `save_thumbnails`,
+  `default_filament_cost`, `currency`, `energy_*`, `language`, …); unknown keys are ignored
+  on PUT/PATCH for forward compatibility
+- [x] HTTP endpoints:
+  - `GET /api/health` — boot/storage/network status plus `database` block (ready, SQLite
+    version, journal mode, schema version, table count, size, memory used, error)
+  - `GET/PUT/PATCH /api/v1/settings` (and trailing-slash variants) — typed validation,
+    SQLite-backed, defaults from the upstream schema
+  - `GET /api/v1/auth/status` — Phase-1 placeholder (`auth_enabled: false`)
+- [x] Static SPA hosting: serves files from `/sdcard/bambuddy/static` (built upstream
+  React SPA), SPA history fallback to `index.html`, and a built-in placeholder page with
+  Logo if the SPA is not installed yet
+- [x] SD data layout created at boot (`archives/`, `library/`, `uploads/`, `backups/`,
+  `logs/`, `plate_calibration/`, `static/`, `virtual_printer/`)
+- [ ] Auth core (users/setup/login/JWT/API keys/MFA) — next
+- [ ] Further `/api/v1/*` routes/models and API conformance harness
+- [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
+
+> Firmware compiles with ESP-IDF 5.5.1 (`idf.py set-target esp32p4 && idf.py build`).
+> Hardware runtime verification (SD mount, Ethernet link, SQLite on SD, settings API) is the
+> next step. Build outputs are in `build/` (ignored by git).
 
 ## Build (ESP-IDF 5.5+)
 
@@ -65,6 +117,12 @@ idf.py build
 # optional hardware flash / monitor (serial is UART0 via the board's USB-C CH343 at 115200)
 idf.py -p COMx flash monitor
 ```
+
+> **Windows note:** the `esp_sqlite3` Kconfig contains non-ASCII prompts; if `kconfgen` fails
+> with a `UnicodeDecodeError`, run the build with `PYTHONUTF8=1` and remove a stale `sdkconfig`
+> once (e.g. `set PYTHONUTF8=1` before `export.bat` / `idf.py`). The component manager
+> downloads `chunlinboss/esp_sqlite3` into the git-ignored `managed_components/` directory;
+> `dependencies.lock` records the resolved version.
 
 For a specific chip revision use the Waveshare revision defaults as described in
 [docs/HARDWARE.md](docs/HARDWARE.md). The build produces `build/BambuTagger-BamBuddy-P4.bin` /
@@ -107,18 +165,27 @@ SD card → `import` to advance the pin. More: [docs/UPSTREAM_SYNC.md](docs/UPST
 
 ```
 CMakeLists.txt             ESP-IDF project entry
-sdkconfig.defaults         P4 board defaults (16 MB flash, 32 MB PSRAM, FATFS LFN, ...)
+sdkconfig.defaults         P4 board defaults (16 MB flash, 32 MB PSRAM, FATFS LFN, SQLite, ...)
 partitions.csv             two OTA app slots (~7.5 MB each), NVS, coredata
+components/
+  bam_storage/             SQLite on SD + settings table/subset (esp_sqlite3)
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
-  main.cpp                 Phase 0 boot: NVS, SD, Ethernet, HTTP /api/health
+  main.cpp                 boot: NVS, SD layout, Ethernet, SQLite init, HTTP start
+  http_api.h/.cpp          /api/health, /api/v1/settings, /api/v1/auth/status, SPA hosting
+  idf_component.yml        managed dependency chunlinboss/esp_sqlite3 ^0.3.3
 docs/
   ARCHITECTURE.md          native port architecture + upstream mapping
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority
   UPSTREAM_SYNC.md         branch/import workflow for upstream commits
+  SIMULATION.md            host Web-UI simulation + screenshot commands
+  screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
+tools/
+  simulate_p4.py           stdlib host simulator (same /api/health contract)
+  sim_web/index.html       Phase-0 Web-UI preview
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules
 upstream/inventory.json    generated file/domain inventory

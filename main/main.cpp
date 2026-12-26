@@ -1,21 +1,19 @@
-// BambuTagger-BamBuddy-P4 — Phase 0 boot skeleton.
-//
-// Brings up the Waveshare ESP32-P4-NANO-WIFI6-DB:
+// BambuTagger-BamBuddy-P4 — Phase 1 boot:
 //   - NVS
 //   - microSD card on SDMMC (4-bit) mounted at /sdcard, data root /sdcard/bambuddy
 //   - 100 Mbps Ethernet (internal EMAC RMII + IP101GRI PHY) with DHCP
-//   - Minimal HTTP server on port 8000 exposing /api/health and /
-//
-// The full Bambuddy-native service/API port is layered on top of this skeleton
-// in later phases (see docs/ROADMAP.md).
+//   - SQLite database on SD (/sdcard/bambuddy/bambuddy.db) via bam_storage
+//   - HTTP server (http_api): /api/health, /api/v1/settings, /api/v1/auth/status,
+//     static SPA serving from /sdcard/bambuddy/static (with placeholder fallback)
 
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
 
-#include "cJSON.h"
 #include "board_config.h"
+#include "bam_storage.h"
+#include "http_api.h"
 
 #include "driver/gpio.h"
 #include "driver/sdmmc_host.h"
@@ -24,7 +22,6 @@
 #include "esp_eth_mac_esp.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
-#include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_system.h"
@@ -39,9 +36,7 @@ static const char *TAG = "bambuddy-p4";
 static bool s_sd_mounted = false;
 static bool s_eth_started = false;
 static esp_netif_t *s_eth_netif = nullptr;
-static bool s_eth_got_ip = false;
-static esp_ip4_addr_t s_eth_ip = {};
-static httpd_handle_t s_httpd = nullptr;
+static bam_runtime_info_t s_runtime = {};
 
 static void format_ipv4(const esp_ip4_addr_t &ip, char *out, size_t out_len) {
   snprintf(out, out_len, "%u.%u.%u.%u", (unsigned) (ip.addr & 0xFF),
@@ -52,6 +47,23 @@ static void format_ipv4(const esp_ip4_addr_t &ip, char *out, size_t out_len) {
 // ---------------------------------------------------------------------------
 // microSD storage
 // ---------------------------------------------------------------------------
+static void ensure_dir(const char *path) {
+  if (mkdir(path, 0775) != 0 && errno != EEXIST) {
+    ESP_LOGW(TAG, "Could not create %s (errno=%d)", path, errno);
+  }
+}
+
+static void ensure_sd_layout(void) {
+  static const char *const dirs[] = {
+      BAM_SD_DATA_DIR "/archives",       BAM_SD_DATA_DIR "/library",
+      BAM_SD_DATA_DIR "/uploads",        BAM_SD_DATA_DIR "/backups",
+      BAM_SD_DATA_DIR "/logs",           BAM_SD_DATA_DIR "/plate_calibration",
+      BAM_SD_DATA_DIR "/static",         BAM_SD_DATA_DIR "/virtual_printer",
+  };
+  ensure_dir(BAM_SD_DATA_DIR);
+  for (const char *dir : dirs) ensure_dir(dir);
+}
+
 static esp_err_t sd_mount(void) {
   // The TF card slot power switch is active low (GPIO45).
   gpio_config_t pwr = {};
@@ -65,8 +77,8 @@ static esp_err_t sd_mount(void) {
   vTaskDelay(pdMS_TO_TICKS(20));
 
   esp_vfs_fat_sdmmc_mount_config_t mount_config = {};
-  mount_config.format_if_mount_failed = false;
-  mount_config.max_files = 12;
+  mount_config.format_if_mount_failed = false;  // protect existing card data
+  mount_config.max_files = 16;
   mount_config.allocation_unit_size = 16 * 1024;
 
   sdmmc_host_t host = SDMMC_HOST_DEFAULT();
@@ -91,11 +103,9 @@ static esp_err_t sd_mount(void) {
 
   sdmmc_card_print_info(stdout, card);
   s_sd_mounted = true;
-  if (mkdir(BAM_SD_DATA_DIR, 0775) != 0 && errno != EEXIST) {
-    ESP_LOGW(TAG, "Could not create %s (errno=%d)", BAM_SD_DATA_DIR, errno);
-  } else {
-    ESP_LOGI(TAG, "microSD mounted at %s, data root %s", BAM_SD_MOUNT_POINT, BAM_SD_DATA_DIR);
-  }
+  s_runtime.sd_mounted = true;
+  ensure_sd_layout();
+  ESP_LOGI(TAG, "microSD mounted at %s, data root %s", BAM_SD_MOUNT_POINT, BAM_SD_DATA_DIR);
   return ESP_OK;
 }
 
@@ -115,7 +125,8 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
       break;
     }
     case ETHERNET_EVENT_DISCONNECTED:
-      s_eth_got_ip = false;
+      s_runtime.eth_has_ip = false;
+      s_runtime.eth_ip[0] = '\0';
       ESP_LOGW(TAG, "Ethernet link down");
       break;
     case ETHERNET_EVENT_START:
@@ -131,11 +142,9 @@ static void got_ip_event_handler(void *arg, esp_event_base_t base, int32_t id, v
   (void) base;
   (void) id;
   const auto *event = static_cast<const ip_event_got_ip_t *>(data);
-  s_eth_ip = event->ip_info.ip;
-  s_eth_got_ip = true;
-  char ip[16];
-  format_ipv4(s_eth_ip, ip, sizeof(ip));
-  ESP_LOGI(TAG, "Ethernet IPv4: %s (HTTP port %d)", ip, BAM_HTTP_PORT);
+  format_ipv4(event->ip_info.ip, s_runtime.eth_ip, sizeof(s_runtime.eth_ip));
+  s_runtime.eth_has_ip = true;
+  ESP_LOGI(TAG, "Ethernet IPv4: %s (HTTP port %d)", s_runtime.eth_ip, BAM_HTTP_PORT);
 }
 
 static esp_err_t eth_start(void) {
@@ -171,6 +180,7 @@ static esp_err_t eth_start(void) {
     ESP_LOGE(TAG, "esp_eth_driver_install failed: %s", esp_err_to_name(err));
     return err;
   }
+
   esp_eth_netif_glue_handle_t glue = esp_eth_new_netif_glue(eth_handle);
   if (glue == nullptr) return ESP_FAIL;
   ESP_ERROR_CHECK(esp_netif_attach(s_eth_netif, glue));
@@ -182,88 +192,21 @@ static esp_err_t eth_start(void) {
     return err;
   }
   s_eth_started = true;
-  return ESP_OK;
-}
-
-// ---------------------------------------------------------------------------
-// HTTP server (Phase 0 health/status only; upstream API routes come later)
-// ---------------------------------------------------------------------------
-static cJSON *health_json(void) {
-  cJSON *root = cJSON_CreateObject();
-  cJSON_AddStringToObject(root, "status", "ok");
-  cJSON_AddStringToObject(root, "service", "bambuddy-p4");
-  cJSON_AddStringToObject(root, "board", BAM_BOARD_NAME);
-  cJSON_AddStringToObject(root, "firmware_version", BAM_FIRMWARE_VERSION);
-  cJSON_AddStringToObject(root, "upstream_target", BAM_UPSTREAM_VERSION);
-
-  cJSON *storage = cJSON_CreateObject();
-  cJSON_AddBoolToObject(storage, "sdcard_mounted", s_sd_mounted);
-  cJSON_AddStringToObject(storage, "mount", BAM_SD_MOUNT_POINT);
-  cJSON_AddStringToObject(storage, "data_dir", BAM_SD_DATA_DIR);
-  cJSON_AddStringToObject(storage, "database", "/sdcard/bambuddy/bambuddy.db");
-  cJSON_AddItemToObject(root, "storage", storage);
-
-  cJSON *net = cJSON_CreateObject();
-  cJSON_AddBoolToObject(net, "ethernet_started", s_eth_started);
-  cJSON_AddBoolToObject(net, "ethernet_has_ip", s_eth_got_ip);
-  char ip[16] = "";
-  if (s_eth_got_ip) format_ipv4(s_eth_ip, ip, sizeof(ip));
-  cJSON_AddStringToObject(net, "ethernet_ip", ip);
-  cJSON_AddStringToObject(net, "wifi", "ESP32-C5 via ESP-Hosted (not started in Phase 0)");
-  cJSON_AddItemToObject(root, "network", net);
-
-  cJSON_AddNumberToObject(root, "uptime_ms", esp_log_timestamp());
-  return root;
-}
-
-static esp_err_t health_get_handler(httpd_req_t *req) {
-  cJSON *root = health_json();
-  char *body = cJSON_PrintUnformatted(root);
-  httpd_resp_set_type(req, "application/json");
-  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-  esp_err_t err = httpd_resp_sendstr(req, body != nullptr ? body : "{}");
-  cJSON_free(body);
-  cJSON_Delete(root);
-  return err;
-}
-
-static esp_err_t root_get_handler(httpd_req_t *req) {
-  httpd_resp_set_type(req, "text/plain; charset=utf-8");
-  return httpd_resp_sendstr(
-      req,
-      "BambuTagger-BamBuddy-P4 (ESP32-P4-NANO-WIFI6-DB)\n"
-      "Phase 0 native ESP-IDF skeleton.\n"
-      "GET /api/health -> JSON status\n");
-}
-
-static esp_err_t http_start(void) {
-  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-  cfg.server_port = BAM_HTTP_PORT;
-  cfg.stack_size = 8192;
-  cfg.lru_purge_enable = true;
-  esp_err_t err = httpd_start(&s_httpd, &cfg);
-  if (err != ESP_OK) {
-    ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
-    return err;
-  }
-  httpd_uri_t health = {};
-  health.uri = "/api/health";
-  health.method = HTTP_GET;
-  health.handler = health_get_handler;
-  httpd_register_uri_handler(s_httpd, &health);
-  httpd_uri_t root = {};
-  root.uri = "/";
-  root.method = HTTP_GET;
-  root.handler = root_get_handler;
-  httpd_register_uri_handler(s_httpd, &root);
-  ESP_LOGI(TAG, "HTTP server listening on port %d", BAM_HTTP_PORT);
+  s_runtime.eth_started = true;
   return ESP_OK;
 }
 
 extern "C" void app_main(void) {
+  s_runtime = {};
+  s_runtime.board = BAM_BOARD_NAME;
+  s_runtime.firmware_version = BAM_FIRMWARE_VERSION;
+  s_runtime.upstream_version = BAM_UPSTREAM_VERSION;
+  s_runtime.sd_mount = BAM_SD_MOUNT_POINT;
+  s_runtime.sd_data_dir = BAM_SD_DATA_DIR;
+  s_runtime.sd_db_path = BAM_SD_DB_PATH;
+
   ESP_LOGI(TAG, "BambuTagger-BamBuddy-P4 %s on %s", BAM_FIRMWARE_VERSION, BAM_BOARD_NAME);
-  esp_reset_reason_t reason = esp_reset_reason();
-  ESP_LOGI(TAG, "Reset reason: %d, free internal heap: %u bytes, PSRAM: %u bytes", (int) reason,
+  ESP_LOGI(TAG, "Reset reason: %d, free internal heap: %u bytes, PSRAM: %u bytes", (int) esp_reset_reason(),
            (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
            (unsigned) heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
 
@@ -275,15 +218,20 @@ extern "C" void app_main(void) {
   ESP_ERROR_CHECK(err);
 
   // SD card is the primary persistent storage (database, archives, static UI).
-  if (sd_mount() != ESP_OK) {
+  if (sd_mount() == ESP_OK) {
+    err = bam_storage_init(BAM_SD_DB_PATH);
+    if (err != ESP_OK) {
+      ESP_LOGW(TAG, "SQLite storage unavailable: %s", esp_err_to_name(err));
+    }
+  } else {
     ESP_LOGW(TAG, "Continuing without SD card; storage-dependent features are unavailable");
   }
 
   if (eth_start() != ESP_OK) {
-    ESP_LOGW(TAG, "Ethernet did not start; HTTP server is reachable only if network comes up later");
+    ESP_LOGW(TAG, "Ethernet did not start");
   }
 
-  if (http_start() != ESP_OK) {
+  if (bam_http_start(&s_runtime) != ESP_OK) {
     ESP_LOGE(TAG, "HTTP server failed to start");
   }
 }

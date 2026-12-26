@@ -8,6 +8,8 @@
 // ---- microSD card (SDMMC slot 0, 4-bit, SDIO 3.0) -------------------------
 #define BAM_SD_MOUNT_POINT "/sdcard"
 #define BAM_SD_DATA_DIR "/sdcard/bambuddy"
+#define BAM_SD_DB_PATH BAM_SD_DATA_DIR "/bambuddy.db"
+#define BAM_SD_STATIC_DIR BAM_SD_DATA_DIR "/static"
 #define BAM_SD_CLK_GPIO 43
 #define BAM_SD_CMD_GPIO 44
 #define BAM_SD_D0_GPIO 39

@@ -12,6 +12,9 @@ managed_components/
 .upstream/
 upstream/reports/*.tmp
 
+# Host simulator data (.sim/bambuddy.db)
+.sim/
+
 # Python tooling
 __pycache__/
 *.pyc
