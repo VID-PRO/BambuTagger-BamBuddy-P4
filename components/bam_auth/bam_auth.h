@@ -66,6 +66,18 @@ cJSON *bam_auth_logout_json(const char *authorization, int *status);
 // POST /api/v1/auth/disable (admin JWT required)
 cJSON *bam_auth_disable_json(const char *authorization, int *status, bool *www_auth);
 
+// ---- Phase 1e: opaque websocket/media tokens (POST /api/v1/auth/ws-token,
+// /auth/media-token). Tokens live in auth_ephemeral_tokens for 60 minutes and
+// are reusable; verification helpers are for the Phase-2c WS/media routes. ----
+cJSON *bam_auth_ws_token_json(const char *authorization, const char *x_api_key, int *status, bool *www_auth);
+cJSON *bam_auth_media_token_json(const char *authorization, const char *x_api_key, int *status, bool *www_auth);
+// Verifies an unexpired, non-outlived token; fills username ("" for API-key /
+// auth-off tokens) and api_key_id (0 when not minted by an API key).
+bool bam_auth_verify_ws_token(const char *token, char *username_out, size_t username_len, int64_t *api_key_id_out);
+bool bam_auth_verify_media_token(const char *token, char *username_out, size_t username_len);
+// Whether a verified WS token's principal still holds websocket:connect.
+bool bam_auth_ws_principal_may_connect(const char *username, int64_t api_key_id);
+
 // ---- Phase-1c permission gate (mirrors upstream RequireAdminIfAuthEnabled /
 // RequirePermissionIfAuthEnabled / RequireAnyPermissionIfAuthEnabled) -------
 typedef struct {

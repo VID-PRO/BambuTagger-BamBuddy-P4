@@ -6,11 +6,15 @@ codes, login pre-auth challenge, verify (TOTP + backup codes), replay guard.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import re
+import struct
 import sys
 import tempfile
 import time
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +22,33 @@ sys.path.insert(0, str(ROOT / "tools"))
 import simulate_p4 as sim  # noqa: E402
 
 ADMIN_PASSWORD = "Admin123!"
+
+
+def decode_gray_png(blob: bytes) -> tuple[int, int, list[bytes]]:
+    """Decodes the simulator's filter-0 8-bit grayscale PNGs (no external libs)."""
+    assert blob[:8] == b"\x89PNG\r\n\x1a\n", blob[:8]
+    width = height = 0
+    idat = b""
+    pos = 8
+    while pos < len(blob):
+        length = struct.unpack(">I", blob[pos:pos + 4])[0]
+        tag = blob[pos + 4:pos + 8]
+        data = blob[pos + 8:pos + 8 + length]
+        crc = struct.unpack(">I", blob[pos + 8 + length:pos + 12 + length])[0]
+        assert crc == (zlib.crc32(tag + data) & 0xFFFFFFFF), tag
+        if tag == b"IHDR":
+            width, height, depth, ctype, comp, filt, interlace = struct.unpack(">IIBBBBB", data)
+            assert (depth, ctype, comp, filt, interlace) == (8, 0, 0, 0, 0)
+        elif tag == b"IDAT":
+            idat += data
+        pos += 12 + length
+    raw = zlib.decompress(idat)
+    assert len(raw) == height * (width + 1), (len(raw), width, height)
+    rows: list[bytes] = []
+    for y in range(height):
+        assert raw[y * (width + 1)] == 0  # filter type None
+        rows.append(raw[y * (width + 1) + 1:(y + 1) * (width + 1)])
+    return width, height, rows
 # RFC 6238 test secret "12345678901234567890" (SHA-1 test vector).
 RFC_SECRET_B32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 
@@ -110,6 +141,30 @@ class TwoFAFlowTests(TwoFATestCase):
         status, body, www = sim.auth_2fa_status(f"Bearer {self.token()}")
         self.assertEqual((status, body, www), (200, {"totp_enabled": False, "email_otp_enabled": False, "backup_codes_remaining": 0}, False))
 
+    def test_qr_encoder_reference_vectors(self) -> None:
+        # Matrix SHA-256 pins the byte-mode ECC-M encoder (verified identical to
+        # python-qrcode 8.3.1 for each version 1..12 and all masks).
+        cases = [
+            ("otpauth://totp/Bambuddy%3Aadmin?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Bambuddy",
+             6, 41, "4a09b9b858e651b53fb382bcbb59a7014882364eab08b97c4d266ea1056f189a"),
+            ("a" * 287, 12, 65, "fcc00dd96f067e6732d3890b2d4cf566358ee13532ef0819aa7a882cbb4c800f"),
+            ("aaaaaaaaaaaaaaa", 2, 25, "1ff28dc40751f44298d179fb7f3d8f732e2c62034985299e5d768df0263f59d9"),
+        ]
+        for uri, version, size, digest in cases:
+            res = sim.qr_encode_modules(uri)
+            self.assertIsNotNone(res)
+            got_version, modules = res
+            self.assertEqual((got_version, len(modules)), (version, size))
+            text = "\n".join("".join("1" if cell else "0" for cell in row) for row in modules)
+            self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), digest, uri[:20])
+        self.assertIsNone(sim.qr_encode_modules("a" * 288))  # beyond version 12-M byte capacity
+        small = sim.qr_encode_modules("aaaaaaaaaaaaaaa")[1]
+        png = sim.qr_png_bytes(small)
+        width, height, rows = decode_gray_png(png)
+        self.assertEqual((width, height), ((25 + 4) * 6, (25 + 4) * 6))
+        self.assertEqual(rows[0][0], 255)
+        self.assertEqual(rows[2 * 6][2 * 6], 0 if small[0][0] else 255)  # top-left finder corner
+
     def test_setup_enable_login_verify_replay_and_backup(self) -> None:
         self.setup_admin()
         token = self.token()
@@ -119,8 +174,23 @@ class TwoFAFlowTests(TwoFATestCase):
         secret = setup["secret"]
         self.assertTrue(re.fullmatch(r"[A-Z2-7]{32}", secret))
         self.assertEqual(setup["issuer"], "Bambuddy")
-        self.assertEqual(setup["qr_code_b64"], "")  # QR PNG rendering deferred; URI provided
         self.assertTrue(setup["otpauth_uri"].startswith(f"otpauth://totp/Bambuddy%3Aadmin?secret={secret}&issuer=Bambuddy"))
+        # qr_code_b64 is a base64 PNG (box_size=6, border=2, ECC M) of the URI.
+        qr_uri = setup["otpauth_uri"]
+        version, modules = sim.qr_encode_modules(qr_uri)
+        self.assertEqual((version, len(modules)), (6, 41))
+        png = base64.b64decode(setup["qr_code_b64"], validate=True)
+        width, height, rows = decode_gray_png(png)
+        dim = (len(modules) + 4) * 6
+        self.assertEqual((width, height), (dim, dim))
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        for my, row in enumerate(modules):
+            for mx, dark in enumerate(row):
+                px = (2 + mx) * 6 + 3
+                py = (2 + my) * 6 + 3
+                self.assertEqual(rows[py][px], 0 if dark else 255)
+        self.assertEqual(rows[0][0], 255)  # quiet zone
+        self.assertEqual(rows[dim - 1][dim - 1], 255)
         status, body, _ = sim.auth_2fa_status(f"Bearer {token}")
         self.assertFalse(body["totp_enabled"])  # still pending
 

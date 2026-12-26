@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "bam_auth_internal.h"
+#include "bam_qr.h"
+#include "miniz.h"
 
 namespace {
 
@@ -382,9 +384,29 @@ cJSON *bam_auth_2fa_totp_setup_json(const char *authorization, const cJSON *body
   cJSON *obj = cJSON_CreateObject();
   if (obj == nullptr) return nullptr;
   cJSON_AddStringToObject(obj, "secret", row.secret.c_str());
-  // QR PNG rendering is not available in this firmware; the provisioning URI
-  // is returned instead so a client/companion can render the QR code.
-  cJSON_AddStringToObject(obj, "qr_code_b64", "");
+  // qr_code_b64: base64 PNG of the otpauth URI, rendered like upstream
+  // qrcode.QRCode(box_size=6, border=2) (ECC M, byte mode, natural size). The
+  // ROM miniz PNG writer keeps it compact (a few KB); qr_code_b64 stays empty
+  // only when the URI exceeds QR version 12 (287 bytes) and clients fall back
+  // to otpauth_uri.
+  std::string qr_b64;
+  {
+    int qr_version = 0, qr_size = 0;
+    std::vector<uint8_t> modules;
+    if (bamqr::encode(uri, &qr_version, &qr_size, &modules)) {
+      int dim = 0;
+      std::vector<uint8_t> pixels;
+      bamqr::render_gray(modules, qr_size, &dim, &pixels);
+      size_t png_len = 0;
+      void *png = tdefl_write_image_to_png_file_in_memory_ex(pixels.data(), dim, dim, 1, &png_len,
+                                                             6 /* MZ_DEFAULT_LEVEL */, 0);
+      if (png != nullptr) {
+        qr_b64 = b64_encode(static_cast<const unsigned char *>(png), png_len, false, true);
+        mz_free(png);
+      }
+    }
+  }
+  cJSON_AddStringToObject(obj, "qr_code_b64", qr_b64.c_str());
   cJSON_AddStringToObject(obj, "issuer", "Bambuddy");
   cJSON_AddStringToObject(obj, "otpauth_uri", uri.c_str());
   if (status != nullptr) *status = 200;

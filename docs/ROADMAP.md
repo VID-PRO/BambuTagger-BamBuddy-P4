@@ -14,7 +14,7 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
 
 **Exit criteria:** firmware builds; board boots, mounts SD, gets Ethernet IP, serves `/api/health`.
 
-## Phase 1 — Core server & storage foundation (1a–1d core done, 1e open)
+## Phase 1 — Core server & storage foundation (1a–1d core + 1e host slice done, 1e rest open)
 
 - [x] SQLite 3 on SD via `chunlinboss/esp_sqlite3` 0.3.3 (SQLite 3.54.1, custom ESP-IDF VFS,
       PSRAM-preferred allocator, rollback journal `DELETE`, `synchronous=FULL`, foreign keys,
@@ -58,9 +58,18 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
       - login challenge: `requires_2fa`, single-use pre-auth token (`auth_ephemeral_tokens`),
         `2fa_challenge` HttpOnly cookie binding; verify exchanges it for a JWT
       - schema v4 (`user_totp`); simulator + `tests/test_simulator_twofa.py` (RFC vectors)
-- [ ] Auth/identity follow-ups (Phase 1e): email OTP 2FA, forgot/reset password, SMTP,
-      LDAP/OIDC, `/auth/ws-token`, `/auth/media-token`, long-lived tokens, advanced-auth
-      mode, `/auth/2fa/admin/{user_id}`; TOTP QR PNG rendering (QR encoder/companion);
+- [x] **Phase 1e host slice: TOTP QR PNG + opaque ws/media tokens** (contract in `docs/AUTH.md`):
+      - `/api/v1/auth/2fa/totp/setup` returns `qr_code_b64` as a base64 PNG (native byte-mode QR
+        encoder `components/bam_auth/bam_qr.cpp`: ECC M, versions 1..12, box_size 6, border 2,
+        best-mask penalty; ROM miniz PNG writer); `otpauth_uri` stays as the overflow fallback
+      - `POST /api/v1/auth/ws-token` (`websocket:connect`) and `POST /api/v1/auth/media-token`
+        (authenticated): 60-minute reusable type-isolated tokens in `auth_ephemeral_tokens`,
+        JWT-`iat` session dating, API-key id/prefix binding, `principal_may_connect` re-check
+        helpers for the Phase-2c `/api/v1/ws` + media routes
+      - simulator + `tests/test_simulator_tokens.py`, QR/PNG checks in
+        `tests/test_simulator_twofa.py`; host-verified C++ QR matrix/pixels against python-qrcode
+- [ ] Auth/identity follow-ups (Phase 1e rest): email OTP 2FA, forgot/reset password, SMTP,
+      LDAP/OIDC, long-lived tokens, advanced-auth mode, `/auth/2fa/admin/{user_id}`,
       `user_totp.secret` encryption at rest.
 - [ ] More `/api/v1/*` routes/models from `upstream/routes.json` and an API conformance
       harness against upstream fixtures (simulator covers health/settings/auth/admin APIs).
@@ -102,7 +111,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
 - [ ] Print archive upload flow (slicer → server) and core archive metadata; 3MF parser
       (zip/miniz, XML/JSON metadata); colors catalog, filament presets, K-profiles, suppliers,
       spool usage history, queue/scheduler (incl. `target_location` rename rewrite).
-- [ ] WebSocket/SSE live updates used by the upstream frontend (dashboard/printer pages).
+- [ ] WebSocket/SSE live updates used by the upstream frontend (dashboard/printer pages):
+      `/api/v1/ws?token=` gate using the Phase-1e ws-token verifier + `principal_may_connect`
+      re-checks (`CONFIG_HTTPD_WS_SUPPORT`), plus the media-serving routes behind
+      `?token=` media tokens (thumbnails/icons).
 
 ## Phase 3 — Library, archives, queue, automation
 
@@ -147,6 +159,6 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
    `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
    printer/spool inventory flow on the device.
 3. Phase 2c: MQTT/FTPS printer connectivity, status/telemetry endpoints, assignment
-   auto-configure, 3MF archive ingestion, queue, WebSocket updates; Phase 1e: email OTP,
-   password reset, ws/media tokens.
+   auto-configure, 3MF archive ingestion, queue, `/api/v1/ws` + media routes using the
+   Phase-1e token helpers; Phase 1e rest: email OTP, password reset.
 4. Add API conformance fixtures and CI artifact upload for the P4 firmware.

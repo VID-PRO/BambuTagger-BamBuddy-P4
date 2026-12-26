@@ -92,7 +92,8 @@ Consequences:
   changes (see `docs/STORAGE.md`).
 - Implemented so far: Phase-1 `settings` subset in `components/bam_storage/`, the auth core
   (`users`, `groups`, `user_groups`, `auth_ephemeral_tokens`, `auth_rate_limit_events`, seeded
-  default groups, PBKDF2 password hashes, HS256 JWTs with revocation, TOTP 2FA in `user_totp`)
+  default groups, PBKDF2 password hashes, HS256 JWTs with revocation, TOTP 2FA in `user_totp`,
+  native QR PNG rendering, opaque `websocket`/`media` tokens in `auth_ephemeral_tokens`)
   and the Phase-1c admin core (`api_keys`, `group_printers`, `group_locations`, permission gate,
   API key/user/group CRUD) in `components/bam_auth/` — contract and deviations in
   `docs/AUTH.md`. Phase-2 domain tables/code (`printers`, `locations`, `spool`, `filaments`,

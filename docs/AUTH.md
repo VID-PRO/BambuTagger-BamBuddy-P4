@@ -181,7 +181,7 @@ with `401 Could not validate credentials`).
 | Method | Path | Body | Result |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/auth/2fa/status` | – | `{"totp_enabled": bool, "email_otp_enabled": false, "backup_codes_remaining": int}` |
-| `POST` | `/api/v1/auth/2fa/totp/setup` | `{}` or `{"code": "<current 6-digit code>"}` when replacing an active authenticator | `{"secret": "<base32>", "qr_code_b64": "", "issuer": "Bambuddy", "otpauth_uri": "otpauth://totp/..."}` (pending, not yet enabled) |
+| `POST` | `/api/v1/auth/2fa/totp/setup` | `{}` or `{"code": "<current 6-digit code>"}` when replacing an active authenticator | `{"secret": "<base32>", "qr_code_b64": "<base64 PNG>", "issuer": "Bambuddy", "otpauth_uri": "otpauth://totp/..."}` (pending, not yet enabled) |
 | `POST` | `/api/v1/auth/2fa/totp/enable` | `{"code": "123456"}` | `{"message": "TOTP enabled successfully. Store your backup codes in a safe place.", "backup_codes": [10 × 8 chars]}` |
 | `POST` | `/api/v1/auth/2fa/totp/disable` | `{"code": "<TOTP or backup code>"}` | `{"message": "TOTP disabled"}` |
 | `POST` | `/api/v1/auth/2fa/totp/regenerate-backup-codes` | `{"code": "<TOTP or backup code>"}` | `{"backup_codes": [10 × 8 chars], "message": "Backup codes regenerated. Store them safely — they will not be shown again."}` |
@@ -232,9 +232,17 @@ with `401 Could not validate credentials`).
 
 ### Deviations / deferred TOTP parts
 
-- **QR PNG:** the P4 firmware has no QR encoder; `qr_code_b64` is an empty string and the
-  provisioning URI is returned as an extra field `otpauth_uri` (the simulator behaves the same).
-  A client/companion can render the QR from `otpauth_uri` or the user can type `secret` manually.
+- **QR PNG (implemented natively):** `qr_code_b64` is the base64 of an 8-bit grayscale PNG of
+  the provisioning URI, rendered with `box_size=6` and `border=2` like upstream
+  `qrcode.QRCode(box_size=6, border=2)` (default ECC level M). The encoder lives in
+  `components/bam_auth/bam_qr.cpp` (byte mode, ECC M, versions 1..12, Reed-Solomon blocks per
+  ISO 18004, best-mask penalty selection); the PNG is compressed with the ESP32-P4 ROM miniz
+  writer (`tdefl_write_image_to_png_file_in_memory_ex`, 1-channel grayscale) and standard
+  base64-encoded with padding. Its module matrix matches python-qrcode 8.3.1 for the same
+  version and mask; it uses byte mode only (python-qrcode may choose a smaller mixed-mode
+  version for the same URI) and URIs longer than 287 bytes (very long usernames after
+  percent-encoding) exceed version 12-M, leaving `qr_code_b64` empty. The extra field
+  `otpauth_uri` is always returned as a fallback.
 - **Email OTP / OIDC / LDAP / WebAuthn** are not implemented; `email_otp_enabled` is always
   `false` and `/auth/2fa/verify` with `method=email` answers as above.
 - `/auth/2fa/admin/{user_id}` (admin reset with re-auth), `/auth/2fa/email/*`, `/auth/oidc/*`
@@ -243,7 +251,58 @@ with `401 Could not validate credentials`).
   a future hardening item, see STORAGE.md). Backup codes are hashed like passwords.
 - The simulator runs `init_db()` with the same schema and identical TOTP/cookie logic
   (`tests/test_simulator_twofa.py` pins RFC 6238 vectors, the replay guard, backup-code
-  consumption, cookie binding and the verify rate limit).
+  consumption, cookie binding, the verify rate limit and the QR encoder/PNG pixels).
+
+## Phase 1e: opaque websocket/media tokens
+
+Browser `<img>`/`<video>`/WebSocket URLs cannot attach `Authorization` headers, so the browser
+mints short-lived opaque tokens behind the normal auth gate and appends them as
+`?token=<value>`. Code: `components/bam_auth/bam_auth_tokens.cpp`; storage:
+`auth_ephemeral_tokens` (`token_type` `websocket` / `media`; no schema change).
+
+| Method | Path | Gate (auth enabled) | Result |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/auth/ws-token` | `websocket:connect` (API key: `can_read_status`; admin bypass) | `{"token": "<32-char url-safe>"}` |
+| `POST` | `/api/v1/auth/media-token` | authenticated (any active JWT user or valid API key) | `{"token": "<32-char url-safe>"}` |
+
+- **Auth disabled:** both routes answer `200 {"token": ...}` without inspecting credentials and
+  mint anonymous tokens (`username = ""`, no API-key id). **Auth enabled:** no credentials →
+  `401 Authentication required` + `WWW-Authenticate: Bearer`; bad/revoked/expired JWT →
+  `401 Could not validate credentials`; missing permission → `403 Missing required permissions:
+  websocket:connect` (or the API-key scope message, e.g. `API key does not have 'can_read_status'
+  permission`).
+- Tokens are `secrets.token_urlsafe(24)` equivalents (32 base64url chars), valid for **60
+  minutes** (`expires_at = now + 3600`), **reusable** (not consumed: one media token serves a
+  page of thumbnails, a websocket token survives reconnects) and **type-isolated**
+  (`websocket` tokens never verify as media and vice versa). Expired rows of the same type are
+  pruned opportunistically at mint; verification requires `expires_at > now`.
+- Principal recorded at mint:
+  - **JWT user:** `username`; `created_at` = the presented JWT's `iat` second
+    (`session_dated` / `_minting_session_start`). If `password_changed_at` is newer than
+    `created_at` (or the user was deleted) the token counts as **outlived** and is rejected;
+    a token minted in the same second as the password change stays valid (matches upstream's
+    `iat`-second semantics at this database's whole-second timestamp resolution).
+  - **API key on `/ws-token`:** `username = ""`, `api_key_id = key.id`, `nonce = key_prefix`.
+    Verification requires the key to still be enabled/unexpired and its prefix to match, so a
+    deleted/disabled/expired key (or a reused key id carrying another prefix) kills the token.
+  - **API key on `/media-token`:** anonymous (`username = ""`, no `api_key_id`, no `nonce`);
+    media tokens carry no per-row identity because media routes accept `X-API-Key` directly.
+  - **Auth disabled:** anonymous, `created_at = now`.
+- Verification helpers exported for the Phase-2c WebSocket/media routes:
+  - `bam_auth_verify_ws_token(token, username, len, &api_key_id)` and
+    `bam_auth_verify_media_token(token, username, len)` (simulator
+    `verify_websocket_token_principal` / `verify_media_token`): reject unknown, wrong-type,
+    expired (`now >= expires_at`), outlived and mismatched-key-prefix tokens; never consume.
+    `api_key_id` is `0`/`None` for user or anonymous tokens.
+  - `bam_auth_ws_principal_may_connect(username, api_key_id)` (simulator
+    `principal_may_connect`): re-checks `websocket:connect` at connect time for JWT users
+    (exists, active, permission via role/groups) or API keys (enabled/unexpired, scope flags,
+    owner active and permitted). Losing the permission leaves the token row intact but fails
+    the principal check (upstream GHSA-r2qv follow-up). The `/api/v1/ws` endpoint and media
+    routes themselves are not ported yet (Phase 2c).
+- Password change, user disable/delete and API-key delete/revoke drop the affected ephemeral
+  tokens through the existing `drop_pending_tokens_locked` / `drop_api_key_tokens_locked` hooks
+  in addition to the outlived/prefix checks.
 
 ## Password hashing
 
@@ -330,8 +389,9 @@ loss. To keep JWTs, `password_changed_at` and rate limits consistent:
   expires_at`
 - `user_totp` — `id, user_id (UNIQUE), secret, is_enabled, backup_codes_json,
   last_totp_counter, created_at, updated_at` (schema v4; TOTP 2FA, see the TOTP section)
-- `auth_ephemeral_tokens` — revoked `jti` rows and single-use `pre_auth` challenge rows
-  (`challenge_id`, 5-minute expiry); pre-auth/websocket/media/OTP tokens later
+- `auth_ephemeral_tokens` — revoked `jti` rows, single-use `pre_auth` challenge rows
+  (`challenge_id`, 5-minute expiry), and reusable `websocket` / `media` tokens (60-minute
+  expiry; `api_key_id` + `nonce` key-prefix binding, `created_at` = JWT `iat` for user tokens)
 - `auth_rate_limit_events` — `username, event_type, occurred_at` (login, password-change and
   `2fa_attempt` buckets)
 
@@ -341,14 +401,15 @@ Phase 2b adds the domain tables (`printers`, `locations`, `spool`, `filaments`, 
 
 Auth state flags (`auth_enabled`, `setup_completed`, `session_max_hours`,
 `local_login_enabled`, `advanced_auth_enabled`) are stored in the existing `settings` table,
-not in the public `/api/v1/settings` subset. `bam_meta.schema_version` is bumped to `3`; the
-schema is 10 tables in total (3 base + 7 auth/admin).
+not in the public `/api/v1/settings` subset.
 
 ## Not ported yet / known deviations
 
-- **Email OTP**, forgot/reset-password, SMTP, LDAP/OIDC, `/auth/ws-token`, `/auth/media-token`,
-  long-lived camera-stream tokens and the remaining auth sub-routes are deferred to later
-  phases (`login` reports `requires_2fa: true` only for TOTP; see the TOTP section above).
+- **Email OTP**, forgot/reset-password, SMTP, LDAP/OIDC, long-lived camera-stream tokens, the
+  `/api/v1/ws` endpoint and the media-serving routes (the ws/media token minters and
+  verification helpers are implemented, see Phase 1e above) and the remaining auth sub-routes
+  are deferred to later phases (`login` reports `requires_2fa: true` only for TOTP; see the TOTP
+  section above).
 - `advanced_auth_enabled=true` is rejected by user creation/update/e-mail removal with
   `400 ... not supported yet` / upstream email-required messages; the email-OTP/auto-generated
   password flow is not implemented.

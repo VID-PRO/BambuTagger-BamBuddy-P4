@@ -774,6 +774,27 @@ bool api_key_flag(const ApiKeyRow &key, const std::string &flag) {
   return false;
 }
 
+std::string api_key_usable_prefix_locked(int64_t api_key_id) {
+  ApiKeyRow key;
+  if (!load_api_key_by_id_locked(api_key_id, key) || !key.enabled || api_key_expired_locked(key)) return "";
+  return key.key_prefix;
+}
+
+bool api_key_token_permission_ok_locked(int64_t api_key_id, const std::string &perm) {
+  ApiKeyRow key;
+  if (!load_api_key_by_id_locked(api_key_id, key) || !key.enabled || api_key_expired_locked(key)) return false;
+  const ApiKeyScope *scope = find_api_key_scope(perm);
+  if (scope == nullptr || scope->flags.empty()) return false;
+  for (const auto &flag : scope->flags) {
+    if (!api_key_flag(key, flag)) return false;
+  }
+  if (key.has_owner) {
+    UserRow owner;
+    if (!load_user_by_id_locked(key.user_id, owner) || !owner.is_active || !owner.has_permission(perm)) return false;
+  }
+  return true;
+}
+
 void drop_pending_tokens_locked(const std::string &username) {
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return;

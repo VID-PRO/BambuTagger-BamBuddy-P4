@@ -415,6 +415,26 @@ esp_err_t auth_disable_post_handler(httpd_req_t *req) {
   return send_auth_result(req, resp, status, www_auth);
 }
 
+// ---- /api/v1/auth/ws-token & /auth/media-token (Phase 1e) ------------------
+
+esp_err_t auth_ws_token_post_handler(httpd_req_t *req) {
+  int status = 500;
+  bool www_auth = false;
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  cJSON *resp = bam_auth_ws_token_json(authorization.c_str(), api_key.c_str(), &status, &www_auth);
+  return send_auth_result(req, resp, status, www_auth);
+}
+
+esp_err_t auth_media_token_post_handler(httpd_req_t *req) {
+  int status = 500;
+  bool www_auth = false;
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  cJSON *resp = bam_auth_media_token_json(authorization.c_str(), api_key.c_str(), &status, &www_auth);
+  return send_auth_result(req, resp, status, www_auth);
+}
+
 // ---- Static SPA serving from /sdcard/bambuddy/static -----------------------
 
 std::string url_decode(const std::string &in) {
@@ -1299,6 +1319,9 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/auth/me", HTTP_GET, auth_me_get_handler);
   register_uri(s_httpd, "/api/v1/auth/logout", HTTP_POST, auth_logout_post_handler);
   register_uri(s_httpd, "/api/v1/auth/disable", HTTP_POST, auth_disable_post_handler);
+  // Phase-1e: opaque ws/media tokens (verified by the Phase-2c WS/media routes).
+  register_uri(s_httpd, "/api/v1/auth/ws-token", HTTP_POST, auth_ws_token_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/media-token", HTTP_POST, auth_media_token_post_handler);
   // Phase-1d TOTP 2FA.
   register_uri(s_httpd, "/api/v1/auth/2fa/status", HTTP_GET, auth_2fa_status_get_handler);
   register_uri(s_httpd, "/api/v1/auth/2fa/totp/setup", HTTP_POST, auth_2fa_totp_setup_post_handler);

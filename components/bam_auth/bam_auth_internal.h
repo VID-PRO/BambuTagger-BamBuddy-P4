@@ -960,5 +960,9 @@ cJSON *api_key_me_json(const ApiKeyRow &key, const UserRow *owner);
 cJSON *api_key_to_json(const ApiKeyRow &key, const char *full_key);
 void drop_pending_tokens_locked(const std::string &username);
 void drop_api_key_tokens_locked(int64_t api_key_id);
+// Usable (enabled, unexpired) key prefix for an API key id, or "" when gone.
+std::string api_key_usable_prefix_locked(int64_t api_key_id);
+// Whether the API key with this id still passes `perm` (key flags + owner).
+bool api_key_token_permission_ok_locked(int64_t api_key_id, const std::string &perm);
 
 }  // namespace bamauth

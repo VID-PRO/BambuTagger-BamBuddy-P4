@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS groups (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS user_groups (user_id INTEGER, group_id INTEGER, PRIMARY KEY (user_id, group_id));
-CREATE TABLE IF NOT EXISTS auth_ephemeral_tokens (...);   -- revoked jti rows (logout list)
+CREATE TABLE IF NOT EXISTS auth_ephemeral_tokens (...);   -- revoked jti, pre_auth, websocket/media tokens
 CREATE TABLE IF NOT EXISTS auth_rate_limit_events (...);  -- login / password-change buckets
 
 -- Phase 1c: admin APIs, schema_version -> '3'

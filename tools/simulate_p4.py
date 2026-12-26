@@ -36,6 +36,7 @@ import secrets
 import sqlite3
 import struct
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
@@ -2128,6 +2129,356 @@ def authorize(authorization: str | None, x_api_key: str | None, permissions: tup
         con.close()
 
 
+# ---- QR Code encoder for TOTP provisioning URIs (mirrors bam_qr.cpp) -------
+# Byte mode, ECC level M, versions 1..12 (up to 287 bytes). Rendering matches
+# upstream qrcode.QRCode(box_size=6, border=2): 6 px per module, 2-module
+# quiet zone, 8-bit grayscale PNG; the matrix algorithm is byte-for-byte
+# identical to python-qrcode 8.3.1 for the same version and mask.
+
+_QR_VERSION_PARAMS = {
+    1: (26, 10, ((1, 16),)),
+    2: (44, 16, ((1, 28),)),
+    3: (70, 26, ((1, 44),)),
+    4: (100, 18, ((2, 32),)),
+    5: (134, 24, ((2, 43),)),
+    6: (172, 16, ((4, 27),)),
+    7: (196, 18, ((4, 31),)),
+    8: (242, 22, ((2, 38), (2, 39))),
+    9: (292, 22, ((3, 36), (2, 37))),
+    10: (346, 26, ((4, 43), (1, 44))),
+    11: (404, 30, ((1, 50), (4, 51))),
+    12: (466, 22, ((6, 36), (2, 37))),
+}
+QR_MAX_VERSION = 12
+
+
+def _qr_gf_mul(x: int, y: int) -> int:
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _qr_rs_divisor(degree: int) -> list[int]:
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(len(result)):
+            result[j] = _qr_gf_mul(result[j], root)
+            if j + 1 < len(result):
+                result[j] ^= result[j + 1]
+        root = _qr_gf_mul(root, 0x02)
+    return result
+
+
+def _qr_rs_remainder(data: list[int], divisor: list[int]) -> list[int]:
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result[0]
+        del result[0]
+        result.append(0)
+        for i, coef in enumerate(divisor):
+            result[i] ^= _qr_gf_mul(coef, factor)
+    return result
+
+
+def _qr_encode_data(payload: bytes, version: int) -> list[int]:
+    _total, ec_len, groups = _QR_VERSION_PARAMS[version]
+    total_data = sum(count * data_len for count, data_len in groups)
+    capacity_bits = total_data * 8
+    bits: list[int] = []
+
+    def append_bits(value: int, length: int) -> None:
+        for i in range(length - 1, -1, -1):
+            bits.append((value >> i) & 1)
+
+    append_bits(0b0100, 4)  # byte mode
+    append_bits(len(payload), 8 if version <= 9 else 16)
+    for byte in payload:
+        append_bits(byte, 8)
+    append_bits(0, min(4, capacity_bits - len(bits)))
+    while len(bits) % 8:
+        bits.append(0)
+    codewords: list[int] = []
+    for i in range(0, len(bits), 8):
+        value = 0
+        for bit in bits[i:i + 8]:
+            value = (value << 1) | bit
+        codewords.append(value)
+    pad = 0xEC
+    while len(codewords) < total_data:
+        codewords.append(pad)
+        pad ^= 0xEC ^ 0x11
+    divisor = _qr_rs_divisor(ec_len)
+    blocks: list[tuple[list[int], list[int]]] = []
+    offset = 0
+    for count, data_len in groups:
+        for _ in range(count):
+            block = codewords[offset:offset + data_len]
+            offset += data_len
+            blocks.append((block, _qr_rs_remainder(block, divisor)))
+    result: list[int] = []
+    max_data = max(len(block) for block, _ in blocks)
+    for i in range(max_data):
+        for block, _ in blocks:
+            if i < len(block):
+                result.append(block[i])
+    for i in range(ec_len):
+        for _, ecc in blocks:
+            result.append(ecc[i])
+    return result
+
+
+def _qr_choose_version(nbytes: int) -> int | None:
+    for version in sorted(_QR_VERSION_PARAMS):
+        _total, _ec, groups = _QR_VERSION_PARAMS[version]
+        total_data = sum(count * data_len for count, data_len in groups)
+        overhead_bits = 4 + (8 if version <= 9 else 16)
+        if overhead_bits + nbytes * 8 <= total_data * 8:
+            return version
+    return None
+
+
+class _QrMatrix:
+    def __init__(self, version: int) -> None:
+        self.version = version
+        self.size = 17 + 4 * version
+        self.modules = [[False] * self.size for _ in range(self.size)]
+        self.is_function = [[False] * self.size for _ in range(self.size)]
+
+    def set_function(self, x: int, y: int, dark: bool) -> None:
+        if 0 <= x < self.size and 0 <= y < self.size:
+            self.modules[y][x] = dark
+            self.is_function[y][x] = True
+
+    def draw_finder(self, cx: int, cy: int) -> None:
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                dist = max(abs(dx), abs(dy))
+                self.set_function(cx + dx, cy + dy, dist != 2 and dist != 4)
+
+    def draw_alignment(self, cx: int, cy: int) -> None:
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                dist = max(abs(dx), abs(dy))
+                self.set_function(cx + dx, cy + dy, dist != 1)
+
+    def alignment_positions(self) -> list[int]:
+        version = self.version
+        if version == 1:
+            return []
+        num = version // 7 + 2
+        step = 26 if version == 32 else ((version * 4 + num * 2 + 1) // (num * 2 - 2)) * 2
+        result = [6]
+        pos = self.size - 7
+        for _ in range(num - 1):
+            result.insert(1, pos)
+            pos -= step
+        return result
+
+    def draw_format_bits(self, mask: int) -> None:
+        data = mask  # ECC level M has format indicator bits 00
+        rem = data
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        bits = ((data << 10) | rem) ^ 0x5412
+        get_bit = lambda i: ((bits >> i) & 1) != 0
+        size = self.size
+        for i in range(0, 6):
+            self.set_function(8, i, get_bit(i))
+        self.set_function(8, 7, get_bit(6))
+        self.set_function(8, 8, get_bit(7))
+        self.set_function(7, 8, get_bit(8))
+        for i in range(9, 15):
+            self.set_function(14 - i, 8, get_bit(i))
+        for i in range(0, 8):
+            self.set_function(size - 1 - i, 8, get_bit(i))
+        for i in range(8, 15):
+            self.set_function(8, size - 15 + i, get_bit(i))
+        self.set_function(8, size - 8, True)
+
+    def draw_version_info(self) -> None:
+        version = self.version
+        if version < 7:
+            return
+        rem = version
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        bits = (version << 12) | rem
+        for i in range(18):
+            dark = ((bits >> i) & 1) != 0
+            a = self.size - 11 + i % 3
+            b = i // 3
+            self.set_function(a, b, dark)
+            self.set_function(b, a, dark)
+
+    def draw_function_patterns(self) -> None:
+        for i in range(self.size):
+            self.set_function(6, i, i % 2 == 0)
+            self.set_function(i, 6, i % 2 == 0)
+        self.draw_finder(3, 3)
+        self.draw_finder(self.size - 4, 3)
+        self.draw_finder(3, self.size - 4)
+        positions = self.alignment_positions()
+        n = len(positions)
+        for i, cy in enumerate(positions):
+            for j, cx in enumerate(positions):
+                if (i == 0 and j == 0) or (i == 0 and j == n - 1) or (i == n - 1 and j == 0):
+                    continue
+                self.draw_alignment(cx, cy)
+        self.draw_version_info()
+        self.draw_format_bits(0)
+
+    def draw_codewords(self, data: list[int]) -> None:
+        size = self.size
+        total_bits = len(data) * 8
+        bit_index = 0
+        right = size - 1
+        while right >= 1:
+            if right == 6:
+                right = 5
+            for vert in range(size):
+                for j in range(2):
+                    x = right - j
+                    upward = ((right + 1) & 2) == 0
+                    y = size - 1 - vert if upward else vert
+                    if self.is_function[y][x]:
+                        continue
+                    dark = False
+                    if bit_index < total_bits:
+                        dark = ((data[bit_index >> 3] >> (7 - (bit_index & 7))) & 1) != 0
+                        bit_index += 1
+                    self.modules[y][x] = dark
+            right -= 2
+
+    def apply_mask(self, mask: int) -> None:
+        for y in range(self.size):
+            for x in range(self.size):
+                if self.is_function[y][x]:
+                    continue
+                if mask == 0:
+                    invert = (x + y) % 2 == 0
+                elif mask == 1:
+                    invert = y % 2 == 0
+                elif mask == 2:
+                    invert = x % 3 == 0
+                elif mask == 3:
+                    invert = (x + y) % 3 == 0
+                elif mask == 4:
+                    invert = (x // 3 + y // 2) % 2 == 0
+                elif mask == 5:
+                    invert = (x * y) % 2 + (x * y) % 3 == 0
+                elif mask == 6:
+                    invert = ((x * y) % 2 + (x * y) % 3) % 2 == 0
+                else:
+                    invert = ((x + y) % 2 + (x * y) % 3) % 2 == 0
+                if invert:
+                    self.modules[y][x] = not self.modules[y][x]
+
+    def penalty(self) -> int:
+        size = self.size
+        modules = self.modules
+        result = 0
+        for y in range(size):
+            run_color = False
+            run_len = 0
+            for x in range(size):
+                if x == 0 or modules[y][x] != run_color:
+                    run_color = modules[y][x]
+                    run_len = 1
+                else:
+                    run_len += 1
+                if run_len == 5:
+                    result += 3
+                elif run_len > 5:
+                    result += 1
+        for x in range(size):
+            run_color = False
+            run_len = 0
+            for y in range(size):
+                if y == 0 or modules[y][x] != run_color:
+                    run_color = modules[y][x]
+                    run_len = 1
+                else:
+                    run_len += 1
+                if run_len == 5:
+                    result += 3
+                elif run_len > 5:
+                    result += 1
+        for y in range(size - 1):
+            for x in range(size - 1):
+                c = modules[y][x]
+                if c == modules[y][x + 1] == modules[y + 1][x] == modules[y + 1][x + 1]:
+                    result += 3
+        pat_a = [True, False, True, True, True, False, True, False, False, False, False]
+        pat_b = [False, False, False, False, True, False, True, True, True, False, True]
+        for y in range(size):
+            row = modules[y]
+            for x in range(size - 10):
+                window = row[x:x + 11]
+                if window == pat_a or window == pat_b:
+                    result += 40
+        for x in range(size):
+            col = [modules[y][x] for y in range(size)]
+            for y in range(size - 10):
+                window = col[y:y + 11]
+                if window == pat_a or window == pat_b:
+                    result += 40
+        dark = sum(1 for row in modules for cell in row if cell)
+        total = size * size
+        k = (abs(dark * 20 - total * 10) + total - 1) // total
+        return result + k * 10
+
+
+def qr_matrix_for_mask(text: str, mask: int, version: int) -> _QrMatrix:
+    matrix = _QrMatrix(version)
+    matrix.draw_function_patterns()
+    matrix.draw_codewords(_qr_encode_data(text.encode("utf-8"), version))
+    matrix.apply_mask(mask)
+    matrix.draw_format_bits(mask)
+    return matrix
+
+
+def qr_encode_modules(text: str) -> tuple[int, list[list[bool]]] | None:
+    """Returns (version, modules) for the lowest-penalty mask, or None when too long."""
+    version = _qr_choose_version(len(text.encode("utf-8")))
+    if version is None:
+        return None
+    best_mask: _QrMatrix | None = None
+    best_penalty: int | None = None
+    for mask in range(8):
+        matrix = qr_matrix_for_mask(text, mask, version)
+        p = matrix.penalty()
+        if best_penalty is None or p < best_penalty:
+            best_penalty = p
+            best_mask = matrix
+    assert best_mask is not None
+    return version, best_mask.modules
+
+
+def qr_png_bytes(modules: list[list[bool]], box: int = 6, border: int = 2) -> bytes:
+    """8-bit grayscale PNG (0 = dark, 255 = light), filter 0 rows, zlib IDAT."""
+    n = len(modules)
+    dim = (n + 2 * border) * box
+    white_row = bytes([0]) + bytes([255]) * dim
+    rows = [white_row] * (border * box)
+    for row in modules:
+        seq = bytes([0]) + b"".join(
+            (bytes([0]) * box if dark else bytes([255]) * box)
+            for dark in ([False] * border + list(row) + [False] * border)
+        )
+        rows.extend([seq] * box)
+    rows.extend([white_row] * (border * box))
+    raw = b"".join(rows)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", dim, dim, 8, 0, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+
+
 # ---- Phase-1d: TOTP 2FA (mirrors components/bam_auth/bam_auth_totp.cpp) ----
 
 TWO_FA_EVENT = "2fa_attempt"
@@ -2329,7 +2680,11 @@ def auth_2fa_totp_setup(authorization: str | None, payload: object) -> tuple[int
         _store_totp(con, user["id"], {"secret": secret, "enabled": False, "hashes": [], "counter": keep_counter})
         con.commit()
         uri = "otpauth://totp/" + quote("Bambuddy:" + user["username"], safe="") + "?secret=" + secret + "&issuer=Bambuddy"
-        return 200, {"secret": secret, "qr_code_b64": "", "issuer": "Bambuddy", "otpauth_uri": uri}, False
+        qr_b64 = ""
+        encoded = qr_encode_modules(uri)
+        if encoded is not None:
+            qr_b64 = base64.b64encode(qr_png_bytes(encoded[1])).decode("ascii")
+        return 200, {"secret": secret, "qr_code_b64": qr_b64, "issuer": "Bambuddy", "otpauth_uri": uri}, False
     finally:
         con.close()
 
@@ -2545,6 +2900,183 @@ def auth_2fa_verify(payload: object, challenge: str | None = None) -> tuple[int,
         return 200, {"access_token": access_token, "token_type": "bearer", "user": _user_to_response(user)}, False
     finally:
         con.close()
+
+
+# ---- Phase-1e: opaque websocket/media tokens (mirrors bam_auth_tokens.cpp) --
+
+WS_TOKEN_TTL_SECONDS = 60 * 60
+MEDIA_TOKEN_TTL_SECONDS = 60 * 60
+WS_PERMISSION = "websocket:connect"
+
+
+def _dt_epoch(value: object) -> int | None:
+    if not value:
+        return None
+    try:
+        return int(calendar.timegm(time.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S")))
+    except ValueError:
+        return None
+
+
+def _token_outlived_its_session(con: sqlite3.Connection, username: str, created_at: str | None) -> bool:
+    if not username:
+        return False
+    minted = _dt_epoch(created_at)
+    if minted is None:
+        return True
+    row = con.execute("SELECT password_changed_at FROM users WHERE lower(username) = lower(?)", (username,)).fetchone()
+    if row is None:
+        return True
+    changed = _dt_epoch(row["password_changed_at"])
+    if row["password_changed_at"] is None:
+        return False
+    return changed is None or minted < changed
+
+
+def _api_key_usable_prefix(con: sqlite3.Connection, api_key_id: int) -> str | None:
+    row = con.execute("SELECT key_prefix, enabled, expires_at FROM api_keys WHERE id = ?", (api_key_id,)).fetchone()
+    if row is None or not row["enabled"]:
+        return None
+    if row["expires_at"] is not None:
+        expires = _dt_epoch(row["expires_at"])
+        if expires is not None and expires < _now():
+            return None
+    return row["key_prefix"]
+
+
+def _api_key_still_the_minter(current_prefix: str | None, minted_prefix: str | None) -> bool:
+    return minted_prefix is None or current_prefix == minted_prefix
+
+
+def verify_websocket_token_principal(token: str) -> tuple[str, int | None] | None:
+    """(username, api_key_id) for a valid token; '' username / None id for API-key tokens."""
+    if not isinstance(token, str) or not token:
+        return None
+    con = db_connect()
+    try:
+        row = con.execute(
+            "SELECT username, api_key_id, nonce, created_at, expires_at FROM auth_ephemeral_tokens "
+            "WHERE token = ? AND token_type = 'websocket' LIMIT 1", (token,),
+        ).fetchone()
+        if row is None:
+            return None
+        expires = _dt_epoch(row["expires_at"])
+        if expires is None or _now() >= expires:
+            return None
+        if _token_outlived_its_session(con, row["username"] or "", row["created_at"]):
+            return None
+        if row["api_key_id"] is not None:
+            key_id = int(row["api_key_id"])
+            if not _api_key_still_the_minter(_api_key_usable_prefix(con, key_id), row["nonce"]):
+                return None
+            return row["username"] or "", key_id
+        return row["username"] or "", None
+    finally:
+        con.close()
+
+
+def verify_media_token(token: str) -> str | None:
+    """Username the media token was minted for ('' for API-key/auth-off tokens) or None."""
+    if not isinstance(token, str) or not token:
+        return None
+    con = db_connect()
+    try:
+        row = con.execute(
+            "SELECT username, created_at, expires_at FROM auth_ephemeral_tokens "
+            "WHERE token = ? AND token_type = 'media' LIMIT 1", (token,),
+        ).fetchone()
+        if row is None:
+            return None
+        expires = _dt_epoch(row["expires_at"])
+        if expires is None or _now() >= expires:
+            return None
+        if _token_outlived_its_session(con, row["username"] or "", row["created_at"]):
+            return None
+        return row["username"] or ""
+    finally:
+        con.close()
+
+
+def principal_holds(con: sqlite3.Connection, username: str | None, api_key_id: int | None, perm: str) -> bool:
+    if api_key_id is not None:
+        key_row = con.execute(f"SELECT {_API_KEY_COLUMNS} FROM api_keys WHERE id = ?", (api_key_id,)).fetchone()
+        if key_row is None:
+            return False
+        key = _api_key_row_to_dict(key_row)
+        if not key["enabled"] or _api_key_expired(key):
+            return False
+        owner = None
+        if key["user_id"] is not None:
+            owner = _load_user_by_id(con, int(key["user_id"]))
+            if owner is None or not owner["is_active"]:
+                return False
+        return not _api_key_permission_failure(key, owner, perm)
+    if username:
+        user = _load_user(con, "username", username)
+        return bool(user and user["is_active"] and _has_permission(user, perm))
+    return False
+
+
+def principal_may_connect(username: str | None, api_key_id: int | None) -> bool:
+    """Whether a WebSocket token's principal still holds websocket:connect."""
+    con = db_connect()
+    try:
+        return principal_holds(con, username, api_key_id, WS_PERMISSION)
+    finally:
+        con.close()
+
+
+def _mint_token_response(websocket: bool, authorization: str | None,
+                         x_api_key: str | None) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    permissions = (WS_PERMISSION,) if websocket else ()
+    res = authorize(authorization, x_api_key, permissions)
+    if not res["allowed"]:
+        return res["status"], {"detail": res["detail"]}, bool(res.get("www"))
+    caller = res["caller"]
+    username = ""
+    api_key_id: int | None = None
+    nonce: str | None = None
+    created_epoch = _now()
+    if caller.get("via_api_key") and websocket:
+        key_value = x_api_key if x_api_key else _extract_bearer(authorization)
+        ks, key, _owner = api_key_authenticate(key_value or "")
+        if ks != "ok" or key is None:
+            return 401, {"detail": "Could not validate credentials"}, True
+        api_key_id = int(key["id"])
+        nonce = key["key_prefix"]
+    elif caller.get("via_jwt"):
+        claims = jwt_decode_verify(_extract_bearer(authorization) or "")
+        if claims is None:
+            return 401, {"detail": "Could not validate credentials"}, True
+        username = caller["username"]
+        created_epoch = int(claims["iat"])  # session_dated: counts from JWT iat second
+    token_type = "websocket" if websocket else "media"
+    token = secrets.token_urlsafe(24)
+    ttl = WS_TOKEN_TTL_SECONDS if websocket else MEDIA_TOKEN_TTL_SECONDS
+    con = db_connect()
+    try:
+        con.execute("DELETE FROM auth_ephemeral_tokens WHERE token_type = ? AND expires_at < ?",
+                    (token_type, _utc_from_epoch(_now())))
+        con.execute(
+            "INSERT INTO auth_ephemeral_tokens (token, token_type, username, api_key_id, nonce, expires_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (token, token_type, username, api_key_id, nonce, _utc_from_epoch(_now() + ttl),
+             _utc_from_epoch(created_epoch)),
+        )
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"token": token}, False
+
+
+def auth_ws_token(authorization: str | None, x_api_key: str | None = None) -> tuple[int, dict, bool]:
+    return _mint_token_response(True, authorization, x_api_key)
+
+
+def auth_media_token(authorization: str | None, x_api_key: str | None = None) -> tuple[int, dict, bool]:
+    return _mint_token_response(False, authorization, x_api_key)
 
 
 # ---- Phase-2 domain: printers, locations, spools ---------------------------
@@ -4176,6 +4708,14 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if path == "/api/v1/auth/disable":
                 status, body, www = auth_disable(auth)
+                self._json(status, body, www)
+                return True
+            if path == "/api/v1/auth/ws-token":
+                status, body, www = auth_ws_token(auth, self.headers.get("X-API-Key"))
+                self._json(status, body, www)
+                return True
+            if path == "/api/v1/auth/media-token":
+                status, body, www = auth_media_token(auth, self.headers.get("X-API-Key"))
                 self._json(status, body, www)
                 return True
             if path == "/api/v1/auth/2fa/verify":

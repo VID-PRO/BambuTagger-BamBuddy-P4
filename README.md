@@ -42,9 +42,9 @@ and configuration). Only a small boot/recovery NVS partition stays in flash. Det
 ### Web-UI-Simulation (Host, ohne ESP32-P4)
 
 Der aktuelle Server (Phase 2b) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
-Health-API, SQLite-Status, Settings, Auth-Kern mit TOTP-2FA, Admin-APIs (API-Keys, Benutzer,
-Gruppen, Permission-Gate) und Domain-APIs (Drucker, Lagerorte, Spulen-Inventar,
-Filament-Katalog, AMS-Slot-Zuweisungen und Drucker-Standorte):
+Health-API, SQLite-Status, Settings, Auth-Kern mit TOTP-2FA (inkl. QR-PNG), ws/media-Token,
+Admin-APIs (API-Keys, Benutzer, Gruppen, Permission-Gate) und Domain-APIs (Drucker, Lagerorte,
+Spulen-Inventar, Filament-Katalog, AMS-Slot-Zuweisungen und Drucker-Standorte):
 
 ```powershell
 python tools/simulate_p4.py
@@ -140,7 +140,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Simulator mirrors the admin APIs and serves an authenticated preview (`?demo=1`);
   tests in `tests/test_simulator_admin.py`
 
-**Phase 1d (TOTP 2FA) — done** (details: [docs/AUTH.md](docs/AUTH.md))
+### Phase 1d (TOTP 2FA) — done (details: [docs/AUTH.md](docs/AUTH.md))
 
 - [x] `GET /api/v1/auth/2fa/status`, `POST /api/v1/auth/2fa/totp/setup`,
   `/totp/enable`, `/totp/disable`, `/totp/regenerate-backup-codes`, `POST
@@ -151,7 +151,19 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `2fa_challenge` cookie; verify exchanges it for a normal JWT; schema v4 (`user_totp`)
 - [x] Simulator mirrors the TOTP flow (`tests/test_simulator_twofa.py`, RFC 6238 vectors)
 
-**Phase 2a (printers & core inventory) — done** (details: [docs/DOMAIN.md](docs/DOMAIN.md))
+### Phase 1e host slice (TOTP QR PNG & opaque ws/media tokens) — done (details: [docs/AUTH.md](docs/AUTH.md))
+
+- [x] `/api/v1/auth/2fa/totp/setup` returns `qr_code_b64` as base64 PNG (native byte-mode QR
+  encoder `components/bam_auth/bam_qr.cpp`: ECC M, versions 1..12, 6 px/module, 2-module quiet
+  zone, best mask; ROM miniz PNG writer); `otpauth_uri` remains as overflow fallback
+- [x] `POST /api/v1/auth/ws-token` (`websocket:connect`; API keys `can_read_status`) and
+  `POST /api/v1/auth/media-token` (any authenticated caller): 60-minute reusable, type-isolated
+  tokens in `auth_ephemeral_tokens`, JWT-`iat` session dating, API-key id/prefix binding
+- [x] Verification helpers (`bam_auth_verify_ws_token`, `bam_auth_verify_media_token`,
+  `bam_auth_ws_principal_may_connect`) ready for the Phase-2c `/api/v1/ws` and media routes;
+  simulator + `tests/test_simulator_tokens.py` and QR checks in `test_simulator_twofa.py`
+
+### Phase 2a (printers & core inventory) — done (details: [docs/DOMAIN.md](docs/DOMAIN.md))
 
 - [x] Printers CRUD (`/api/v1/printers`, `/api/v1/printers/{id}`): subset of upstream fields,
   `printers:*` permissions, `access_code` hidden from API keys; no MQTT connection test yet
@@ -162,8 +174,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Schema v5 (`printers`, `locations`, `spool`; 14 tables total); simulator mirrors the
   APIs (`tests/test_simulator_domain.py`), preview shows a Phase-2 domain card
 
-**Phase 2b (filament catalog, spool lifecycle, AMS assignments & printer locations) — done**
-(details: [docs/DOMAIN.md](docs/DOMAIN.md))
+### Phase 2b (filament catalog, spool lifecycle, AMS assignments & printer locations) — done (details: [docs/DOMAIN.md](docs/DOMAIN.md))
 
 - [x] Filament catalog `/api/v1/filament-catalog`: list/create/get/patch/delete,
   `seed-defaults` (9 idempotent built-ins), `calculate-cost`, `by-type/{type}` (case-insensitive
@@ -181,10 +192,11 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Schema v7 (`filaments`, `spool_assignment`, `printer_locations`; 17 tables total);
   simulator + `tests/test_simulator_catalog.py`; preview domain card shows filament count,
   assignments and printer locations
-- [ ] Phase 1e: email OTP, forgot/reset password, SMTP, LDAP/OIDC, ws/media tokens,
-  advanced-auth mode, TOTP QR PNG rendering, `user_totp.secret` encryption
+- [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
+  advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c: MQTT/FTPS printer connectivity, status/telemetry endpoints, 3MF archives,
-  queue, WebSocket updates, printer/filament scope enforcement
+  queue, WebSocket updates (`/api/v1/ws` + media routes using the Phase-1e token helpers),
+  printer/filament scope enforcement
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
@@ -260,7 +272,7 @@ sdkconfig.defaults         P4 board defaults (16 MB flash, 32 MB PSRAM, FATFS LF
 partitions.csv             two OTA app slots (~7.5 MB each), NVS, coredata
 components/
   bam_storage/             SQLite on SD + settings table/subset + DB access helpers (esp_sqlite3)
-  bam_auth/                auth core + admin APIs + TOTP 2FA (setup/login/JWT/API keys/users/groups)
+  bam_auth/                auth core + admin APIs + TOTP 2FA + QR PNG encoder + ws/media tokens
     default_groups.json    generated upstream system groups (seeded into `groups`)
     permissions.json       generated upstream permission catalog + API-key scope map
   bam_domain/              Phase-2 domain: printers, locations, spools, filament catalog, assignments, printer locations

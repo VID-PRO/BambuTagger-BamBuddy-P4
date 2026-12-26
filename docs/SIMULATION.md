@@ -1,7 +1,8 @@
 # Web-UI simulation on the host
 
 The Phase-2b firmware exposes `GET /api/health`, `GET/PUT/PATCH /api/v1/settings`, the auth
-core (`/api/v1/auth/status|setup|login|me|logout|disable`), TOTP 2FA
+core (`/api/v1/auth/status|setup|login|me|logout|disable`), opaque token minters
+(`POST /api/v1/auth/ws-token|media-token`), TOTP 2FA
 (`/api/v1/auth/2fa/status|totp/setup|totp/enable|totp/disable|totp/regenerate-backup-codes|verify`),
 the permission-gated admin API (`/api/v1/api-keys`, `/api/v1/users`, `/api/v1/groups`), the
 Phase-2 domain API (`/api/v1/printers`, `/api/v1/inventory/locations`,
@@ -46,8 +47,17 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   `requires_2fa: true` + `pre_auth_token` and sets the `2fa_challenge` cookie
   (`Set-Cookie: 2fa_challenge=...; HttpOnly; Path=/api/v1/auth/2fa; Max-Age=300; SameSite=Lax`);
   `/2fa/verify` requires the matching cookie, a TOTP/backup code and returns the JWT. The
-  response contains `qr_code_b64: ""` plus an extra `otpauth_uri` field (no QR PNG encoder on
-  the P4).
+  response carries `qr_code_b64` as base64 of an 8-bit grayscale PNG (6 px/module, 2-module
+  quiet zone, native byte-mode ECC-M QR versions 1..12) plus the extra `otpauth_uri` field;
+  `qr_code_b64` is empty only when the URI exceeds 287 bytes.
+- **Opaque ws/media tokens** (Phase 1e) — `POST /api/v1/auth/ws-token` (gate
+  `websocket:connect`; API keys need `can_read_status`) and `POST /api/v1/auth/media-token`
+  (any authenticated user/valid API key), both returning `{"token": "<32-char url-safe>"}`.
+  Tokens live 60 minutes in `auth_ephemeral_tokens`, are reusable and type-isolated; API-key
+  ws tokens are bound to the key id/prefix, JWT tokens are dated to the JWT `iat` second and
+  expire when the session does (password change). The simulator also mirrors the verification
+  helpers `verify_websocket_token_principal` / `verify_media_token` / `principal_may_connect`
+  used by the Phase-2c WS/media routes (no `/api/v1/ws` route yet).
 - `GET/POST /api/v1/api-keys`, `GET/PATCH/DELETE /api/v1/api-keys/{id}`; `GET/POST
   /api/v1/users`, `GET /users/slim`, `GET/PATCH/DELETE /users/{id}`, `POST
   /users/me/change-password`; `GET /groups/permissions`, `GET/POST /groups`,
@@ -136,7 +146,11 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_admin.py` — permission gate, API-key lifecycle/scopes/`/me`, user CRUD,
   password change + revocation, last-admin protection, group CRUD/membership
 - `tests/test_simulator_twofa.py` — RFC 6238 vectors, TOTP setup/enable/login challenge/verify,
-  replay guard, backup-code consumption/regeneration, cookie binding, 2FA rate limit
+  replay guard, backup-code consumption/regeneration, cookie binding, 2FA rate limit, QR
+  encoder reference vectors and PNG pixel layout
+- `tests/test_simulator_tokens.py` — ws/media token minting (auth off, JWT, API key), 60-minute
+  expiry/reuse/type isolation, permission gates, API-key prefix binding, outlived sessions,
+  password-change token drops and `principal_may_connect` rechecks
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
@@ -156,13 +170,15 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
 | Phase-1d/2 preview page (`?demo=1` fills in the demo admin) | Later: upstream React SPA built with `npm run build` and served from `/sdcard/bambuddy/static` |
 | SD layout list (demo data) | Data directories created on microSD at boot |
+| TOTP QR PNG (`qr_code_b64`) | `components/bam_auth/bam_qr.cpp` (pure C++ byte-mode ECC-M encoder) + ROM miniz PNG writer, base64; simulator has the identical encoder |
 | Printers without MQTT/FTPS connection test; assignment responses report `configured=false` / `printer_offline=true` | Phase 2c adds the MQTT/FTPS client and live slot configuration |
 
 The simulator intentionally does **not** fake the full Bambuddy REST API; it verifies the access
 path, health contract, storage/auth/2FA/admin/domain APIs and network presentation while the
-native port grows. Email OTP, forgot/reset password, SMTP, LDAP/OIDC, ws/media tokens, MQTT/FTPS,
-3MF archives, queue and WebSocket updates are not implemented yet (see [AUTH.md](AUTH.md) and
-[DOMAIN.md](DOMAIN.md)).
+native port grows. Email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived
+camera-stream tokens, `/api/v1/ws` and the media-serving routes (the ws/media token minters and
+verification helpers already exist), MQTT/FTPS, 3MF archives, queue and WebSocket updates are
+not implemented yet (see [AUTH.md](AUTH.md) and [DOMAIN.md](DOMAIN.md)).
 
 ## Screenshots
 
