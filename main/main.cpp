@@ -18,6 +18,7 @@
 #include "board_config.h"
 
 #include "driver/gpio.h"
+#include "driver/sdmmc_host.h"
 #include "esp_err.h"
 #include "esp_eth.h"
 #include "esp_eth_mac_esp.h"

@@ -48,8 +48,9 @@ and configuration). Only a small boot/recovery NVS partition stays in flash. Det
 - [ ] Authentication, database VFS/schema, `/api/v1/*` routes, services, frontend serving
   (see [docs/ROADMAP.md](docs/ROADMAP.md))
 
-> Phase 0 has been compile-tested with ESP-IDF 5.5; hardware flashing / runtime verification on
-> the board is the next step.
+> Phase 0 compiles successfully with ESP-IDF 5.5.1 (`idf.py set-target esp32p4 && idf.py build`);
+> runtime verification on the board (SD mount, Ethernet link, `/api/health`) is the next step.
+> Build outputs are in `build/` (ignored by git).
 
 ## Build (ESP-IDF 5.5+)
 
