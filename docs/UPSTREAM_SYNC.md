@@ -40,6 +40,14 @@ only uses the Python standard library.
 - `docs/upstream/INVENTORY.md` — readable summary and route-file table.
 - `upstream/reports/<date>-<old>-<new>.md` — commits, changed paths classified by
   `upstream/port-map.json`, local target suggestions and a porting checklist.
+- `components/bam_auth/default_groups.json` — system groups/permissions embedded into the
+  firmware (and read by the simulator).
+- `components/bam_auth/permissions.json` — all permissions grouped into categories with UI
+  labels (`GET /api/v1/groups/permissions`), plus the upstream API-key scope map
+  (`_APIKEY_SCOPE_BY_PERMISSION` from `backend/app/core/auth.py`).
+  Both files are generated from the pinned upstream tree with
+  `python scripts/gen_default_groups.py`. Re-run it when an import changes
+  `permissions.py` or `auth.py` (CI checks the files are current after `inventory`).
 
 ## Port map (`upstream/port-map.json`)
 
@@ -68,7 +76,9 @@ groups such as `(?P<name>...)` which are expanded into `target`.
 3. Update local native code, tests and documentation. If `frontend/` changed, rebuild the SPA
    (`cd frontend`, `npm ci`, `npm run build`) and copy `dist/` to `/sdcard/bambuddy/static/`.
 4. Run `python scripts/import_upstream.py import --ref main` (or `report --apply`) to pin the
-   new commit and regenerate inventory.
+   new commit and regenerate inventory. If `backend/app/core/permissions.py` or `core/auth.py`
+   changed, also run `python scripts/gen_default_groups.py` and rebuild so the embedded
+   permission groups, catalog and API-key scope map are current.
 5. Build firmware (`idf.py build`), run host tests, then flash/verify hardware.
 6. No automatic commits are made by the tooling; review `git status`/diff and commit as usual.
 

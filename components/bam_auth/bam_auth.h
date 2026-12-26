@@ -1,0 +1,104 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "cJSON.h"
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Phase-1b auth core: upstream-compatible users/groups/auth tables in the
+// SD-card SQLite database, passlib-format pbkdf2_sha256 password hashes,
+// HS256 JWTs with jti revocation, login rate limiting and clock-floor
+// handling (see docs/AUTH.md).
+//
+// Endpoint helpers return a new cJSON response body (caller deletes it) and
+// write the HTTP status code they should be sent with. `*www_auth` is set when
+// the response should carry `WWW-Authenticate: Bearer`.
+
+// Initialize/auth tables + seed default system groups + load/generate the JWT
+// secret from <data_dir>/.jwt_secret + restore the persisted clock floor.
+// Call after bam_storage_init() succeeded (needs an open database).
+esp_err_t bam_auth_init(const char *data_dir);
+bool bam_auth_initialized(void);
+
+// Persist the current wall-clock time as the new clock floor (called after an
+// SNTP time sync so the board keeps roughly correct time across power loss).
+void bam_auth_persist_clock(void);
+
+// GET /api/v1/auth/status (public)
+cJSON *bam_auth_status_json(void);
+
+// POST /api/v1/auth/setup
+cJSON *bam_auth_setup_json(const cJSON *request, int *status);
+
+// POST /api/v1/auth/login. `client_ip` is used for the per-IP rate-limit bucket.
+cJSON *bam_auth_login_json(const cJSON *request, const char *client_ip, int *status, bool *www_auth);
+
+// GET /api/v1/auth/me. `authorization` is the raw header value ("Bearer ..."),
+// `x_api_key` the optional X-API-Key header.
+cJSON *bam_auth_me_json(const char *authorization, const char *x_api_key, int *status, bool *www_auth);
+
+// POST /api/v1/auth/logout (revokes the presented JWT's jti; idempotent)
+cJSON *bam_auth_logout_json(const char *authorization, int *status);
+
+// POST /api/v1/auth/disable (admin JWT required)
+cJSON *bam_auth_disable_json(const char *authorization, int *status, bool *www_auth);
+
+// ---- Phase-1c permission gate (mirrors upstream RequireAdminIfAuthEnabled /
+// RequirePermissionIfAuthEnabled / RequireAnyPermissionIfAuthEnabled) -------
+typedef struct {
+  bool auth_enabled;
+  bool via_api_key;
+  bool via_jwt;
+  bool has_user;
+  int64_t user_id;
+  char username[100];
+  bool is_admin;
+} bam_auth_caller_t;
+
+// Returns true when the request may proceed. On false, *status/*www_auth/detail
+// describe the HTTP error to send. With auth disabled everything is allowed
+// and the caller has auth_enabled=false.
+bool bam_auth_authorize(const char *authorization, const char *x_api_key,
+                        const char *const *permissions, size_t permission_count,
+                        bool require_any, bool require_admin,
+                        bam_auth_caller_t *caller, int *status, bool *www_auth,
+                        char *detail, size_t detail_len);
+
+// ---- /api/v1/api-keys (gated by api_keys:* permissions) --------------------
+// Return a new cJSON body plus *status (200/201/204 error). A 204 result has a
+// NULL body; the HTTP layer must send an empty response then.
+cJSON *bam_api_keys_list_json(int *status);
+cJSON *bam_api_keys_create_json(const bam_auth_caller_t *caller, const cJSON *body, int *status);
+cJSON *bam_api_keys_get_json(int64_t key_id, int *status);
+cJSON *bam_api_keys_update_json(int64_t key_id, const cJSON *body, int *status);
+cJSON *bam_api_keys_delete_json(int64_t key_id, int *status);
+
+// ---- /api/v1/users (users:* permissions; writes also require admin) --------
+cJSON *bam_users_list_json(bool slim, int *status);
+cJSON *bam_users_get_json(int64_t user_id, int *status);
+cJSON *bam_users_create_json(const cJSON *body, int *status);
+cJSON *bam_users_update_json(int64_t user_id, const cJSON *body, int *status);
+cJSON *bam_users_delete_json(const bam_auth_caller_t *caller, int64_t user_id, int *status);
+// POST /api/v1/users/me/change-password: verifies the Bearer JWT itself (also
+// when auth is disabled, like upstream get_current_user_optional) and revokes
+// the presented token on success.
+cJSON *bam_users_change_password_json(const char *authorization, const cJSON *body, int *status, bool *www_auth);
+
+// ---- /api/v1/groups (groups:* permissions; writes also require admin) ------
+cJSON *bam_groups_permissions_json(int *status);
+cJSON *bam_groups_list_json(int *status);
+cJSON *bam_groups_create_json(const cJSON *body, int *status);
+cJSON *bam_groups_get_json(int64_t group_id, int *status);
+cJSON *bam_groups_update_json(int64_t group_id, const cJSON *body, int *status);
+cJSON *bam_groups_delete_json(int64_t group_id, int *status);
+cJSON *bam_groups_add_user_json(int64_t group_id, int64_t user_id, int *status);
+cJSON *bam_groups_remove_user_json(int64_t group_id, int64_t user_id, int *status);
+
+#ifdef __cplusplus
+}
+#endif

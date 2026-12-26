@@ -8,7 +8,7 @@ small NVS partition for boot/network recovery.
 
 Mount point: `/sdcard` (FatFS, long file names enabled via `CONFIG_FATFS_LFN_HEAP`).
 
-```
+```text
 /sdcard/
 └── bambuddy/
     ├── bambuddy.db              SQLite database (upstream-compatible schema)
@@ -51,9 +51,11 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (upstream-compatible base):
+Schema created on first open (schema v3, 10 tables, upstream-compatible; see
+`components/bam_storage` and `components/bam_auth`):
 
 ```sql
+-- Phase 1a: settings + internal metadata
 CREATE TABLE IF NOT EXISTS settings (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   key VARCHAR(100) NOT NULL UNIQUE,
@@ -64,12 +66,63 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE UNIQUE INDEX IF NOT EXISTS ix_settings_key ON settings (key);
 CREATE TABLE IF NOT EXISTS bam_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO bam_meta (key, value) VALUES ('schema_version', '1');
+
+-- Phase 1b: auth core (subset of upstream users/groups), schema_version -> '2'
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username VARCHAR(100) NOT NULL UNIQUE, email VARCHAR(255) UNIQUE,
+  password_hash VARCHAR(255), role VARCHAR(20) DEFAULT 'user',
+  auth_source VARCHAR(20) DEFAULT 'local', is_active BOOLEAN DEFAULT 1,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  password_changed_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS groups (
+  id INTEGER PRIMARY KEY, name VARCHAR(100) NOT NULL UNIQUE, description VARCHAR(500),
+  permissions JSON, is_system BOOLEAN DEFAULT 0, restrict_printers BOOLEAN DEFAULT 0,
+  restrict_filaments BOOLEAN DEFAULT 0, filament_rule_mode VARCHAR(10) DEFAULT 'block',
+  filament_rules JSON, created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS user_groups (user_id INTEGER, group_id INTEGER, PRIMARY KEY (user_id, group_id));
+CREATE TABLE IF NOT EXISTS auth_ephemeral_tokens (...);   -- revoked jti rows (logout list)
+CREATE TABLE IF NOT EXISTS auth_rate_limit_events (...);  -- login / password-change buckets
+
+-- Phase 1c: admin APIs, schema_version -> '3'
+CREATE TABLE IF NOT EXISTS group_printers (group_id INTEGER, printer_id INTEGER, PRIMARY KEY (group_id, printer_id));
+CREATE TABLE IF NOT EXISTS group_locations (group_id INTEGER, location VARCHAR(100), PRIMARY KEY (group_id, location));
+CREATE TABLE IF NOT EXISTS api_keys (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL,
+  key_hash VARCHAR(255) NOT NULL, key_prefix VARCHAR(20) NOT NULL,
+  user_id INTEGER REFERENCES users (id) ON DELETE CASCADE,
+  can_queue BOOLEAN DEFAULT 1, can_control_printer BOOLEAN DEFAULT 0,
+  can_read_status BOOLEAN DEFAULT 1, can_manage_library BOOLEAN DEFAULT 1,
+  can_manage_inventory BOOLEAN DEFAULT 1, can_manage_maintenance BOOLEAN DEFAULT 1,
+  can_manage_archives BOOLEAN DEFAULT 1, can_manage_projects BOOLEAN DEFAULT 1,
+  can_access_cloud BOOLEAN DEFAULT 0, can_update_energy_cost BOOLEAN DEFAULT 0,
+  can_send_notifications BOOLEAN DEFAULT 0, printer_ids JSON,
+  enabled BOOLEAN DEFAULT 1, last_used DATETIME,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, expires_at DATETIME
+);
 ```
+
+Upstream system groups (**Administrators**, **Operators**, **Viewers**) are seeded from
+`components/bam_auth/default_groups.json`; the permission catalog/categories and the API-key
+scope map are embedded from `components/bam_auth/permissions.json` (both generated from the
+pinned upstream tree by `scripts/gen_default_groups.py`). Auth state keys (`auth_enabled`,
+`setup_completed`, `session_max_hours`, …) live as rows in `settings` and are not part of the
+public settings subset. `bam_meta` also stores `clock_floor` (last wall-clock epoch; used to
+resume time after power loss, see `docs/AUTH.md`). `/sdcard/bambuddy/.jwt_secret` holds the
+HS256 JWT secret (96 hex chars, generated on first boot). API keys are stored only as passlib
+`pbkdf2_sha256` hashes plus the 8-character display prefix; the full `bb_...` key is shown once
+at creation.
 
 The SQLite compile profile is `FULL` (WAL-capable build, FTS5, RTREE, JSON) so later phases
 can use FTS5 for archive search; the current runtime opens with `DELETE` journal mode.
 
-- A single DB mutex serializes access inside the firmware; future service workers should go
+- A single DB mutex serializes access inside the firmware; auth DB helpers
+  (`bam_storage_lock`/`bam_storage_db` in `bam_storage.h`) are also used by `components/bam_auth`.
+  Password hashing (PBKDF2) deliberately runs outside the mutex. Future service workers should go
   through a DB worker/task rather than long-blocking HTTP handlers.
 - SD card wear/corruption: minimize write amplification, keep VACUUM/backup off the hot path,
   offer a maintenance "backup DB" action (SQLite online backup to `backups/`), and always
@@ -82,9 +135,11 @@ can use FTS5 for archive search; the current runtime opens with `DELETE` journal
   be reached even with a missing/broken SD card. NVS is small and wear-limited — not for
   archives, logs or the database.
 - **FATFS on SD**: user/app data as listed above. Because FatFS has no POSIX permissions, any
-  secrets on SD (Bambuddy API tokens, printer access codes, TLS keys, virtual printer CA) should
-  be encrypted at rest with a device key (future: NVS-backed key or ESP32-P4 eFuse/key manager)
-  or kept in a dedicated encrypted partition where required.
+  secrets on SD (`.jwt_secret`, Bambuddy API tokens, printer access codes, TLS keys, virtual
+  printer CA) should be encrypted at rest with a device key (future: NVS-backed key or
+  ESP32-P4 eFuse/key manager) or kept in a dedicated encrypted partition where required. The
+  Phase-1b `.jwt_secret` file is protected only by being on the removable card; file
+  permissions/encryption remain a hardening item.
 
 ## Boot without an SD card
 

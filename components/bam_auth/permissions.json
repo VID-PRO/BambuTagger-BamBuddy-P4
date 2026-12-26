@@ -1,0 +1,966 @@
+{
+  "all_permissions": [
+    "printers:read",
+    "printers:create",
+    "printers:update",
+    "printers:delete",
+    "printers:control",
+    "printers:files",
+    "printers:ams_rfid",
+    "printers:clear_plate",
+    "archives:read",
+    "archives:read_own",
+    "archives:read_all",
+    "archives:create",
+    "archives:update_own",
+    "archives:update_all",
+    "archives:delete_own",
+    "archives:delete_all",
+    "archives:reprint_own",
+    "archives:reprint_all",
+    "archives:purge",
+    "queue:read",
+    "queue:read_own",
+    "queue:read_all",
+    "queue:create",
+    "queue:update_own",
+    "queue:update_all",
+    "queue:delete_own",
+    "queue:delete_all",
+    "queue:reorder",
+    "queue:start_unreviewed",
+    "library:read",
+    "library:read_own",
+    "library:read_all",
+    "library:upload",
+    "library:update_own",
+    "library:update_all",
+    "library:delete_own",
+    "library:delete_all",
+    "library:purge",
+    "projects:read",
+    "projects:create",
+    "projects:update",
+    "projects:delete",
+    "filaments:read",
+    "filaments:create",
+    "filaments:update",
+    "filaments:delete",
+    "inventory:read",
+    "inventory:create",
+    "inventory:update",
+    "inventory:delete",
+    "inventory:view_assignments",
+    "inventory:forecast_read",
+    "inventory:forecast_write",
+    "smart_plugs:read",
+    "smart_plugs:create",
+    "smart_plugs:update",
+    "smart_plugs:delete",
+    "smart_plugs:control",
+    "camera:view",
+    "maintenance:read",
+    "maintenance:create",
+    "maintenance:update",
+    "maintenance:delete",
+    "kprofiles:read",
+    "kprofiles:create",
+    "kprofiles:update",
+    "kprofiles:delete",
+    "notifications:read",
+    "notifications:create",
+    "notifications:update",
+    "notifications:delete",
+    "notifications:user_email",
+    "notification_templates:read",
+    "notification_templates:update",
+    "external_links:read",
+    "external_links:create",
+    "external_links:update",
+    "external_links:delete",
+    "discovery:scan",
+    "firmware:read",
+    "firmware:update",
+    "ams_history:read",
+    "printer_sensor_history:read",
+    "stats:read",
+    "stats:filter_by_user",
+    "cost_centers:read_own",
+    "cost_centers:read_all",
+    "cost_centers:modify",
+    "cost_centers:create",
+    "system:read",
+    "settings:read",
+    "settings:update",
+    "settings:backup",
+    "settings:restore",
+    "github:backup",
+    "github:restore",
+    "cloud:auth",
+    "orca_cloud:auth",
+    "threedfp:auth",
+    "makerworld:view",
+    "makerworld:import",
+    "manyfold:view",
+    "manyfold:import",
+    "api_keys:read",
+    "api_keys:create",
+    "api_keys:update",
+    "api_keys:delete",
+    "users:read",
+    "users:read_slim",
+    "users:create",
+    "users:update",
+    "users:delete",
+    "groups:read",
+    "groups:create",
+    "groups:update",
+    "groups:delete",
+    "pipelines:read",
+    "pipelines:write",
+    "pipelines:run",
+    "websocket:connect"
+  ],
+  "categories": [
+    {
+      "name": "Printers",
+      "permissions": [
+        {
+          "value": "printers:read",
+          "label": "Read Printers"
+        },
+        {
+          "value": "printers:create",
+          "label": "Create Printers"
+        },
+        {
+          "value": "printers:update",
+          "label": "Update Printers"
+        },
+        {
+          "value": "printers:delete",
+          "label": "Delete Printers"
+        },
+        {
+          "value": "printers:control",
+          "label": "Control Printers"
+        },
+        {
+          "value": "printers:files",
+          "label": "Files Printers"
+        },
+        {
+          "value": "printers:ams_rfid",
+          "label": "Ams Rfid Printers"
+        },
+        {
+          "value": "printers:clear_plate",
+          "label": "Clear Plate Printers"
+        }
+      ]
+    },
+    {
+      "name": "Archives",
+      "permissions": [
+        {
+          "value": "archives:read",
+          "label": "Read Archives"
+        },
+        {
+          "value": "archives:read_own",
+          "label": "Read Own Archives"
+        },
+        {
+          "value": "archives:read_all",
+          "label": "Read All Archives"
+        },
+        {
+          "value": "archives:create",
+          "label": "Create Archives"
+        },
+        {
+          "value": "archives:update_own",
+          "label": "Update Own Archives"
+        },
+        {
+          "value": "archives:update_all",
+          "label": "Update All Archives"
+        },
+        {
+          "value": "archives:delete_own",
+          "label": "Delete Own Archives"
+        },
+        {
+          "value": "archives:delete_all",
+          "label": "Delete All Archives"
+        },
+        {
+          "value": "archives:reprint_own",
+          "label": "Reprint Own Archives"
+        },
+        {
+          "value": "archives:reprint_all",
+          "label": "Reprint All Archives"
+        },
+        {
+          "value": "archives:purge",
+          "label": "Purge Archives"
+        }
+      ]
+    },
+    {
+      "name": "Queue",
+      "permissions": [
+        {
+          "value": "queue:read",
+          "label": "Read Queue"
+        },
+        {
+          "value": "queue:read_own",
+          "label": "Read Own Queue"
+        },
+        {
+          "value": "queue:read_all",
+          "label": "Read All Queue"
+        },
+        {
+          "value": "queue:create",
+          "label": "Create Queue"
+        },
+        {
+          "value": "queue:update_own",
+          "label": "Update Own Queue"
+        },
+        {
+          "value": "queue:update_all",
+          "label": "Update All Queue"
+        },
+        {
+          "value": "queue:delete_own",
+          "label": "Delete Own Queue"
+        },
+        {
+          "value": "queue:delete_all",
+          "label": "Delete All Queue"
+        },
+        {
+          "value": "queue:reorder",
+          "label": "Reorder Queue"
+        },
+        {
+          "value": "queue:start_unreviewed",
+          "label": "Print Without Review (else jobs wait for someone to start them)"
+        }
+      ]
+    },
+    {
+      "name": "Library",
+      "permissions": [
+        {
+          "value": "library:read",
+          "label": "Read Library"
+        },
+        {
+          "value": "library:read_own",
+          "label": "Read Own Library"
+        },
+        {
+          "value": "library:read_all",
+          "label": "Read All Library"
+        },
+        {
+          "value": "library:upload",
+          "label": "Upload Library"
+        },
+        {
+          "value": "library:update_own",
+          "label": "Update Own Library"
+        },
+        {
+          "value": "library:update_all",
+          "label": "Update All Library"
+        },
+        {
+          "value": "library:delete_own",
+          "label": "Delete Own Library"
+        },
+        {
+          "value": "library:delete_all",
+          "label": "Delete All Library"
+        },
+        {
+          "value": "library:purge",
+          "label": "Purge Library"
+        }
+      ]
+    },
+    {
+      "name": "Projects",
+      "permissions": [
+        {
+          "value": "projects:read",
+          "label": "Read Projects"
+        },
+        {
+          "value": "projects:create",
+          "label": "Create Projects"
+        },
+        {
+          "value": "projects:update",
+          "label": "Update Projects"
+        },
+        {
+          "value": "projects:delete",
+          "label": "Delete Projects"
+        }
+      ]
+    },
+    {
+      "name": "Filaments",
+      "permissions": [
+        {
+          "value": "filaments:read",
+          "label": "Read Filaments"
+        },
+        {
+          "value": "filaments:create",
+          "label": "Create Filaments"
+        },
+        {
+          "value": "filaments:update",
+          "label": "Update Filaments"
+        },
+        {
+          "value": "filaments:delete",
+          "label": "Delete Filaments"
+        }
+      ]
+    },
+    {
+      "name": "Inventory",
+      "permissions": [
+        {
+          "value": "inventory:read",
+          "label": "Read Inventory"
+        },
+        {
+          "value": "inventory:create",
+          "label": "Create Inventory"
+        },
+        {
+          "value": "inventory:update",
+          "label": "Update Inventory"
+        },
+        {
+          "value": "inventory:delete",
+          "label": "Delete Inventory"
+        },
+        {
+          "value": "inventory:view_assignments",
+          "label": "View Assignments Inventory"
+        },
+        {
+          "value": "inventory:forecast_read",
+          "label": "Forecast Read Inventory"
+        },
+        {
+          "value": "inventory:forecast_write",
+          "label": "Forecast Write Inventory"
+        }
+      ]
+    },
+    {
+      "name": "Smart Plugs",
+      "permissions": [
+        {
+          "value": "smart_plugs:read",
+          "label": "Read Smart Plugs"
+        },
+        {
+          "value": "smart_plugs:create",
+          "label": "Create Smart Plugs"
+        },
+        {
+          "value": "smart_plugs:update",
+          "label": "Update Smart Plugs"
+        },
+        {
+          "value": "smart_plugs:delete",
+          "label": "Delete Smart Plugs"
+        },
+        {
+          "value": "smart_plugs:control",
+          "label": "Control Smart Plugs"
+        }
+      ]
+    },
+    {
+      "name": "Camera",
+      "permissions": [
+        {
+          "value": "camera:view",
+          "label": "View Camera"
+        }
+      ]
+    },
+    {
+      "name": "Maintenance",
+      "permissions": [
+        {
+          "value": "maintenance:read",
+          "label": "Read Maintenance"
+        },
+        {
+          "value": "maintenance:create",
+          "label": "Create Maintenance"
+        },
+        {
+          "value": "maintenance:update",
+          "label": "Update Maintenance"
+        },
+        {
+          "value": "maintenance:delete",
+          "label": "Delete Maintenance"
+        }
+      ]
+    },
+    {
+      "name": "K-Profiles",
+      "permissions": [
+        {
+          "value": "kprofiles:read",
+          "label": "Read Kprofiles"
+        },
+        {
+          "value": "kprofiles:create",
+          "label": "Create Kprofiles"
+        },
+        {
+          "value": "kprofiles:update",
+          "label": "Update Kprofiles"
+        },
+        {
+          "value": "kprofiles:delete",
+          "label": "Delete Kprofiles"
+        }
+      ]
+    },
+    {
+      "name": "Notifications",
+      "permissions": [
+        {
+          "value": "notifications:read",
+          "label": "Read Notifications"
+        },
+        {
+          "value": "notifications:create",
+          "label": "Create Notifications"
+        },
+        {
+          "value": "notifications:update",
+          "label": "Update Notifications"
+        },
+        {
+          "value": "notifications:delete",
+          "label": "Delete Notifications"
+        },
+        {
+          "value": "notifications:user_email",
+          "label": "User Email Notifications"
+        },
+        {
+          "value": "notification_templates:read",
+          "label": "Read Notification Templates"
+        },
+        {
+          "value": "notification_templates:update",
+          "label": "Update Notification Templates"
+        }
+      ]
+    },
+    {
+      "name": "External Links",
+      "permissions": [
+        {
+          "value": "external_links:read",
+          "label": "Read External Links"
+        },
+        {
+          "value": "external_links:create",
+          "label": "Create External Links"
+        },
+        {
+          "value": "external_links:update",
+          "label": "Update External Links"
+        },
+        {
+          "value": "external_links:delete",
+          "label": "Delete External Links"
+        }
+      ]
+    },
+    {
+      "name": "Discovery",
+      "permissions": [
+        {
+          "value": "discovery:scan",
+          "label": "Scan Discovery"
+        }
+      ]
+    },
+    {
+      "name": "Firmware",
+      "permissions": [
+        {
+          "value": "firmware:read",
+          "label": "Read Firmware"
+        },
+        {
+          "value": "firmware:update",
+          "label": "Update Firmware"
+        }
+      ]
+    },
+    {
+      "name": "Stats & History",
+      "permissions": [
+        {
+          "value": "ams_history:read",
+          "label": "Read Ams History"
+        },
+        {
+          "value": "printer_sensor_history:read",
+          "label": "Read Printer Sensor History"
+        },
+        {
+          "value": "stats:read",
+          "label": "Read Stats"
+        },
+        {
+          "value": "stats:filter_by_user",
+          "label": "Filter By User Stats"
+        }
+      ]
+    },
+    {
+      "name": "Finance",
+      "permissions": [
+        {
+          "value": "cost_centers:read_own",
+          "label": "Read Own Cost Centers"
+        },
+        {
+          "value": "cost_centers:read_all",
+          "label": "Read All Cost Centers"
+        },
+        {
+          "value": "cost_centers:modify",
+          "label": "Modify Cost Centers"
+        },
+        {
+          "value": "cost_centers:create",
+          "label": "Create Cost Centers"
+        }
+      ]
+    },
+    {
+      "name": "System",
+      "permissions": [
+        {
+          "value": "system:read",
+          "label": "Read System"
+        }
+      ]
+    },
+    {
+      "name": "Settings",
+      "permissions": [
+        {
+          "value": "settings:read",
+          "label": "Read Settings"
+        },
+        {
+          "value": "settings:update",
+          "label": "Update Settings"
+        },
+        {
+          "value": "settings:backup",
+          "label": "Backup Settings"
+        },
+        {
+          "value": "settings:restore",
+          "label": "Restore Settings"
+        }
+      ]
+    },
+    {
+      "name": "Backup",
+      "permissions": [
+        {
+          "value": "github:backup",
+          "label": "Backup Github"
+        },
+        {
+          "value": "github:restore",
+          "label": "Restore Github"
+        }
+      ]
+    },
+    {
+      "name": "Cloud",
+      "permissions": [
+        {
+          "value": "cloud:auth",
+          "label": "Auth Cloud"
+        },
+        {
+          "value": "orca_cloud:auth",
+          "label": "Auth Orca Cloud"
+        },
+        {
+          "value": "threedfp:auth",
+          "label": "Connect 3D Filament Profiles and look up filaments"
+        }
+      ]
+    },
+    {
+      "name": "MakerWorld",
+      "permissions": [
+        {
+          "value": "makerworld:view",
+          "label": "View Makerworld"
+        },
+        {
+          "value": "makerworld:import",
+          "label": "Import Makerworld"
+        }
+      ]
+    },
+    {
+      "name": "Manyfold",
+      "permissions": [
+        {
+          "value": "manyfold:view",
+          "label": "View Manyfold"
+        },
+        {
+          "value": "manyfold:import",
+          "label": "Import Manyfold"
+        }
+      ]
+    },
+    {
+      "name": "API Keys",
+      "permissions": [
+        {
+          "value": "api_keys:read",
+          "label": "Read Api Keys"
+        },
+        {
+          "value": "api_keys:create",
+          "label": "Create Api Keys"
+        },
+        {
+          "value": "api_keys:update",
+          "label": "Update Api Keys"
+        },
+        {
+          "value": "api_keys:delete",
+          "label": "Delete Api Keys"
+        }
+      ]
+    },
+    {
+      "name": "User Management",
+      "permissions": [
+        {
+          "value": "users:read",
+          "label": "Read Users"
+        },
+        {
+          "value": "users:read_slim",
+          "label": "List User Names (id + username only)"
+        },
+        {
+          "value": "users:create",
+          "label": "Create Users"
+        },
+        {
+          "value": "users:update",
+          "label": "Update Users"
+        },
+        {
+          "value": "users:delete",
+          "label": "Delete Users"
+        },
+        {
+          "value": "groups:read",
+          "label": "Read Groups"
+        },
+        {
+          "value": "groups:create",
+          "label": "Create Groups"
+        },
+        {
+          "value": "groups:update",
+          "label": "Update Groups"
+        },
+        {
+          "value": "groups:delete",
+          "label": "Delete Groups"
+        }
+      ]
+    },
+    {
+      "name": "Slicer Pipelines",
+      "permissions": [
+        {
+          "value": "pipelines:read",
+          "label": "Read Pipelines"
+        },
+        {
+          "value": "pipelines:write",
+          "label": "Write Pipelines"
+        },
+        {
+          "value": "pipelines:run",
+          "label": "Run Pipelines"
+        }
+      ]
+    },
+    {
+      "name": "WebSocket",
+      "permissions": [
+        {
+          "value": "websocket:connect",
+          "label": "Connect Websocket"
+        }
+      ]
+    }
+  ],
+  "api_key_scopes": {
+    "printers:read": [
+      "can_read_status"
+    ],
+    "archives:read": [
+      "can_read_status"
+    ],
+    "archives:read_own": [
+      "can_read_status"
+    ],
+    "archives:read_all": [
+      "can_read_status"
+    ],
+    "queue:read": [
+      "can_read_status"
+    ],
+    "queue:read_own": [
+      "can_read_status"
+    ],
+    "queue:read_all": [
+      "can_read_status"
+    ],
+    "library:read": [
+      "can_read_status"
+    ],
+    "library:read_own": [
+      "can_read_status"
+    ],
+    "library:read_all": [
+      "can_read_status"
+    ],
+    "projects:read": [
+      "can_read_status"
+    ],
+    "filaments:read": [
+      "can_read_status"
+    ],
+    "inventory:read": [
+      "can_read_status"
+    ],
+    "inventory:view_assignments": [
+      "can_read_status"
+    ],
+    "inventory:forecast_read": [
+      "can_read_status"
+    ],
+    "smart_plugs:read": [
+      "can_read_status"
+    ],
+    "camera:view": [
+      "can_read_status"
+    ],
+    "maintenance:read": [
+      "can_read_status"
+    ],
+    "kprofiles:read": [
+      "can_read_status"
+    ],
+    "notifications:read": [
+      "can_read_status"
+    ],
+    "notification_templates:read": [
+      "can_read_status"
+    ],
+    "external_links:read": [
+      "can_read_status"
+    ],
+    "firmware:read": [
+      "can_read_status"
+    ],
+    "ams_history:read": [
+      "can_read_status"
+    ],
+    "printer_sensor_history:read": [
+      "can_read_status"
+    ],
+    "stats:read": [
+      "can_read_status"
+    ],
+    "stats:filter_by_user": [
+      "can_read_status"
+    ],
+    "users:read_slim": [
+      "can_read_status"
+    ],
+    "system:read": [
+      "can_read_status"
+    ],
+    "settings:read": [
+      "can_read_status"
+    ],
+    "makerworld:view": [
+      "can_read_status"
+    ],
+    "manyfold:view": [
+      "can_read_status"
+    ],
+    "pipelines:read": [
+      "can_read_status"
+    ],
+    "websocket:connect": [
+      "can_read_status"
+    ],
+    "queue:create": [
+      "can_queue"
+    ],
+    "queue:update_own": [
+      "can_queue"
+    ],
+    "queue:update_all": [
+      "can_queue"
+    ],
+    "queue:delete_own": [
+      "can_queue"
+    ],
+    "queue:delete_all": [
+      "can_queue"
+    ],
+    "queue:reorder": [
+      "can_queue"
+    ],
+    "queue:start_unreviewed": [
+      "can_queue"
+    ],
+    "archives:reprint_own": [
+      "can_queue"
+    ],
+    "archives:reprint_all": [
+      "can_queue"
+    ],
+    "printers:control": [
+      "can_control_printer"
+    ],
+    "printers:files": [
+      "can_control_printer"
+    ],
+    "printers:ams_rfid": [
+      "can_control_printer"
+    ],
+    "printers:clear_plate": [
+      "can_control_printer"
+    ],
+    "smart_plugs:control": [
+      "can_control_printer"
+    ],
+    "library:upload": [
+      "can_manage_library"
+    ],
+    "library:update_own": [
+      "can_manage_library"
+    ],
+    "library:update_all": [
+      "can_manage_library"
+    ],
+    "library:delete_own": [
+      "can_manage_library"
+    ],
+    "library:delete_all": [
+      "can_manage_library"
+    ],
+    "makerworld:import": [
+      "can_manage_library"
+    ],
+    "manyfold:import": [
+      "can_manage_library"
+    ],
+    "inventory:create": [
+      "can_manage_inventory"
+    ],
+    "inventory:update": [
+      "can_manage_inventory"
+    ],
+    "inventory:delete": [
+      "can_manage_inventory"
+    ],
+    "inventory:forecast_write": [
+      "can_manage_inventory"
+    ],
+    "maintenance:create": [
+      "can_manage_maintenance"
+    ],
+    "maintenance:update": [
+      "can_manage_maintenance"
+    ],
+    "maintenance:delete": [
+      "can_manage_maintenance"
+    ],
+    "archives:create": [
+      "can_manage_archives"
+    ],
+    "archives:update_own": [
+      "can_manage_archives"
+    ],
+    "archives:update_all": [
+      "can_manage_archives"
+    ],
+    "archives:delete_own": [
+      "can_manage_archives"
+    ],
+    "archives:delete_all": [
+      "can_manage_archives"
+    ],
+    "projects:create": [
+      "can_manage_projects"
+    ],
+    "projects:update": [
+      "can_manage_projects"
+    ],
+    "projects:delete": [
+      "can_manage_projects"
+    ],
+    "pipelines:run": [
+      "can_queue",
+      "can_manage_library"
+    ],
+    "cloud:auth": [
+      "can_access_cloud"
+    ],
+    "orca_cloud:auth": [
+      "can_access_cloud"
+    ],
+    "threedfp:auth": [
+      "can_access_cloud"
+    ]
+  }
+}

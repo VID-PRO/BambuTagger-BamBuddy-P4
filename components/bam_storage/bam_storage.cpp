@@ -329,6 +329,16 @@ esp_err_t bam_storage_init(const char *db_path) {
 
 bool bam_storage_ready() { return s_db != nullptr; }
 
+sqlite3 *bam_storage_db(void) { return s_db != nullptr ? esp_sqlite3_handle(s_db) : nullptr; }
+
+void bam_storage_lock(void) {
+  if (s_mutex != nullptr) xSemaphoreTake(s_mutex, portMAX_DELAY);
+}
+
+void bam_storage_unlock(void) {
+  if (s_mutex != nullptr) xSemaphoreGive(s_mutex);
+}
+
 void bam_storage_status(bam_storage_status_t *out) {
   if (out == nullptr) return;
   if (s_mutex != nullptr) {

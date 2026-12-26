@@ -14,23 +14,50 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
 
 **Exit criteria:** firmware builds; board boots, mounts SD, gets Ethernet IP, serves `/api/health`.
 
-## Phase 1 — Core server & storage foundation (current, partially implemented)
+## Phase 1 — Core server & storage foundation (current: 1a–1c done, 1d open)
 
 - [x] SQLite 3 on SD via `chunlinboss/esp_sqlite3` 0.3.3 (SQLite 3.54.1, custom ESP-IDF VFS,
       PSRAM-preferred allocator, rollback journal `DELETE`, `synchronous=FULL`, foreign keys,
-      1 MiB page cache, mutex serialization, `bam_meta` schema version).
+      1 MiB page cache, mutex serialization, `bam_meta` schema version, schema v2).
 - [x] Upstream-compatible `settings` table (`id, key, value, created_at, updated_at`) and a
       14-field Phase-1 subset of `AppSettings` with typed validation and defaults.
-- [x] HTTP endpoints: `GET /api/health` (+ `database` block), `GET/PUT/PATCH /api/v1/settings`,
-      `GET /api/v1/auth/status` placeholder.
+- [x] HTTP endpoints: `GET /api/health` (+ `database` block), `GET/PUT/PATCH /api/v1/settings`.
 - [x] Static SPA hosting from `/sdcard/bambuddy/static` with history fallback and built-in
       Logo placeholder page when the SPA is not installed yet; SD directory layout auto-created.
-- [ ] Auth core: first-run setup, users/login, sessions/JWT, API keys, permissions, MFA,
-      password hashing (mbedTLS), secret storage.
+- [x] **Auth core** (native, `components/bam_auth` + `docs/AUTH.md`):
+      - upstream-compatible `users`, `groups`, `user_groups`, `auth_ephemeral_tokens`,
+        `auth_rate_limit_events` tables; system groups seeded from upstream permissions JSON
+      - `POST /auth/setup`, `GET /auth/status`, `POST /auth/login`, `GET /auth/me`,
+        `POST /auth/logout`, `POST /auth/disable` under `/api/v1`
+      - passlib-compatible `pbkdf2_sha256` (29000 rounds, ab64, mbedTLS/hardware SHA) and
+        HS256 JWTs (`sub/exp/jti/iat`, 24 h default, `session_max_hours` clamp, jti revocation,
+        password-change freshness)
+      - login rate limiting (10/user, 20/IP per 15 min), admin detection via
+        Administrators group/role, permissions in `/me`
+      - clock floor in `bam_meta` + `.jwt_secret` on SD + SNTP time sync after DHCP lease
+- [x] **Phase 1c: permission gate & admin APIs** (contract/details in `docs/AUTH.md`):
+      - permission gate for protected routes (JWT users via groups/role; API keys via
+        `X-API-Key` or `Bearer bb_...` with the upstream `_APIKEY_SCOPE_BY_PERMISSION` map);
+        `/api/v1/settings` now requires `settings:read` / `settings:update` when auth is enabled
+      - API keys CRUD (`/api/v1/api-keys`), passlib hash + prefix lookup, per-minute
+        `last_used`, expiry, `can_*` scopes, owner binding, `can_access_cloud` guard,
+        `/auth/me` support
+      - users CRUD (`/api/v1/users`, `/users/slim`), admin + last-admin guard rails, role
+        follows Administrators membership, own password change (`/users/me/change-password`)
+        with rate limit and token revocation
+      - groups CRUD (`/api/v1/groups`, `/groups/permissions`, membership), upstream permission
+        catalog/categories (generated `permissions.json`), system-group protections, locations
+        and filament rules stored/validated
+      - schema v3 (`api_keys`, `group_printers`, `group_locations`; 10 tables total)
+      - simulator mirrors everything (`?demo=1` preview, tests in `tests/test_simulator_admin.py`)
+- [ ] Auth follow-ups (Phase 1d): 2FA (TOTP/backup codes/email OTP), forgot/reset password,
+      SMTP, LDAP/OIDC, ws/media tokens, long-lived tokens, advanced-auth mode; enforce
+      printer/filament scopes once printer tables exist.
 - [ ] More `/api/v1/*` routes/models from `upstream/routes.json` and an API conformance
-      harness against upstream fixtures.
+      harness against upstream fixtures (simulator covers health/settings/auth/admin APIs).
+- [ ] Native host-side C++ tests for storage/auth logic (current host tests cover the Python
+      simulator contract; firmware logic verified by ESP-IDF build + hardware bring-up).
 - [ ] Optional Wi-Fi 6 / BLE via ESP32-C5 (ESP-Hosted SDIO) as second network interface.
-- [ ] Host-side C++ tests for storage/settings logic and expanded simulator parity.
 
 **Exit criteria:** credentials/auth flow works; settings persist across reboot on SD; SPA
 loads from SD and talks to the ported API; core jobs survive network loss.
@@ -78,10 +105,13 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 
 ## Next immediate steps
 
-1. Flash and verify the Phase-1 firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD, settings PUT/PATCH persistence across reboot.
+1. Flash and verify the Phase-1c firmware on the board: SD mount (GPIO45), Ethernet IP101 link
+   (address 1, reset 51), SQLite DB creation on SD (schema v3), settings + auth persistence
+   across reboot, PBKDF2 login/API-key timing, permission gate with real JWTs, SNTP sync and
+   clock-floor restore.
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
-   `/sdcard/bambuddy/static/` and verify serving/fallback on the device.
-3. Implement auth core (first-run setup, login/session or JWT, API keys, permissions) and secret
-   encryption, then port further `/api/v1/*` routes/models from `upstream/routes.json`.
-4. Add API conformance fixtures/host tests and CI artifact upload for the P4 firmware.
+   `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin flow on the
+   device.
+3. Phase 1d: 2FA (TOTP), forgot/reset password, ws/media tokens, then port further
+   `/api/v1/*` routes/models from `upstream/routes.json` (printers, inventory, archives).
+4. Add API conformance fixtures and CI artifact upload for the P4 firmware.

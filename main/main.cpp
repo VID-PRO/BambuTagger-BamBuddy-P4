@@ -3,16 +3,20 @@
 //   - microSD card on SDMMC (4-bit) mounted at /sdcard, data root /sdcard/bambuddy
 //   - 100 Mbps Ethernet (internal EMAC RMII + IP101GRI PHY) with DHCP
 //   - SQLite database on SD (/sdcard/bambuddy/bambuddy.db) via bam_storage
-//   - HTTP server (http_api): /api/health, /api/v1/settings, /api/v1/auth/status,
+//   - auth core on SD (users/groups/revoked tokens, PBKDF2 + HS256 JWT) via bam_auth
+//   - SNTP time sync once Ethernet has a DHCP lease (JWT expiry, rate limits)
+//   - HTTP server (http_api): /api/health, /api/v1/settings, /api/v1/auth/*,
 //     static SPA serving from /sdcard/bambuddy/static (with placeholder fallback)
 
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
+#include <sys/time.h>
 
-#include "board_config.h"
+#include "bam_auth.h"
 #include "bam_storage.h"
+#include "board_config.h"
 #include "http_api.h"
 
 #include "driver/gpio.h"
@@ -24,6 +28,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_system.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
@@ -35,6 +40,7 @@ static const char *TAG = "bambuddy-p4";
 
 static bool s_sd_mounted = false;
 static bool s_eth_started = false;
+static bool s_sntp_started = false;
 static esp_netif_t *s_eth_netif = nullptr;
 static bam_runtime_info_t s_runtime = {};
 
@@ -137,6 +143,27 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
   }
 }
 
+// SNTP: once Ethernet has an IPv4 lease, sync wall-clock time (JWT exp/iat,
+// rate-limit windows) and persist the new clock floor to the SD database.
+static void time_sync_notification_cb(struct timeval *tv) {
+  (void) tv;
+  bam_auth_persist_clock();
+  ESP_LOGI(TAG, "SNTP time synchronized; clock floor persisted");
+}
+
+static void sntp_start(void) {
+  if (s_sntp_started) return;
+  esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+  config.sync_cb = time_sync_notification_cb;
+  const esp_err_t err = esp_netif_sntp_init(&config);
+  if (err == ESP_OK) {
+    s_sntp_started = true;
+    ESP_LOGI(TAG, "SNTP client started (pool.ntp.org)");
+  } else {
+    ESP_LOGW(TAG, "SNTP start failed: %s", esp_err_to_name(err));
+  }
+}
+
 static void got_ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
   (void) arg;
   (void) base;
@@ -145,6 +172,7 @@ static void got_ip_event_handler(void *arg, esp_event_base_t base, int32_t id, v
   format_ipv4(event->ip_info.ip, s_runtime.eth_ip, sizeof(s_runtime.eth_ip));
   s_runtime.eth_has_ip = true;
   ESP_LOGI(TAG, "Ethernet IPv4: %s (HTTP port %d)", s_runtime.eth_ip, BAM_HTTP_PORT);
+  sntp_start();
 }
 
 static esp_err_t eth_start(void) {
@@ -222,6 +250,8 @@ extern "C" void app_main(void) {
     err = bam_storage_init(BAM_SD_DB_PATH);
     if (err != ESP_OK) {
       ESP_LOGW(TAG, "SQLite storage unavailable: %s", esp_err_to_name(err));
+    } else if (bam_auth_init(BAM_SD_DATA_DIR) != ESP_OK) {
+      ESP_LOGW(TAG, "Auth core unavailable (login/setup disabled)");
     }
   } else {
     ESP_LOGW(TAG, "Continuing without SD card; storage-dependent features are unavailable");

@@ -1,6 +1,6 @@
-// Phase-1 HTTP server: health contract, SQLite-backed settings subset,
-// auth placeholder, and static-file serving of the upstream Bambuddy SPA from
-// /sdcard/bambuddy/static (with SPA fallback to index.html).
+// HTTP server: health contract, SQLite-backed settings subset, auth core
+// (/api/v1/auth/* from components/bam_auth) and static-file serving of the
+// upstream Bambuddy SPA from /sdcard/bambuddy/static (with SPA fallback).
 
 #include "http_api.h"
 
@@ -10,12 +10,15 @@
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <vector>
 
-#include "board_config.h"
+#include "bam_auth.h"
 #include "bam_storage.h"
+#include "board_config.h"
 #include "cJSON.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "lwip/sockets.h"
 
 namespace {
 
@@ -34,18 +37,18 @@ esp_err_t send_json_obj(httpd_req_t *req, cJSON *root, int code = 200) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     return ESP_ERR_NO_MEM;
   }
-  if (code == 200) {
-    httpd_resp_set_status(req, "200 OK");
-  } else if (code == 400) {
-    httpd_resp_set_status(req, "400 Bad Request");
-  } else if (code == 404) {
-    httpd_resp_set_status(req, "404 Not Found");
-  } else if (code == 405) {
-    httpd_resp_set_status(req, "405 Method Not Allowed");
-  } else if (code == 422) {
-    httpd_resp_set_status(req, "422 Unprocessable Entity");
-  } else {
-    httpd_resp_set_status(req, "500 Internal Server Error");
+  switch (code) {
+    case 200: httpd_resp_set_status(req, "200 OK"); break;
+    case 201: httpd_resp_set_status(req, "201 Created"); break;
+    case 400: httpd_resp_set_status(req, "400 Bad Request"); break;
+    case 401: httpd_resp_set_status(req, "401 Unauthorized"); break;
+    case 403: httpd_resp_set_status(req, "403 Forbidden"); break;
+    case 404: httpd_resp_set_status(req, "404 Not Found"); break;
+    case 405: httpd_resp_set_status(req, "405 Method Not Allowed"); break;
+    case 422: httpd_resp_set_status(req, "422 Unprocessable Entity"); break;
+    case 429: httpd_resp_set_status(req, "429 Too Many Requests"); break;
+    case 503: httpd_resp_set_status(req, "503 Service Unavailable"); break;
+    default: httpd_resp_set_status(req, "500 Internal Server Error"); break;
   }
   httpd_resp_set_type(req, "application/json; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -77,6 +80,117 @@ bool read_request_body(httpd_req_t *req, std::string &out) {
     }
     received += static_cast<size_t>(n);
   }
+  return true;
+}
+
+// ---- auth gate + response helpers (Phase 1b/1c) ---------------------------
+
+std::string get_header(httpd_req_t *req, const char *name) {
+  char buf[2049];
+  const size_t len = httpd_req_get_hdr_value_len(req, name);
+  if (len == 0 || len >= sizeof(buf)) return "";
+  if (httpd_req_get_hdr_value_str(req, name, buf, sizeof(buf)) != ESP_OK) return "";
+  return std::string(buf, len);
+}
+
+esp_err_t send_auth_failure(httpd_req_t *req, int status, const char *detail, bool www_auth) {
+  cJSON *body = cJSON_CreateObject();
+  if (body == nullptr) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    return ESP_ERR_NO_MEM;
+  }
+  cJSON_AddStringToObject(body, "detail", detail != nullptr ? detail : "error");
+  if (www_auth) httpd_resp_set_hdr(req, "WWW-Authenticate", "Bearer");
+  return send_json_obj(req, body, status);
+}
+
+// Sends an endpoint result: 204 -> empty body, otherwise JSON (+ optional challenge).
+esp_err_t send_api_result(httpd_req_t *req, cJSON *body, int status, bool www_auth) {
+  if (status == 204) {
+    if (body != nullptr) cJSON_Delete(body);
+    httpd_resp_set_status(req, "204 No Content");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, nullptr, 0);
+  }
+  if (www_auth) httpd_resp_set_hdr(req, "WWW-Authenticate", "Bearer");
+  return send_json_obj(req, body, status);
+}
+
+esp_err_t send_auth_result(httpd_req_t *req, cJSON *body, int status, bool www_auth) {
+  return send_api_result(req, body, status, www_auth);
+}
+
+// Runs the Phase-1c permission gate. On denial the error response is sent and
+// *send_err holds its result; returns true when the handler may proceed.
+bool gate_or_respond(httpd_req_t *req, const char *const *perms, size_t perm_count, bool require_any,
+                     bool require_admin, bam_auth_caller_t *caller, esp_err_t *send_err) {
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  int status = 500;
+  bool www = false;
+  char detail[256] = "";
+  bam_auth_caller_t local = {};
+  if (bam_auth_authorize(authorization.c_str(), api_key.c_str(), perms, perm_count, require_any, require_admin, &local,
+                         &status, &www, detail, sizeof(detail))) {
+    if (caller != nullptr) *caller = local;
+    return true;
+  }
+  *send_err = send_auth_failure(req, status, detail[0] != '\0' ? detail : "Forbidden", www);
+  return false;
+}
+
+// Parses a JSON object body; sends the 400/422 error itself on failure.
+bool read_json_object(httpd_req_t *req, cJSON **doc_out, esp_err_t *send_err) {
+  std::string body;
+  if (!read_request_body(req, body)) {
+    *send_err = send_error_json(req, 400, "Invalid request body");
+    return false;
+  }
+  cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
+  if (doc == nullptr) {
+    *send_err = send_error_json(req, 400, "Invalid JSON body");
+    return false;
+  }
+  if (!cJSON_IsObject(doc)) {
+    cJSON_Delete(doc);
+    *send_err = send_error_json(req, 422, "Invalid request");
+    return false;
+  }
+  *doc_out = doc;
+  return true;
+}
+
+std::string request_path(httpd_req_t *req) {
+  std::string uri(req->uri);
+  const size_t q = uri.find('?');
+  if (q != std::string::npos) uri.resize(q);
+  return uri;  // admin routes only carry numeric ids; no percent-decoding needed
+}
+
+std::vector<std::string> path_segments_after(const std::string &path, const char *prefix) {
+  std::vector<std::string> parts;
+  const std::string p(prefix);
+  if (path.rfind(p, 0) != 0) return parts;
+  const std::string rest = path.substr(p.size());
+  size_t start = 0;
+  while (start <= rest.size()) {
+    const size_t slash = rest.find('/', start);
+    const std::string part = slash == std::string::npos ? rest.substr(start) : rest.substr(start, slash - start);
+    if (!part.empty()) parts.push_back(part);
+    if (slash == std::string::npos) break;
+    start = slash + 1;
+  }
+  return parts;
+}
+
+bool parse_positive_id(const std::string &s, int64_t *out) {
+  if (s.empty() || s.size() > 18) return false;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+  }
+  const long long v = strtoll(s.c_str(), nullptr, 10);
+  if (v <= 0) return false;
+  *out = static_cast<int64_t>(v);
   return true;
 }
 
@@ -122,13 +236,19 @@ esp_err_t health_get_handler(httpd_req_t *req) {
   return send_json_obj(req, root);
 }
 
-// ---- /api/v1/settings (Phase-1 subset) -------------------------------------
+// ---- /api/v1/settings (Phase-1 subset, permission-gated when auth is on) ---
 
 esp_err_t settings_get_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
   return send_json_obj(req, bam_settings_get_json());
 }
 
 esp_err_t settings_update_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
   std::string body;
   if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
   cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
@@ -144,13 +264,69 @@ esp_err_t settings_update_handler(httpd_req_t *req) {
   return send_json_obj(req, bam_settings_get_json());
 }
 
-// ---- /api/v1/auth/status (Phase-1 placeholder, auth not ported yet) --------
+// ---- /api/v1/auth/* (auth core, see components/bam_auth) --------------------
+
+std::string peer_ip(httpd_req_t *req) {
+  const int fd = httpd_req_to_sockfd(req);
+  if (fd < 0) return "unknown";
+  struct sockaddr_in addr = {};
+  socklen_t len = sizeof(addr);
+  if (getpeername(fd, reinterpret_cast<struct sockaddr *>(&addr), &len) != 0) return "unknown";
+  char buf[32] = "";
+  inet_ntoa_r(addr.sin_addr, buf, sizeof(buf));
+  return buf[0] != '\0' ? std::string(buf) : std::string("unknown");
+}
 
 esp_err_t auth_status_get_handler(httpd_req_t *req) {
-  cJSON *root = cJSON_CreateObject();
-  cJSON_AddBoolToObject(root, "auth_enabled", false);
-  cJSON_AddBoolToObject(root, "requires_setup", false);
-  return send_json_obj(req, root);
+  return send_json_obj(req, bam_auth_status_json());
+}
+
+esp_err_t auth_setup_post_handler(httpd_req_t *req) {
+  std::string body;
+  if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
+  cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
+  if (doc == nullptr) return send_error_json(req, 400, "Invalid JSON body");
+  int status = 500;
+  cJSON *resp = bam_auth_setup_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_login_post_handler(httpd_req_t *req) {
+  std::string body;
+  if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
+  cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
+  if (doc == nullptr) return send_error_json(req, 400, "Invalid JSON body");
+  int status = 500;
+  bool www_auth = false;
+  const std::string ip = peer_ip(req);
+  cJSON *resp = bam_auth_login_json(doc, ip.c_str(), &status, &www_auth);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www_auth);
+}
+
+esp_err_t auth_me_get_handler(httpd_req_t *req) {
+  int status = 500;
+  bool www_auth = false;
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  cJSON *resp = bam_auth_me_json(authorization.c_str(), api_key.c_str(), &status, &www_auth);
+  return send_auth_result(req, resp, status, www_auth);
+}
+
+esp_err_t auth_logout_post_handler(httpd_req_t *req) {
+  int status = 200;
+  const std::string authorization = get_header(req, "Authorization");
+  cJSON *resp = bam_auth_logout_json(authorization.c_str(), &status);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_disable_post_handler(httpd_req_t *req) {
+  int status = 500;
+  bool www_auth = false;
+  const std::string authorization = get_header(req, "Authorization");
+  cJSON *resp = bam_auth_disable_json(authorization.c_str(), &status, &www_auth);
+  return send_auth_result(req, resp, status, www_auth);
 }
 
 // ---- Static SPA serving from /sdcard/bambuddy/static -----------------------
@@ -231,7 +407,7 @@ h1{margin:0 0 4px;font-size:22px}.sub{color:#7d8a80;font-size:12px;letter-spacin
 code{font-family:ui-monospace,Consolas,monospace;color:#b8f5cf}a{color:#00c64d}
 .badge{display:inline-block;padding:3px 9px;border-radius:99px;background:rgba(0,198,77,.12);color:#00c64d;font-size:12px;margin-bottom:12px}
 li{margin:4px 0}</style></head><body><main>
-<span class="badge">ESP32-P4 · Phase 1</span>
+<span class="badge">ESP32-P4 · Phase 1c</span>
 <h1>BambuTagger <span style="color:#00c64d">·</span> BamBuddy P4</h1>
 <div class="sub">Waveshare ESP32-P4-NANO-WIFI6-DB</div>
 <p>Der native Server läuft. Die Upstream-Bambuddy-Web-UI (React-SPA) wurde noch nicht auf die
@@ -242,7 +418,9 @@ ausgeliefert (History-Fallback auf <code>index.html</code>).</p>
 <ul>
   <li><a href="/api/health">GET /api/health</a> – System-, SD-, SQLite- und Netzwerkstatus</li>
   <li><a href="/api/v1/settings">GET /api/v1/settings</a> – Settings-Teilmenge aus der SQLite-DB</li>
-  <li><a href="/api/v1/auth/status">GET /api/v1/auth/status</a> – Auth-Status (Phase-1-Platzhalter)</li>
+  <li><a href="/api/v1/auth/status">GET /api/v1/auth/status</a> – Auth-Status (Setup/Login/JWT)</li>
+  <li><code>POST /api/v1/auth/setup</code>, <code>/login</code>, <code>/logout</code>, <code>/disable</code> · <code>GET /api/v1/auth/me</code></li>
+  <li><code>/api/v1/api-keys</code>, <code>/api/v1/users</code>, <code>/api/v1/groups</code> (CRUD, ab Phase 1c; Auth muss aktiv sein)</li>
 </ul>
 <p style="color:#7d8a80;font-size:12.5px">Datenbank: <code>/sdcard/bambuddy/bambuddy.db</code> · Static:
 <code>/sdcard/bambuddy/static</code></p>
@@ -280,6 +458,271 @@ esp_err_t static_fallback_handler(httpd_req_t *req) {
   return send_error_json(req, 404, "Not Found");
 }
 
+// ---- /api/v1/api-keys ------------------------------------------------------
+
+esp_err_t api_keys_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"api_keys:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_api_keys_list_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t api_keys_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"api_keys:create"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_api_keys_create_json(&caller, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+bool api_key_id_from_request(httpd_req_t *req, int64_t *id, esp_err_t *send_err) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/api-keys");
+  if (segs.size() == 1 && parse_positive_id(segs[0], id)) return true;
+  *send_err = send_error_json(req, 404, "Not Found");
+  return false;
+}
+
+esp_err_t api_keys_get_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!api_key_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"api_keys:read"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_api_keys_get_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t api_keys_patch_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!api_key_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"api_keys:update"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_api_keys_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t api_keys_delete_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!api_key_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"api_keys:delete"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_api_keys_delete_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+// ---- /api/v1/users ---------------------------------------------------------
+
+bool user_id_from_request(httpd_req_t *req, int64_t *id, esp_err_t *send_err) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/users");
+  if (segs.size() == 1 && parse_positive_id(segs[0], id)) return true;
+  *send_err = send_error_json(req, 404, "Not Found");
+  return false;
+}
+
+esp_err_t users_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"users:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_users_list_json(false, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t users_slim_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"users:read_slim", "users:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 2, true, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_users_list_json(true, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t users_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"users:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_users_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t users_get_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!user_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"users:read"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_users_get_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t users_patch_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!user_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"users:update"};
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_users_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t users_delete_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!user_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"users:delete"};
+  bam_auth_caller_t caller = {};
+  if (!gate_or_respond(req, perms, 1, false, true, &caller, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_users_delete_json(&caller, id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t users_change_password_handler(httpd_req_t *req) {
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  bool www = false;
+  const std::string authorization = get_header(req, "Authorization");
+  cJSON *resp = bam_users_change_password_json(authorization.c_str(), doc, &status, &www);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, www);
+}
+
+// ---- /api/v1/groups --------------------------------------------------------
+
+esp_err_t groups_permissions_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"groups:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_groups_permissions_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t groups_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"groups:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_groups_list_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t groups_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"groups:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_groups_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+bool group_id_from_request(httpd_req_t *req, int64_t *id, esp_err_t *send_err) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/groups");
+  if (segs.size() == 1 && parse_positive_id(segs[0], id)) return true;
+  *send_err = send_error_json(req, 404, "Not Found");
+  return false;
+}
+
+esp_err_t groups_get_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!group_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"groups:read"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_groups_get_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t groups_patch_handler(httpd_req_t *req) {
+  int64_t id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!group_id_from_request(req, &id, &send_err)) return send_err;
+  static const char *const perms[] = {"groups:update"};
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_groups_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t groups_delete_handler(httpd_req_t *req) {
+  // DELETE /api/v1/groups/{id} (groups:delete) and
+  // DELETE /api/v1/groups/{id}/users/{user_id} (groups:update) share this
+  // wildcard route.
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/groups");
+  int64_t group_id = 0, user_id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (segs.size() == 3 && segs[1] == "users" && parse_positive_id(segs[0], &group_id) &&
+      parse_positive_id(segs[2], &user_id)) {
+    static const char *const member_perms[] = {"groups:update"};
+    if (!gate_or_respond(req, member_perms, 1, false, true, nullptr, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_groups_remove_user_json(group_id, user_id, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &group_id))) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"groups:delete"};
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_groups_delete_json(group_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+bool group_member_ids_from_request(httpd_req_t *req, int64_t *group_id, int64_t *user_id, esp_err_t *send_err) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/groups");
+  if (segs.size() == 3 && segs[1] == "users" && parse_positive_id(segs[0], group_id) &&
+      parse_positive_id(segs[2], user_id)) {
+    return true;
+  }
+  *send_err = send_error_json(req, 404, "Not Found");
+  return false;
+}
+
+esp_err_t groups_add_member_handler(httpd_req_t *req) {
+  int64_t group_id = 0, user_id = 0;
+  esp_err_t send_err = ESP_OK;
+  if (!group_member_ids_from_request(req, &group_id, &user_id, &send_err)) return send_err;
+  static const char *const perms[] = {"groups:update"};
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_groups_add_user_json(group_id, user_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -299,9 +742,9 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
 
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.server_port = BAM_HTTP_PORT;
-  cfg.stack_size = 8192;
+  cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 16;
+  cfg.max_uri_handlers = 48;
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
@@ -316,6 +759,40 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/settings", HTTP_PATCH, settings_update_handler);
   register_uri(s_httpd, "/api/v1/settings/", HTTP_PATCH, settings_update_handler);
   register_uri(s_httpd, "/api/v1/auth/status", HTTP_GET, auth_status_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/setup", HTTP_POST, auth_setup_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/login", HTTP_POST, auth_login_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/me", HTTP_GET, auth_me_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/logout", HTTP_POST, auth_logout_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/disable", HTTP_POST, auth_disable_post_handler);
+  // Phase-1c admin API: API keys, users, groups (permission-gated).
+  register_uri(s_httpd, "/api/v1/api-keys", HTTP_GET, api_keys_list_handler);
+  register_uri(s_httpd, "/api/v1/api-keys/", HTTP_GET, api_keys_list_handler);
+  register_uri(s_httpd, "/api/v1/api-keys", HTTP_POST, api_keys_create_handler);
+  register_uri(s_httpd, "/api/v1/api-keys/", HTTP_POST, api_keys_create_handler);
+  register_uri(s_httpd, "/api/v1/api-keys/*", HTTP_GET, api_keys_get_handler);
+  register_uri(s_httpd, "/api/v1/api-keys/*", HTTP_PATCH, api_keys_patch_handler);
+  register_uri(s_httpd, "/api/v1/api-keys/*", HTTP_DELETE, api_keys_delete_handler);
+
+  register_uri(s_httpd, "/api/v1/users", HTTP_GET, users_list_handler);
+  register_uri(s_httpd, "/api/v1/users/", HTTP_GET, users_list_handler);
+  register_uri(s_httpd, "/api/v1/users/slim", HTTP_GET, users_slim_handler);
+  register_uri(s_httpd, "/api/v1/users", HTTP_POST, users_create_handler);
+  register_uri(s_httpd, "/api/v1/users/", HTTP_POST, users_create_handler);
+  register_uri(s_httpd, "/api/v1/users/me/change-password", HTTP_POST, users_change_password_handler);
+  register_uri(s_httpd, "/api/v1/users/*", HTTP_GET, users_get_handler);
+  register_uri(s_httpd, "/api/v1/users/*", HTTP_PATCH, users_patch_handler);
+  register_uri(s_httpd, "/api/v1/users/*", HTTP_DELETE, users_delete_handler);
+
+  register_uri(s_httpd, "/api/v1/groups/permissions", HTTP_GET, groups_permissions_handler);
+  register_uri(s_httpd, "/api/v1/groups", HTTP_GET, groups_list_handler);
+  register_uri(s_httpd, "/api/v1/groups/", HTTP_GET, groups_list_handler);
+  register_uri(s_httpd, "/api/v1/groups", HTTP_POST, groups_create_handler);
+  register_uri(s_httpd, "/api/v1/groups/", HTTP_POST, groups_create_handler);
+  register_uri(s_httpd, "/api/v1/groups/*", HTTP_GET, groups_get_handler);
+  register_uri(s_httpd, "/api/v1/groups/*", HTTP_PATCH, groups_patch_handler);
+  register_uri(s_httpd, "/api/v1/groups/*", HTTP_DELETE, groups_delete_handler);
+  register_uri(s_httpd, "/api/v1/groups/*", HTTP_POST, groups_add_member_handler);
+
   // Wildcard last: API handlers above win, everything else serves the SPA.
   register_uri(s_httpd, "/*", HTTP_GET, static_fallback_handler);
 

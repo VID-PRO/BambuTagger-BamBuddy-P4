@@ -20,10 +20,11 @@ jobs:
           python-version: "3.12"
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
-      - name: Validate generated inventory against pinned upstream
+      - name: Validate generated inventory and permission data against pinned upstream
         run: |
           python scripts/import_upstream.py inventory
-          git diff --exit-code -- upstream/inventory.json upstream/routes.json docs/upstream/INVENTORY.md
+          python scripts/gen_default_groups.py
+          git diff --exit-code -- upstream/inventory.json upstream/routes.json docs/upstream/INVENTORY.md components/bam_auth/default_groups.json components/bam_auth/permissions.json
 
   firmware:
     name: ESP32-P4 firmware

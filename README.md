@@ -41,42 +41,49 @@ and configuration). Only a small boot/recovery NVS partition stays in flash. Det
 
 ### Web-UI-Simulation (Host, ohne ESP32-P4)
 
-Der aktuelle Server (Phase 1) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
-Health-API, SQLite-Status und Settings-Teilmenge:
+Der aktuelle Server (Phase 1c) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
+Health-API, SQLite-Status, Settings, Auth-Kern und Admin-APIs (API-Keys, Benutzer, Gruppen,
+Permission-Gate):
 
 ```powershell
 python tools/simulate_p4.py
-# -> http://127.0.0.1:8080  (--port, --ip, --no-sd siehe docs/SIMULATION.md)
+# -> http://127.0.0.1:8080  (--port, --ip, --no-sd, --reset-sim-db siehe docs/SIMULATION.md)
+# Demo-Login in der Vorschau: http://127.0.0.1:8080/?demo=1  (admin / Admin123!)
 ```
 
-Die Seite ruft `GET /api/health` per `fetch()` ab (gleiches JSON-Schema wie die Firmware) und
-zeigt Board, Speicher auf microSD (`/sdcard/bambuddy/...`), Ethernet/C5-WLAN-Status, die rohe
-API-Antwort und das geplante SD-Kartenlayout. Die spätere echte Bambuddy-React-SPA wird von der
-SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
+Die Seite ruft `GET /api/health` und `GET /api/v1/auth/status` per `fetch()` ab (gleiches
+JSON-Schema wie die Firmware) und zeigt Board, Speicher auf microSD (`/sdcard/bambuddy/...`),
+SQLite-Status, Ethernet/C5-WLAN-Status, den Auth-Status mit Login-Testformular, nach dem Login
+die geladenen Benutzer, Gruppen und API-Keys (inkl. „API-Key erstellen“), die rohe API-Antwort
+und das geplante SD-Kartenlayout. Die spätere echte Bambuddy-React-SPA wird von der SD-Karte
+unter `/sdcard/bambuddy/static` ausgeliefert.
 
 #### Screenshots der Simulation
 
 ![BambuTagger-BamBuddy-P4 Simulation – Übersicht](docs/screenshots/simulation-overview.png)
 
-*Dashboard-Ansicht: simuliertes Board, microSD-Speicher, Ethernet/WLAN, API-Antwort und
-SD-Kartenlayout (1280×900).*
+*Dashboard-Ansicht: simuliertes Board, microSD-Speicher, Ethernet/WLAN und Auth-Kern
+(1280×1010).*
 
 ![BambuTagger-BamBuddy-P4 Simulation – vollständige Seite](docs/screenshots/simulation-full.png)
 
-*Vollständige Seite inkl. SD-Layout und Roadmap (1280×1240).*
+*Vollständige Seite inkl. Demo-Login, Benutzer/Gruppen/API-Keys, API-Antwort, SD-Layout und
+Roadmap (1280×2140).*
 
 Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 
-## Current state — Phase 1 (storage & API foundation, in progress)
+## Current state — Phase 1 (storage, auth & API foundation, in progress)
 
-**Phase 0 (bootstrap) — done**
+### Phase 0 (bootstrap) — done
+
 - [x] Upstream baseline pinned in `upstream.lock.json` (Bambuddy `1.4.1`)
 - [x] Blobless upstream cache + import/report/inventory tooling (`scripts/import_upstream.py`)
 - [x] Upstream route/file inventory generated from the pinned commit
 - [x] ESP-IDF skeleton for `esp32p4`: NVS, microSD (`/sdcard/bambuddy`), Ethernet
   (internal EMAC + IP101GRI, DHCP), HTTP server on port 8000
 
-**Phase 1 (storage & API foundation) — implemented so far**
+### Phase 1a (storage & API foundation) — done
+
 - [x] **SQLite on microSD** via managed component `chunlinboss/esp_sqlite3` 0.3.3
   (SQLite 3.54.1, PSRAM-preferred allocator): `/sdcard/bambuddy/bambuddy.db`,
   rollback journal (`DELETE`), `synchronous=FULL`, foreign keys on, 1 MiB page cache,
@@ -85,24 +92,58 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   14-field Phase-1 subset of `AppSettings` (`auto_archive`, `save_thumbnails`,
   `default_filament_cost`, `currency`, `energy_*`, `language`, …); unknown keys are ignored
   on PUT/PATCH for forward compatibility
-- [x] HTTP endpoints:
-  - `GET /api/health` — boot/storage/network status plus `database` block (ready, SQLite
-    version, journal mode, schema version, table count, size, memory used, error)
-  - `GET/PUT/PATCH /api/v1/settings` (and trailing-slash variants) — typed validation,
-    SQLite-backed, defaults from the upstream schema
-  - `GET /api/v1/auth/status` — Phase-1 placeholder (`auth_enabled: false`)
+- [x] `GET /api/health` with `database` block (ready, SQLite version, journal mode, schema
+  version, table count, size, memory used, error)
+- [x] `GET/PUT/PATCH /api/v1/settings` (and trailing-slash variants) — typed validation,
+  SQLite-backed, defaults from the upstream schema
 - [x] Static SPA hosting: serves files from `/sdcard/bambuddy/static` (built upstream
   React SPA), SPA history fallback to `index.html`, and a built-in placeholder page with
   Logo if the SPA is not installed yet
 - [x] SD data layout created at boot (`archives/`, `library/`, `uploads/`, `backups/`,
   `logs/`, `plate_calibration/`, `static/`, `virtual_printer/`)
-- [ ] Auth core (users/setup/login/JWT/API keys/MFA) — next
-- [ ] Further `/api/v1/*` routes/models and API conformance harness
+
+### Phase 1b (auth core) — done (details: [docs/AUTH.md](docs/AUTH.md))
+
+- [x] `users`, `groups`, `user_groups`, `auth_ephemeral_tokens`, `auth_rate_limit_events`
+  tables (schema v2) + system groups seeded from the pinned upstream permissions JSON
+- [x] `POST /api/v1/auth/setup`, `GET /api/v1/auth/status`, `POST /api/v1/auth/login`,
+  `GET /api/v1/auth/me`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/disable`
+- [x] passlib-compatible `pbkdf2_sha256` hashes (29000 rounds, ab64, mbedTLS PBKDF2 with P4
+  SHA acceleration), HS256 JWTs (`sub/exp/jti/iat`, 24 h default, `session_max_hours` clamp),
+  `jti` revocation table, password-change freshness check
+- [x] Login rate limiting (10 failures/username, 20/IP per 15 min), per-user/group
+  permissions in `/me`, setup password complexity and admin creation
+- [x] Clock floor persisted in `bam_meta` (no battery RTC), `/sdcard/bambuddy/.jwt_secret`
+  and SNTP time sync once Ethernet has a lease
+- [x] Host simulator mirrors the auth core (stdlib PBKDF2/HMAC/JWT, same schema, tests in
+  `tests/test_simulator_auth.py`), Web-UI preview with auth card and login form
+
+### Phase 1c (permission gate & admin APIs) — done (details: [docs/AUTH.md](docs/AUTH.md))
+
+- [x] Permission gate on protected routes: JWT users (admin bypass, group permissions) and
+  API keys (`X-API-Key` / `Bearer bb_...`, upstream scope map); `GET/PUT/PATCH
+  /api/v1/settings` now require `settings:read` / `settings:update` when auth is enabled
+- [x] API keys: `GET/POST /api/v1/api-keys`, `GET/PATCH/DELETE /api/v1/api-keys/{id}`;
+  `bb_` + 32 random bytes, passlib hash + prefix lookup, per-minute `last_used`, expiry,
+  `can_*` flags, owner binding, `can_access_cloud` guard, `/auth/me` for API keys
+- [x] Users: `GET /api/v1/users`, `/users/slim`, `/users/{id}`, `POST/PATCH/DELETE`, own
+  `POST /users/me/change-password` (rate-limited, revokes the presented JWT); admin + last-admin
+  guard rails, role follows Administrators membership, API keys removed with the owner
+- [x] Groups: `GET /api/v1/groups/permissions` (upstream categories/labels),
+  `GET/POST /api/v1/groups`, `GET/PATCH/DELETE /groups/{id}`, add/remove member endpoints;
+  system-group protections, permission validation, locations + filament rule cleaning
+- [x] Schema v3 (10 tables): `api_keys`, `group_printers`, `group_locations` added;
+  `permissions.json` generated from upstream `permissions.py` + `core/auth.py`
+- [x] Simulator mirrors the admin APIs and serves an authenticated preview (`?demo=1`);
+  tests in `tests/test_simulator_admin.py`
+- [ ] Phase 1d: 2FA (TOTP/email), forgot/reset password, SMTP, LDAP/OIDC, ws/media tokens,
+  advanced-auth mode, printer/filament scope enforcement (needs printer tables)
+- [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
 > Firmware compiles with ESP-IDF 5.5.1 (`idf.py set-target esp32p4 && idf.py build`).
-> Hardware runtime verification (SD mount, Ethernet link, SQLite on SD, settings API) is the
-> next step. Build outputs are in `build/` (ignored by git).
+> Hardware runtime verification (SD mount, Ethernet link, SQLite on SD, auth flow, SPA
+> serving) is still pending. Build outputs are in `build/` (ignored by git).
 
 ## Build (ESP-IDF 5.5+)
 
@@ -159,23 +200,30 @@ Generated artifacts:
 Workflow for a new upstream commit: run `report` → review changed paths by handling class
 (`port`, `port-with-adaptation`, `host-only-or-companion`, `upstream-spa`, …) → implement/adapt
 the local C++ code at the suggested target → rebuild `frontend` if changed and copy `dist/` to the
-SD card → `import` to advance the pin. More: [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md).
+SD card → `import` to advance the pin. If `backend/app/core/permissions.py` or `core/auth.py`
+changed, run `python scripts/gen_default_groups.py` to refresh
+`components/bam_auth/default_groups.json` and `permissions.json`.
+More: [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md).
 
 ## Repository layout
 
-```
+```text
 CMakeLists.txt             ESP-IDF project entry
 sdkconfig.defaults         P4 board defaults (16 MB flash, 32 MB PSRAM, FATFS LFN, SQLite, ...)
 partitions.csv             two OTA app slots (~7.5 MB each), NVS, coredata
 components/
-  bam_storage/             SQLite on SD + settings table/subset (esp_sqlite3)
+  bam_storage/             SQLite on SD + settings table/subset + DB access helpers (esp_sqlite3)
+  bam_auth/                auth core + admin APIs: setup/login/JWT/PBKDF2/API keys/users/groups
+    default_groups.json    generated upstream system groups (seeded into `groups`)
+    permissions.json       generated upstream permission catalog + API-key scope map
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
-  main.cpp                 boot: NVS, SD layout, Ethernet, SQLite init, HTTP start
-  http_api.h/.cpp          /api/health, /api/v1/settings, /api/v1/auth/status, SPA hosting
+  main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth init, SNTP, HTTP start
+  http_api.h/.cpp          /api/* routes (health, settings, auth, api-keys, users, groups) + SPA
   idf_component.yml        managed dependency chunlinboss/esp_sqlite3 ^0.3.3
 docs/
   ARCHITECTURE.md          native port architecture + upstream mapping
+  AUTH.md                  auth/admin contract: endpoints, permission gate, hashing/JWT, limits
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority
@@ -184,13 +232,15 @@ docs/
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (same /api/health contract)
-  sim_web/index.html       Phase-1 Web-UI preview (logo, health, SQLite/settings)
+  simulate_p4.py           stdlib host simulator (health, settings, auth + admin APIs, schema v3)
+  sim_web/index.html       Phase-1c Web-UI preview (auth/admin cards, demo login, roadmap)
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules
 upstream/inventory.json    generated file/domain inventory
 upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
+scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
+tests/                     unittest suite (import tooling + simulator auth/admin contract)
 .upstream/                 git-ignored blobless upstream git cache
 ```
 

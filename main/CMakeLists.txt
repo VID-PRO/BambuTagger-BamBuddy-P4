@@ -3,6 +3,7 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES
         bam_storage
+        bam_auth
         esp_http_server
         esp_eth
         esp_netif
@@ -11,5 +12,6 @@ idf_component_register(
         nvs_flash
         fatfs
         sdmmc
+        lwip
         json
 )

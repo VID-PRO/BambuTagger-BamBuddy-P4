@@ -93,6 +93,11 @@
     .btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #04130a; border-color: transparent; font-weight: 700; }
     .btn.primary:hover { filter: brightness(1.06); }
     .btn[disabled] { opacity: .55; cursor: wait; }
+    .inp {
+      flex: 1 1 150px; min-width: 0; border: 1px solid var(--line); background: #0c0f0d; color: var(--text);
+      padding: 9px 11px; border-radius: 10px; font: inherit; font-size: 13px;
+    }
+    .inp:focus { outline: none; border-color: rgba(0, 198, 77, .65); }
     pre {
       margin: 10px 0 0; padding: 12px; border-radius: 10px; border: 1px solid var(--line);
       background: #0c0f0d; color: #c8f3d8; font-size: 12px; overflow: auto; max-height: 290px;
@@ -143,18 +148,19 @@
       <span>⚠</span>
       <div>
         <strong>Simulation, kein echtes Gerät:</strong> Diese Seite läuft auf dem PC und bildet den
-        Phase-1-HTTP-Server der ESP32-P4-Firmware nach (<code>/api/health</code>,
-        <code>/api/v1/settings</code> aus SQLite, <code>/api/v1/auth/status</code>, SPA-Hosting).
-        Die echte Bambuddy-Web-UI (React-SPA vom Upstream) wird später von der SD-Karte unter
-        <code>/sdcard/bambuddy/static</code> ausgeliefert und hier nicht dargestellt.
+        Phase-1c-HTTP-Server der ESP32-P4-Firmware nach (<code>/api/health</code>,
+        <code>/api/v1/settings</code> aus SQLite, Auth-Kern und Admin-APIs unter <code>/api/v1/*</code>,
+        SPA-Hosting). Die echte Bambuddy-Web-UI (React-SPA vom Upstream) wird später von der
+        SD-Karte unter <code>/sdcard/bambuddy/static</code> ausgeliefert und hier nicht dargestellt.
       </div>
     </div>
 
     <section class="hero">
       <div>
-        <h2>Systemstatus <span class="accent">· Phase 1</span></h2>
+        <h2>Systemstatus <span class="accent">· Phase 1c</span></h2>
         <p>Simulierter Zugriff auf den P4-Server über Port 8080: Boot-Skelett mit NVS, microSD,
-           SQLite-Datenbank, 100-Mbit-Ethernet, Settings-API und SPA-Hosting. Kein Flashen erforderlich.</p>
+           SQLite-Datenbank (Schema v3), 100-Mbit-Ethernet, Settings-API, Auth-Kern (PBKDF2/JWT)
+           sowie API-Keys, Benutzer- und Gruppenverwaltung mit Permission-Gate. Kein Flashen erforderlich.</p>
       </div>
       <div class="scan-line">
         <button class="btn primary" id="btn-refresh" type="button">Health abrufen</button>
@@ -190,8 +196,8 @@
           <dt>Medium</dt><dd>SDMMC 4-bit · GPIO 39–44 · Power 45</dd>
         </dl>
         <p class="note">SQLite-VFS auf SD (<code>DELETE</code>-Journal, <code>synchronous=FULL</code>,
-          1 MiB PSRAM-Page-Cache, Schema v1). Settings liegen in der Upstream-kompatiblen
-          <code>settings</code>-Tabelle (siehe <code>docs/STORAGE.md</code>).</p>
+          1 MiB PSRAM-Page-Cache, Schema v3). Settings, Benutzer, Gruppen, API-Keys und widerrufene
+          Tokens liegen in Upstream-kompatiblen Tabellen (siehe <code>docs/STORAGE.md</code>).</p>
       </div>
 
       <div class="card">
@@ -208,6 +214,69 @@
         <p class="note">ESP32-C5-MINI-1U über ESP-Hosted/SDIO ist im Board verdrahtet, in Phase 1 aber
           noch nicht gestartet.</p>
       </div>
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="card-head">
+        <div><div class="eyebrow">Zugriffsschutz</div><h3>Auth-Kern · Setup, Login, JWT</h3></div>
+        <span class="pill" id="auth-pill"><span class="dot"></span> lädt …</span>
+      </div>
+      <div class="grid two" style="gap: 16px;">
+        <div>
+          <dl class="kv">
+            <dt>Auth aktiv</dt><dd id="auth-enabled" class="mono">–</dd>
+            <dt>Setup nötig</dt><dd id="auth-requires" class="mono">–</dd>
+            <dt>Endpunkte</dt><dd class="mono small">POST /api/v1/auth/setup · /login · /logout · /disable<br>GET /api/v1/auth/status · /me</dd>
+            <dt>Verfahren</dt><dd class="small">PBKDF2-SHA256 (29000 Runden, passlib-Format) · HS256-JWT (24 h,
+              <code>jti</code>-Widerruf) · Login-Ratelimit (10/Benutzer, 20/IP pro 15 min) · Clock-Floor auf SD</dd>
+          </dl>
+          <p class="note">API-Keys (<code>bb_…</code>), Benutzer- und Gruppenverwaltung sind ab Phase 1c
+            aktiv (Admin-Login Demo: <code>admin</code> / <code>Admin123!</code>). 2FA, Passwort-Reset
+            und E-Mail-Flows folgen in Phase 1d.</p>
+        </div>
+        <div>
+          <div class="scan-line" style="margin-top: 0;">
+            <input class="inp" id="login-user" type="text" placeholder="Benutzername (z. B. admin)" autocomplete="username" spellcheck="false">
+            <input class="inp" id="login-pass" type="password" placeholder="Passwort" autocomplete="current-password">
+          </div>
+          <div class="scan-line">
+            <button class="btn primary" id="btn-login" type="button">Login testen</button>
+            <button class="btn" id="btn-me" type="button">GET /me</button>
+            <button class="btn" id="btn-logout" type="button">Logout</button>
+          </div>
+          <pre id="auth-out">Noch nicht angemeldet. Setup/Login laufen gegen die simulierte SQLite-DB (.sim/bambuddy.db).</pre>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="card-head">
+        <div><div class="eyebrow">Administration</div><h3>Benutzer, Gruppen &amp; API-Keys</h3></div>
+        <span class="pill" id="admin-pill"><span class="dot"></span> Login erforderlich</span>
+      </div>
+      <div class="grid" style="gap: 14px;">
+        <div>
+          <div class="eyebrow" style="margin-bottom: 6px;">Benutzer <span class="muted" id="users-count"></span></div>
+          <ul class="tree" id="users-list"><li><span class="path muted">Nach Admin-Login sichtbar (GET /api/v1/users)</span></li></ul>
+        </div>
+        <div>
+          <div class="eyebrow" style="margin-bottom: 6px;">Gruppen <span class="muted" id="groups-count"></span></div>
+          <ul class="tree" id="groups-list"><li><span class="path muted">GET /api/v1/groups</span></li></ul>
+        </div>
+        <div>
+          <div class="eyebrow" style="margin-bottom: 6px;">API-Keys <span class="muted" id="keys-count"></span></div>
+          <ul class="tree" id="keys-list"><li><span class="path muted">GET /api/v1/api-keys</span></li></ul>
+          <div class="scan-line">
+            <button class="btn" id="btn-create-key" type="button">API-Key erstellen</button>
+            <button class="btn" id="btn-refresh-admin" type="button">Neu laden</button>
+          </div>
+        </div>
+      </div>
+      <p class="note">Permission-Gate: <code>GET/PUT/PATCH /api/v1/settings</code> verlangen bei aktiver Auth
+        <code>settings:read</code> bzw. <code>settings:update</code>; API-Keys werden über <code>X-API-Key</code>
+        oder <code>Bearer bb_…</code> akzeptiert und auf ihre <code>can_*</code>-Scopes begrenzt (admin-only
+        Endpunkte bleiben ihnen verwehrt). Benutzer- und Gruppen-Schreibzugriffe erfordern zusätzlich die
+        Admin-Rolle. Der volle API-Key wird nur einmal bei der Erstellung angezeigt.</p>
     </div>
 
     <div class="grid two" style="margin-top: 14px;">
@@ -251,14 +320,16 @@
       <div class="roadmap">
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 0:</strong> Boot, SD-Mount, Ethernet, <code>/api/health</code> (kompiliert, Simulation läuft).</span></div>
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1a:</strong> SQLite auf SD, Settings-API (<code>/api/v1/settings</code>), statische SPA-Auslieferung von <code>/sdcard/bambuddy/static</code> inkl. Platzhalter-Seite.</span></div>
-        <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 1b:</strong> Auth-Kern (Setup/Login/JWT/API-Keys), weitere <code>/api/v1</code>-Routen, ESP32-C5 Wi-Fi 6 via ESP-Hosted.</span></div>
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1b:</strong> Auth-Kern: Setup/Login/Logout/Me/Disable, PBKDF2-SHA256 (passlib-kompatibel), HS256-JWT mit <code>jti</code>-Widerruf, Login-Ratelimit, Clock-Floor + SNTP.</span></div>
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1c:</strong> API-Keys (CRUD, <code>bb_…</code>, Prefix-Lookup, Scopes, <code>X-API-Key</code>), Benutzer-/Gruppenverwaltung, Permission-Gate für Settings, Schema v3.</span></div>
+        <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 1d:</strong> 2FA, Passwort-Reset/E-Mail, WS-/Media-Tokens, weitere <code>/api/v1</code>-Routen, ESP32-C5 Wi-Fi 6 via ESP-Hosted.</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 2:</strong> Drucker, MQTT/FTPS, Inventar/Spulen, Archive/3MF, WebSocket-Updates.</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Upstream-Sync:</strong> <code>python scripts/import_upstream.py report --ref main</code> → Änderungen gezielt auf den P4-Port abbilden.</span></div>
       </div>
     </div>
 
     <footer>
-      <span class="footer-brand"><img src="/assets/klein.png" class="footer-logo" alt="BambuTagger">BambuTagger-BamBuddy-P4 · Host-Simulation der Phase-1-Web-UI</span>
+      <span class="footer-brand"><img src="/assets/klein.png" class="footer-logo" alt="BambuTagger">BambuTagger-BamBuddy-P4 · Host-Simulation der Phase-1c-Web-UI</span>
       <span><a href="https://github.com/VID-PRO/BambuTagger-BamBuddy-P4" target="_blank" rel="noreferrer">GitHub-Repository</a></span>
     </footer>
   </div>
@@ -302,6 +373,166 @@
       if (typeof rawText === 'string') $('raw').textContent = rawText;
     }
 
+    let authToken = sessionStorage.getItem('bambuddy_sim_token') || null;
+
+    function resetAdminData() {
+      $('users-count').textContent = '';
+      $('groups-count').textContent = '';
+      $('keys-count').textContent = '';
+      $('users-list').innerHTML = '<li><span class="path muted">Nach Admin-Login sichtbar (GET /api/v1/users)</span></li>';
+      $('groups-list').innerHTML = '<li><span class="path muted">GET /api/v1/groups</span></li>';
+      $('keys-list').innerHTML = '<li><span class="path muted">GET /api/v1/api-keys</span></li>';
+      setPill($('admin-pill'), false, 'Login erforderlich');
+    }
+
+    function listRow(left, right) {
+      const li = document.createElement('li');
+      const a = document.createElement('span');
+      a.className = 'path';
+      a.textContent = left;
+      const b = document.createElement('span');
+      b.className = 'size';
+      b.textContent = right;
+      li.appendChild(a);
+      li.appendChild(b);
+      return li;
+    }
+
+    async function loadAdminData() {
+      if (!authToken) { resetAdminData(); return; }
+      try {
+        const [users, groups, keys] = await Promise.all([
+          authCall('GET', '/api/v1/users', undefined, authToken),
+          authCall('GET', '/api/v1/groups', undefined, authToken),
+          authCall('GET', '/api/v1/api-keys', undefined, authToken),
+        ]);
+        if (users.status === 401 || groups.status === 401 || keys.status === 401) {
+          authToken = null;
+          sessionStorage.removeItem('bambuddy_sim_token');
+          resetAdminData();
+          return;
+        }
+        if (Array.isArray(users.body)) {
+          $('users-count').textContent = `(${users.body.length})`;
+          const ul = $('users-list');
+          ul.innerHTML = '';
+          users.body.forEach((u) => ul.appendChild(listRow(
+            `${u.username}${u.is_admin ? ' · admin' : ''}${u.is_active ? '' : ' · inaktiv'}`, u.role || '')));
+        }
+        if (Array.isArray(groups.body)) {
+          $('groups-count').textContent = `(${groups.body.length})`;
+          const ul = $('groups-list');
+          ul.innerHTML = '';
+          groups.body.forEach((g) => ul.appendChild(listRow(
+            `${g.name}${g.is_system ? ' · System' : ''}`, `${g.permissions.length} Rechte · ${g.user_count} Nutzer`)));
+        }
+        if (Array.isArray(keys.body)) {
+          $('keys-count').textContent = `(${keys.body.length})`;
+          const ul = $('keys-list');
+          ul.innerHTML = '';
+          if (!keys.body.length) ul.appendChild(listRow('Noch keine API-Keys', ''));
+          keys.body.forEach((k) => {
+            const flags = ['can_read_status', 'can_queue', 'can_control_printer', 'can_manage_library', 'can_access_cloud']
+              .filter((f) => k[f]).map((f) => f.replace('can_', '')).join(', ');
+            const li = listRow(`${k.name}${k.last_used ? ' · genutzt' : ''}`, `${k.key_prefix} · ${k.enabled ? 'aktiv' : 'aus'}`);
+            li.title = flags ? `Scopes: ${flags}` : 'keine Scopes';
+            ul.appendChild(li);
+          });
+        }
+        const ok = users.status === 200 && groups.status === 200 && keys.status === 200;
+        setPill($('admin-pill'), ok, ok ? 'geladen · Admin-Session' : `HTTP ${users.status}/${groups.status}/${keys.status}`);
+      } catch (err) {
+        setPill($('admin-pill'), false, 'Fehler');
+      }
+    }
+
+    async function createDemoKey() {
+      if (!authToken) { $('auth-out').textContent = 'Bitte zuerst einloggen.'; return; }
+      const name = 'demo-' + new Date().toLocaleTimeString('de-DE', { hour12: false }).replace(/:/g, '');
+      const { status, body } = await authCall('POST', '/api/v1/api-keys', { name }, authToken);
+      showAuthResult('POST /api/v1/api-keys', status, body);
+      if (status === 201) loadAdminData();
+    }
+
+    async function loadAuthStatus() {
+      try {
+        const res = await fetch('/api/v1/auth/status', { cache: 'no-store' });
+        const st = await res.json();
+        $('auth-enabled').textContent = st.auth_enabled ? 'true' : 'false';
+        $('auth-requires').textContent = st.requires_setup ? 'true (Setup ausstehend)' : 'false';
+        if (st.requires_setup) setPill($('auth-pill'), false, 'Setup ausstehend');
+        else if (st.auth_enabled) setPill($('auth-pill'), true, 'aktiv · JWT geschützt');
+        else setPill($('auth-pill'), false, 'deaktiviert');
+      } catch (err) {
+        setPill($('auth-pill'), false, 'nicht erreichbar');
+      }
+    }
+
+    function showAuthResult(label, status, body) {
+      let shown = body;
+      if (body && typeof body === 'object' && typeof body.access_token === 'string') {
+        shown = Object.assign({}, body, {
+          access_token: body.access_token.slice(0, 28) + '… (' + body.access_token.length + ' Zeichen)',
+        });
+      }
+      $('auth-out').textContent = `${label} → HTTP ${status}\n` + JSON.stringify(shown, null, 2);
+    }
+
+    async function authCall(method, path, payload, token) {
+      const opts = { method, cache: 'no-store', headers: {} };
+      if (payload !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(payload);
+      }
+      if (token) opts.headers['Authorization'] = 'Bearer ' + token;
+      const res = await fetch(path, opts);
+      let body = null;
+      try { body = await res.json(); } catch (err) { body = null; }
+      return { status: res.status, body };
+    }
+
+    async function doLogin() {
+      const username = $('login-user').value.trim() || 'admin';
+      const password = $('login-pass').value;
+      if (!password) { $('auth-out').textContent = 'Bitte Passwort eingeben (Demo-Admin: admin / Admin123!).'; return; }
+      try {
+        const { status, body } = await authCall('POST', '/api/v1/auth/login', { username, password });
+        if (status === 200 && body && body.access_token) {
+          authToken = body.access_token;
+          sessionStorage.setItem('bambuddy_sim_token', authToken);
+        }
+        showAuthResult('POST /api/v1/auth/login', status, body);
+        loadAuthStatus();
+        if (authToken) await loadAdminData();
+      } catch (err) {
+        $('auth-out').textContent = 'Fehler: ' + err;
+      }
+    }
+
+    async function doMe() {
+      if (!authToken) { $('auth-out').textContent = 'Noch kein Token – bitte zuerst einloggen.'; return; }
+      try {
+        const { status, body } = await authCall('GET', '/api/v1/auth/me', undefined, authToken);
+        showAuthResult('GET /api/v1/auth/me', status, body);
+      } catch (err) {
+        $('auth-out').textContent = 'Fehler: ' + err;
+      }
+    }
+
+    async function doLogout() {
+      try {
+        const token = authToken || '';
+        const { status, body } = await authCall('POST', '/api/v1/auth/logout', undefined, token);
+        authToken = null;
+        sessionStorage.removeItem('bambuddy_sim_token');
+        resetAdminData();
+        showAuthResult('POST /api/v1/auth/logout', status, body);
+        loadAuthStatus();
+      } catch (err) {
+        $('auth-out').textContent = 'Fehler: ' + err;
+      }
+    }
+
     async function fetchHealth(showRaw = true) {
       if (busy) return;
       busy = true;
@@ -333,8 +564,29 @@
 
     $('btn-refresh').addEventListener('click', () => fetchHealth(true));
     $('btn-log').addEventListener('click', () => fetchHealth(true));
+    $('btn-login').addEventListener('click', doLogin);
+    $('login-pass').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') doLogin(); });
+    $('btn-me').addEventListener('click', doMe);
+    $('btn-logout').addEventListener('click', doLogout);
+    $('btn-create-key').addEventListener('click', createDemoKey);
+    $('btn-refresh-admin').addEventListener('click', loadAdminData);
+    loadAuthStatus();
     fetchHealth(true);
     setInterval(() => { if (!busy && !document.hidden) fetchHealth(false); }, 5000);
+    (async () => {
+      const demo = new URLSearchParams(location.search).get('demo') === '1';
+      if (demo) {
+        $('login-user').value = 'admin';
+        $('login-pass').value = 'Admin123!';
+        await doLogin();
+        $('auth-out').textContent = 'Demo-Login als admin erfolgreich (JWT in sessionStorage).\n' +
+          'Benutzer, Gruppen und API-Keys wurden über die geschützten Admin-Endpunkte geladen.';
+      } else if (authToken) {
+        const me = await authCall('GET', '/api/v1/auth/me', undefined, authToken);
+        if (me.status === 200) await loadAdminData();
+        else resetAdminData();
+      }
+    })();
   </script>
 </body>
 </html>

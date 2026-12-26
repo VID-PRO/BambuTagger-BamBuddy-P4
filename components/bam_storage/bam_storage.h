@@ -6,6 +6,7 @@
 
 #include "cJSON.h"
 #include "esp_err.h"
+#include "sqlite3.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,6 +40,15 @@ cJSON *bam_settings_get_json(void);
 // ignored (upstream AppSettings has 176 fields; this is a growing subset).
 // Returns false and fills `error` on type/range/DB errors.
 bool bam_settings_apply_json(const cJSON *patch, char *error, size_t error_len);
+
+// Direct SQLite access for sibling components (bam_auth and later services).
+// The handle is NULL until bam_storage_init() succeeded. Callers must hold the
+// storage mutex (bam_storage_lock/bam_storage_unlock) while using the handle or
+// any sqlite3_stmt prepared from it; never hold it across network I/O or
+// password hashing. Helpers are no-ops when the mutex does not exist yet.
+sqlite3 *bam_storage_db(void);
+void bam_storage_lock(void);
+void bam_storage_unlock(void);
 
 #ifdef __cplusplus
 }

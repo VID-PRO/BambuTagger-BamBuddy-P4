@@ -33,20 +33,20 @@ Consequences:
 
 ## 2. Firmware architecture
 
-```
+```text
 ┌────────────────────────────────────────────────────────────────────┐
 │                        ESP-IDF / FreeRTOS                          │
 │                                                                    │
-│  main/http_app ── components/web (static SPA from SD, API glue)   │
+│  main/http_app ── components/web (static SPA from SD, API glue)    │
 │         │                                                          │
-│  components/api/routes/*  ── HTTP/JSON handlers, auth middleware    │
+│  components/api/routes/*  ── HTTP/JSON handlers, auth middleware   │
 │         │                                                          │
 │  components/services/*   ── print queue, printers MQTT/FTPS,       │
 │         │                   inventory/spools, archives/3MF,        │
 │         │                   notifications, maintenance …           │
 │         │                                                          │
-│  components/storage ── SQLite VFS on SD (/sdcard/bambuddy),       │
-│         │               schema/migrations, archive files, backups │
+│  components/storage ── SQLite VFS on SD (/sdcard/bambuddy),        │
+│         │               schema/migrations, archive files, backups  │
 │  components/core ── config, auth/JWT/API keys, crypto, logs,       │
 │         │           event bus, task supervision                    │
 └─────────┼───────────────────────────────┬──────────────────────────┘
@@ -78,14 +78,24 @@ Consequences:
   C5 Wi-Fi STA/AP interface on top of the same `esp_netif`/lwIP stack; not enabled yet (Phase 1).
 - HTTP: ESP-IDF `esp_http_server`/`httpd` (or an async server component) on port **8000**
   (upstream default), static SPA from SD, `/api/v1/*` REST, SSE/WebSocket for live updates.
+  Current handlers live in `main/http_api.cpp` (health, settings, auth routes) with a wildcard
+  static/SPA fallback; `max_uri_handlers` and the HTTP task stack (16 KB for PBKDF2/JSON) are
+  raised for the growing route set.
 - TLS: mbedTLS (ESP-IDF) for printer MQTT/FTPS, GitHub/cloud APIs, email etc.; certificate
-  bundles/keys stored on SD or in NVS/encrypted partition.
+  bundles/keys stored on SD or in NVS/encrypted partition. Phase 1b uses mbedTLS PBKDF2/HMAC
+  (+ hardware SHA) for auth and SNTP for wall-clock time.
 
 ## 3. Data model / API compatibility
 
 - Target DB file: `/sdcard/bambuddy/bambuddy.db`, SQLite-compatible schema derived from upstream
   SQLAlchemy models (`backend/app/models/*`). Migration runner must handle upstream schema
   changes (see `docs/STORAGE.md`).
+- Implemented so far: Phase-1 `settings` subset in `components/bam_storage/`, the auth core
+  (`users`, `groups`, `user_groups`, `auth_ephemeral_tokens`, `auth_rate_limit_events`, seeded
+  default groups, PBKDF2 password hashes, HS256 JWTs with revocation) and the Phase-1c admin
+  core (`api_keys`, `group_printers`, `group_locations`, permission gate, API key/user/group
+  CRUD) in `components/bam_auth/` — contract and deviations in `docs/AUTH.md`. Remaining domain
+  models (printers, archives, spools, queue, …) and their routes follow in Phases 2–4.
 - API endpoint inventory: `upstream/routes.json` is generated from upstream route files; each
   endpoint is implemented in `components/api/routes/<module>.cpp` and tracked in the port map.
 - API contract tests should exercise the same endpoints with JSON fixtures captured from the
