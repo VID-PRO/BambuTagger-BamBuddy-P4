@@ -122,7 +122,7 @@ loads from SD and talks to the ported API; core jobs survive network loss.
         patch/assign/remove, `perform` resets with history + audit log (actor identity), log
         paging/age cleanup/entry delete, summary, print-hours offset
       - schema v9 added (`maintenance_types`, `printer_maintenance`, `maintenance_history`,
-        `maintenance_log_entries`; schema is now v10 / 24 tables after archives), simulator + `tests/test_simulator_maintenance.py`,
+        `maintenance_log_entries`; schema is now v11 / 25 tables after archives + queue), simulator + `tests/test_simulator_maintenance.py`,
         preview maintenance line; CSV exports (`/log/export`, `/printers/{id}/log/export`) and admin 2FA reset (`DELETE /auth/2fa/admin/{user_id}`) included; H3C model types deferred
 - [x] **Phase 2c: external sidebar links core** (`/api/v1/external-links` CRUD + `PUT /reorder`,
       permissions `external_links:*`, schema v9 `external_links`/`external_link_badges` (23 tables then),
@@ -134,20 +134,35 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       soft delete + `?purge_stats=true`, favorite toggle, download (attachment/inline),
       thumbnail via media token or header ownership with ETag; ownership gates
       `archives:read|update|delete_all|own` (invisible rows 404), files in `archives/`, schema
-      v10 (`print_archives`, 24 tables), simulator + preview archive count +
-      `tests/test_simulator_archives.py`; plates/plate thumbnails/bulk/merge/search/stats/tags
-      endpoints and `archive_created`/`archive_updated` WS events deferred.
+      v10 added (`print_archives`, schema is now v11 / 25 tables), simulator + preview archive
+      count + `tests/test_simulator_archives.py`; plates/plate thumbnails/bulk/merge/search/
+      stats/tags endpoints and `archive_created`/`archive_updated` WS events deferred.
+- [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
+      `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
+      `target_model`, comma-separated `status`; create from archives with `quantity`,
+      `insert_at_top`/`insert_position` shifting, model normalization + active-printer check,
+      cross-model G-code gate, review gate (`manual_start` forced without
+      `queue:start_unreviewed`/`queue:update_all`), archive ownership + `archives:reprint_*`
+      gates, tri-state print options, `ams_mapping`/`filament_overrides`, UTC `scheduled_time`;
+      PATCH pending items (null clearing, effective mutual exclusion, G-code gate,
+      `printers:clear_plate` for `clears_plate`, review gate for clearing `manual_start`),
+      cancel, delete (`printing` blocked), reorder; ownership gates `queue:*_all|own`
+      (GET hides others as 404, PATCH/DELETE/cancel 403 own-only messages); schema v11
+      (`print_queue`, 25 tables), simulator + preview `Queue: N (M offen)` +
+      `tests/test_simulator_queue.py`; dispatch/start/stop, scheduler, batches, variants,
+      library files, history/todo/bulk/duplicate, queue WS events deferred.
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
       fingerprints, AMS labels); printer/filament scope enforcement for groups and API keys.
-- [ ] Print archive upload flow (slicer → server) and core archive metadata; 3MF parser
-      (zip/miniz, XML/JSON metadata); colors catalog, filament presets, K-profiles, suppliers,
-      spool usage history, queue/scheduler (incl. `target_location` rename rewrite).
-- [ ] WebSocket/SSE live updates used by the upstream frontend (dashboard/printer pages):
-      `/api/v1/ws?token=` gate using the Phase-1e ws-token verifier + `principal_may_connect`
-      re-checks (`CONFIG_HTTPD_WS_SUPPORT`), plus the media-serving routes behind
-      `?token=` media tokens (thumbnails/icons).
+- [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail) and queue core (schema v11,
+      `docs/ARCHIVES.md`, `docs/QUEUE.md`); remaining: slicer → server upload flow, colors
+      catalog, filament presets, K-profiles, suppliers, spool usage history, queue
+      scheduler/dispatch and `target_location` rename rewrite.
+- [x] WebSocket `/api/v1/ws?token=` gate (ws-token verifier + `principal_may_connect`
+      re-checks, domain broadcasts, `docs/REALTIME.md`) and archive thumbnails via `?token=`
+      media tokens; remaining: media-serving routes for library/printer images/icons and
+      queue/archive WS events.
 
 ## Phase 3 — Library, archives, queue, automation
 
@@ -184,10 +199,10 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v10 / 24 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v11 / 25 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
-   thumbnail serving, SNTP sync and clock-floor restore.
+   thumbnail serving, queue create/PATCH/reorder over HTTP, SNTP sync and clock-floor restore.
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
    `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
    printer/spool inventory flow on the device.

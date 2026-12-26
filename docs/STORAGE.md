@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v10, 24 tables, upstream-compatible; see
+Schema created on first open (schema v11, 25 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -220,9 +220,32 @@ CREATE TABLE IF NOT EXISTS print_archives (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME
 );
 CREATE INDEX IF NOT EXISTS ix_print_archives_printer_id ON print_archives (printer_id);
+
+-- Phase 2c: print queue, schema_version -> '11'
+CREATE TABLE IF NOT EXISTS print_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_id INTEGER REFERENCES printers (id) ON DELETE CASCADE, target_model VARCHAR(50), target_location VARCHAR(100),
+  required_filament_types TEXT, waiting_reason TEXT, archive_id INTEGER REFERENCES print_archives (id) ON DELETE CASCADE,
+  library_file_id INTEGER, cost_center_id INTEGER, estimated_cost REAL, project_id INTEGER, batch_id INTEGER,
+  position INTEGER NOT NULL DEFAULT 0, scheduled_time DATETIME, manual_start BOOLEAN NOT NULL DEFAULT 0,
+  require_previous_success BOOLEAN NOT NULL DEFAULT 0, auto_off_after BOOLEAN NOT NULL DEFAULT 0,
+  ams_mapping TEXT, slicer_ams_mapping TEXT, filament_overrides TEXT, plate_id INTEGER, print_time_seconds INTEGER,
+  been_jumped BOOLEAN NOT NULL DEFAULT 0, gcode_injection BOOLEAN NOT NULL DEFAULT 0, dispatch_attempts INTEGER NOT NULL DEFAULT 0,
+  cleanup_library_after_dispatch BOOLEAN NOT NULL DEFAULT 0, bed_levelling VARCHAR(8) NOT NULL DEFAULT 'auto',
+  flow_cali VARCHAR(8) NOT NULL DEFAULT 'auto', vibration_cali BOOLEAN NOT NULL DEFAULT 1, layer_inspect BOOLEAN NOT NULL DEFAULT 0,
+  timelapse BOOLEAN NOT NULL DEFAULT 0, use_ams BOOLEAN NOT NULL DEFAULT 1, nozzle_offset_cali VARCHAR(8) NOT NULL DEFAULT 'auto',
+  confirm_outcome BOOLEAN NOT NULL DEFAULT 0, clears_plate BOOLEAN NOT NULL DEFAULT 0,
+  preheat_override VARCHAR(10) NOT NULL DEFAULT 'inherit', preheat_chamber_target_override INTEGER, preheat_note TEXT,
+  label VARCHAR(100), status VARCHAR(20) NOT NULL DEFAULT 'pending', dispatching_at DATETIME,
+  gate_acknowledged BOOLEAN NOT NULL DEFAULT 0, filament_short BOOLEAN NOT NULL DEFAULT 0,
+  skip_filament_check BOOLEAN NOT NULL DEFAULT 0, started_at DATETIME, completed_at DATETIME, error_message TEXT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS ix_print_queue_printer_id ON print_queue (printer_id);
+CREATE INDEX IF NOT EXISTS ix_print_queue_archive_id ON print_queue (archive_id);
 ```
 
-The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/queue/library/project
+The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/library/project/queue-batch
 relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `filaments` rows
 are standalone (no filament-preset links yet); `spool_assignment` holds one spool per
 `(printer_id, ams_id, tray_id)` slot; `printer_locations` only adds styled entries for the

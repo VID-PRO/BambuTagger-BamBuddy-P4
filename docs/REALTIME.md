@@ -77,8 +77,9 @@ Not yet emitted / not ported: `printer_status`, `print_start`, `print_complete`,
 `print_confirm_request`, `archive_created`, `archive_updated`, `library_files_changed`,
 `missing_spool_assignment`, queue toasts (`queue_item_*`), `spoolbuddy_*` — these depend on
 MQTT/FTPS telemetry, queue/library or SpoolBuddy features from the remaining Phase-2c work.
-Archive writes exist since the print-archives slice (`docs/ARCHIVES.md`) but do not emit
-`archive_created`/`archive_updated` yet.
+Archive writes exist since the print-archives slice (`docs/ARCHIVES.md`) and queue writes
+since the print-queue slice (`docs/QUEUE.md`), but they do not emit `archive_created`,
+`archive_updated` or `queue_item_*` events yet.
 
 ## Deviations / deferred
 

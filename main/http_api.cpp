@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "bam_archives.h"
+#include "bam_queue.h"
 #include "bam_auth.h"
 #include "bam_auth_internal.h"
 #include "bam_domain.h"
@@ -1655,9 +1656,11 @@ esp_err_t external_links_reorder_handler(httpd_req_t *req) {
 
 constexpr size_t kMaxArchiveUploadBytes = 16 * 1024 * 1024;
 
-struct ArchiveAccess {
+struct OwnershipAccess {
   bool read_all = true;
   int64_t user_id = 0;
+  bool auth_enabled = false;
+  bool via_api_key = false;
 };
 
 std::string archive_lower(std::string s) {
@@ -1669,7 +1672,7 @@ std::string archive_lower(std::string s) {
 // *_all first (admin, auth-off, API keys carrying the mapped flag), then
 // *_own with per-row created_by_id ownership in the handler. Sends the
 // 401/403 response itself on failure.
-bool archive_ownership_gate(httpd_req_t *req, const char *all_perm, const char *own_perm, ArchiveAccess *out,
+bool ownership_gate(httpd_req_t *req, const char *all_perm, const char *own_perm, OwnershipAccess *out,
                             esp_err_t *send_err) {
   const std::string authorization = get_header(req, "Authorization");
   const std::string api_key = get_header(req, "X-API-Key");
@@ -1679,7 +1682,10 @@ bool archive_ownership_gate(httpd_req_t *req, const char *all_perm, const char *
   bam_auth_caller_t caller = {};
   if (bam_auth_authorize(authorization.c_str(), api_key.c_str(), &all_perm, 1, false, false, &caller, &status, &www,
                          detail, sizeof(detail))) {
-    *out = {true, caller.has_user ? caller.user_id : 0};
+    out->read_all = true;
+    out->user_id = caller.has_user ? caller.user_id : 0;
+    out->auth_enabled = caller.auth_enabled;
+    out->via_api_key = caller.via_api_key;
     return true;
   }
   // Only a permission failure falls through to the own-permission check;
@@ -1694,7 +1700,10 @@ bool archive_ownership_gate(httpd_req_t *req, const char *all_perm, const char *
   bam_auth_caller_t own_caller = {};
   if (bam_auth_authorize(authorization.c_str(), api_key.c_str(), &own_perm, 1, false, false, &own_caller, &status,
                          &www, detail, sizeof(detail))) {
-    *out = {false, own_caller.has_user ? own_caller.user_id : 0};
+    out->read_all = false;
+    out->user_id = own_caller.has_user ? own_caller.user_id : 0;
+    out->auth_enabled = own_caller.auth_enabled;
+    out->via_api_key = own_caller.via_api_key;
     return true;
   }
   if (status != 403) {
@@ -1706,7 +1715,7 @@ bool archive_ownership_gate(httpd_req_t *req, const char *all_perm, const char *
   return false;
 }
 
-bool archive_owned(const cJSON *archive, const ArchiveAccess &access) {
+bool archive_owned(const cJSON *archive, const OwnershipAccess &access) {
   if (archive == nullptr) return false;
   if (access.read_all) return true;
   const cJSON *creator = cJSON_GetObjectItemCaseSensitive(archive, "created_by_id");
@@ -1717,7 +1726,7 @@ bool archive_owned(const cJSON *archive, const ArchiveAccess &access) {
 // Fetches an archive and enforces owner visibility. Returns nullptr after
 // sending the error (404 "Archive not found" for missing or invisible rows,
 // mirroring upstream _ensure_archive_visible which never leaks existence).
-cJSON *archive_get_visible(httpd_req_t *req, int64_t id, const ArchiveAccess &access, int *status_out,
+cJSON *archive_get_visible(httpd_req_t *req, int64_t id, const OwnershipAccess &access, int *status_out,
                            esp_err_t *send_err) {
   int status = 500;
   cJSON *obj = bam_archives_get_json(id, &status);
@@ -1844,9 +1853,10 @@ bool parse_multipart_file(const std::string &content_type, const std::string &bo
 // Thumbnail auth: auth-off allows anonymous; otherwise `?token=` is a media
 // token resolved to an active user's ownership access, and header callers
 // (JWT / API key) use the regular ownership gate.
-bool archive_thumbnail_access(httpd_req_t *req, ArchiveAccess *out, esp_err_t *send_err) {
+bool archive_thumbnail_access(httpd_req_t *req, OwnershipAccess *out, esp_err_t *send_err) {
   if (!bam_auth_auth_enabled()) {
-    *out = {true, 0};
+    *out = OwnershipAccess{};
+    out->read_all = true;
     return true;
   }
   std::string token;
@@ -1855,7 +1865,10 @@ bool archive_thumbnail_access(httpd_req_t *req, ArchiveAccess *out, esp_err_t *s
     bool read_all = false;
     const int rc = bam_auth_media_token_access(token.c_str(), "archives:read_all", "archives:read_own", &uid, &read_all);
     if (rc == 0) {
-      *out = {read_all, uid};
+      *out = OwnershipAccess{};
+      out->read_all = read_all;
+      out->user_id = uid;
+      out->auth_enabled = true;
       return true;
     }
     if (rc == 401) {
@@ -1865,15 +1878,15 @@ bool archive_thumbnail_access(httpd_req_t *req, ArchiveAccess *out, esp_err_t *s
     *send_err = send_error_json(req, 403, "Missing permission: archives:read_own or archives:read_all");
     return false;
   }
-  return archive_ownership_gate(req, "archives:read_all", "archives:read_own", out, send_err);
+  return ownership_gate(req, "archives:read_all", "archives:read_own", out, send_err);
 }
 
 esp_err_t archives_list_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   if (!segs.empty()) return send_error_json(req, 404, "Not Found");
-  ArchiveAccess access = {};
+  OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
-  if (!archive_ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+  if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
   bool has_printer = false;
   int64_t printer_id = 0;
   std::string v;
@@ -1936,18 +1949,18 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
   if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
-    ArchiveAccess access = {};
+    OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
-    if (!archive_ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
     int status = 500;
     cJSON *resp = archive_get_visible(req, id, access, &status, &send_err);
     if (resp == nullptr) return send_err;
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "download") {
-    ArchiveAccess access = {};
+    OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
-    if (!archive_ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
     cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
     if (row == nullptr) return send_err;
     cJSON_Delete(row);
@@ -1974,7 +1987,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "thumbnail") {
-    ArchiveAccess access = {};
+    OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
     if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
     cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
@@ -2004,9 +2017,9 @@ esp_err_t archives_patch_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
   if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
-  ArchiveAccess access = {};
+  OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
-  if (!archive_ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+  if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
   cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
   if (row == nullptr) return send_err;
   cJSON_Delete(row);
@@ -2022,9 +2035,9 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
   if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
-  ArchiveAccess access = {};
+  OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
-  if (!archive_ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
+  if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
   bool purge = false;
   std::string v;
   if (query_value(req, "purge_stats", v) && !parse_bool_query_value(v, &purge)) {
@@ -2050,14 +2063,192 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
   if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "favorite")) {
     return send_error_json(req, 404, "Not Found");
   }
-  ArchiveAccess access = {};
+  OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
-  if (!archive_ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+  if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
   cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
   if (row == nullptr) return send_err;
   cJSON_Delete(row);
   int status = 500;
   cJSON *resp = bam_archives_favorite_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+// ---- /api/v1/queue (Phase 2c: print queue core) ----------------------------
+
+bool request_caller_can(const std::string &authorization, const std::string &api_key, const char *perm) {
+  int status = 500;
+  bool www = false;
+  char detail[16] = "";
+  bam_auth_caller_t c = {};
+  return bam_auth_authorize(authorization.c_str(), api_key.c_str(), &perm, 1, false, false, &c, &status, &www, detail,
+                            sizeof(detail));
+}
+
+void queue_actor_from(const std::string &authorization, const std::string &api_key, const bam_auth_caller_t &caller,
+                      bam_queue_actor_t *actor) {
+  *actor = {};
+  actor->auth_enabled = caller.auth_enabled;
+  actor->via_api_key = caller.via_api_key;
+  actor->has_user = caller.has_user;
+  actor->user_id = caller.user_id;
+  actor->can_archive_read_all = request_caller_can(authorization, api_key, "archives:read_all");
+  actor->can_archive_reprint_all = request_caller_can(authorization, api_key, "archives:reprint_all");
+  actor->can_archive_reprint_own = request_caller_can(authorization, api_key, "archives:reprint_own");
+  actor->can_start_unreviewed = request_caller_can(authorization, api_key, "queue:start_unreviewed");
+  actor->can_queue_update_all = request_caller_can(authorization, api_key, "queue:update_all");
+  actor->can_clear_plate = request_caller_can(authorization, api_key, "printers:clear_plate");
+}
+
+// Ownership-gate actor for PATCH/DELETE/cancel: identity + the two flags the
+// update rules need (review gate, clears_plate permission).
+void queue_actor_from_access(httpd_req_t *req, const OwnershipAccess &access, bam_queue_actor_t *actor) {
+  *actor = {};
+  actor->auth_enabled = access.auth_enabled;
+  actor->via_api_key = access.via_api_key;
+  actor->has_user = access.user_id > 0;
+  actor->user_id = access.user_id;
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  actor->can_start_unreviewed = request_caller_can(authorization, api_key, "queue:start_unreviewed");
+  actor->can_queue_update_all = request_caller_can(authorization, api_key, "queue:update_all");
+  actor->can_clear_plate = request_caller_can(authorization, api_key, "printers:clear_plate");
+}
+
+bool queue_owned(const cJSON *item, const OwnershipAccess &access) {
+  if (item == nullptr) return false;
+  if (access.read_all) return true;
+  const cJSON *creator = cJSON_GetObjectItemCaseSensitive(item, "created_by_id");
+  return access.user_id > 0 && cJSON_IsNumber(creator) &&
+         static_cast<int64_t>(creator->valuedouble) == access.user_id;
+}
+
+bool parse_signed_int_query(const std::string &v, int64_t *out) {
+  if (v.empty() || v.size() > 18) return false;
+  size_t i = 0;
+  if (v[0] == '-') {
+    if (v.size() == 1) return false;
+    i = 1;
+  }
+  for (; i < v.size(); i++) {
+    if (v[i] < '0' || v[i] > '9') return false;
+  }
+  *out = strtoll(v.c_str(), nullptr, 10);
+  return true;
+}
+
+esp_err_t queue_list_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:read_all", "queue:read_own", &access, &send_err)) return send_err;
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  std::string v;
+  if (query_value(req, "printer_id", v)) {
+    if (!parse_signed_int_query(v, &printer_id)) return send_error_json(req, 422, "Invalid request");
+    has_printer = true;
+  }
+  std::string target_model;
+  const bool has_tm = query_value(req, "target_model", target_model);
+  std::string status_csv;
+  const bool has_status = query_value(req, "status", status_csv);
+  int status = 500;
+  cJSON *resp = bam_queue_list_json(has_printer, printer_id, has_tm, target_model.c_str(),
+                                    has_status ? status_csv.c_str() : nullptr,
+                                    access.read_all ? 0 : access.user_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"queue:create"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_queue_actor_t actor = {};
+  queue_actor_from(get_header(req, "Authorization"), get_header(req, "X-API-Key"), caller, &actor);
+  int status = 500;
+  cJSON *resp = bam_queue_create_json(doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:read_all", "queue:read_own", &access, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_queue_get_json(id, &status);
+  if (status == 200 && !queue_owned(resp, access)) {
+    cJSON_Delete(resp);
+    return send_error_json(req, 404, "Queue item not found");
+  }
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:update_all", "queue:update_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_queue_actor_t actor = {};
+  queue_actor_from_access(req, access, &actor);
+  int status = 500;
+  cJSON *resp = bam_queue_update_json(id, doc, &actor, access.read_all, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:delete_all", "queue:delete_own", &access, &send_err)) return send_err;
+  bam_queue_actor_t actor = {};
+  queue_actor_from_access(req, access, &actor);
+  int status = 500;
+  cJSON *resp = bam_queue_delete_json(id, &actor, access.read_all, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_reorder_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"queue:update_all"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_queue_reorder_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_post_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  if (segs.size() == 1 && segs[0] == "reorder") return queue_reorder_handler(req);
+  int64_t id = 0;
+  if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "cancel")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:update_all", "queue:update_own", &access, &send_err)) return send_err;
+  bam_queue_actor_t actor = {};
+  queue_actor_from_access(req, access, &actor);
+  int status = 500;
+  cJSON *resp = bam_queue_cancel_json(id, &actor, access.read_all, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2221,7 +2412,18 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_PATCH, external_links_patch_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_DELETE, external_links_delete_handler);
 
-  // Phase-2c: print archives (3MF upload, list/get/patch/delete/favorite, download, thumbnail).
+  // Phase 2c: print queue (list/get/create/patch/delete/cancel/reorder; dispatch deferred).
+  register_uri(s_httpd, "/api/v1/queue", HTTP_GET, queue_list_handler);
+  register_uri(s_httpd, "/api/v1/queue/", HTTP_GET, queue_list_handler);
+  register_uri(s_httpd, "/api/v1/queue", HTTP_POST, queue_create_handler);
+  register_uri(s_httpd, "/api/v1/queue/", HTTP_POST, queue_create_handler);
+  register_uri(s_httpd, "/api/v1/queue/reorder", HTTP_POST, queue_reorder_handler);
+  register_uri(s_httpd, "/api/v1/queue/*", HTTP_GET, queue_get_handler);
+  register_uri(s_httpd, "/api/v1/queue/*", HTTP_POST, queue_post_handler);
+  register_uri(s_httpd, "/api/v1/queue/*", HTTP_PATCH, queue_patch_handler);
+  register_uri(s_httpd, "/api/v1/queue/*", HTTP_DELETE, queue_delete_handler);
+
+  // Phase 2c: print archives (3MF upload, list/get/patch/delete/favorite, download, thumbnail).
   register_uri(s_httpd, "/api/v1/archives", HTTP_GET, archives_list_handler);
   register_uri(s_httpd, "/api/v1/archives/", HTTP_GET, archives_list_handler);
   register_uri(s_httpd, "/api/v1/archives/upload", HTTP_POST, archives_upload_handler);

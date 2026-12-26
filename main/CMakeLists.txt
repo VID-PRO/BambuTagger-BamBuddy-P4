@@ -7,6 +7,7 @@ idf_component_register(
         bam_domain
         bam_maintenance
         bam_archives
+        bam_queue
         esp_http_server
         esp_eth
         esp_netif

@@ -33,7 +33,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
 `hmac`, `struct`); no packages to install. It mirrors the firmware contract:
 
 - `GET /api/health` — same JSON schema as `main/http_api.cpp` (`status`, `service`, `board`,
-  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v10 / 24 tables,
+  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v11 / 25 tables,
   `network`, `uptime_ms`)
 - `GET/PUT/PATCH /api/v1/settings` — SQLite-backed settings subset, **permission-gated when
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
@@ -74,6 +74,12 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   `?token=` or header ownership, ETag); gates `archives:read|update|delete|create_*` with
   own/all ownership (API keys: `can_read_status` / `can_manage_archives`); files in
   `.sim/archives/`.
+- **Print queue** (Phase 2c, details [QUEUE.md](QUEUE.md)): `GET/POST /api/v1/queue` (filters
+  `printer_id` incl. `-1`, `target_model`, `status`), `GET/PATCH/DELETE /api/v1/queue/{id}`,
+  `POST /{id}/cancel`, `POST /queue/reorder`; create from archives with `quantity`,
+  `insert_at_top`/`insert_position`, model normalization + G-code gate, review gate and
+  ownership (`queue:*_all|own`, API keys `can_queue`/`can_read_status`). Dispatch/start/stop,
+  batches, variants, library files, history/todo/bulk/duplicate are deferred.
 - **WebSocket `/api/v1/ws?token=<ws-token>`** (Phase 2c-first-slice, details
   [REALTIME.md](REALTIME.md)): RFC 6455 upgrade; with auth enabled the handshake validates the
   ws token and `websocket:connect` (HTTP 403 on refusal, firmware closes before upgrade),
@@ -115,7 +121,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   API keys, "API-Key erstellen") and the Phase-2 card (printers, storage locations, spools,
   filament catalog, AMS assignments and printer locations).
 
-The simulator DB (`.sim/bambuddy.db`) uses the same schema v10 as the firmware (24 tables), the
+The simulator DB (`.sim/bambuddy.db`) uses the same schema v11 as the firmware (25 tables), the
 seeded system groups (`components/bam_auth/default_groups.json`), the permission catalog and
 API-key scope map (`components/bam_auth/permissions.json`) and the JWT secret in
 `.sim/.jwt_secret`. Everything under `.sim/` is git-ignored.
@@ -187,6 +193,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_archives.py` — 3MF metadata/thumbnail extraction, multipart upload,
   list/get/PATCH validation + null clearing, favorite, soft/hard delete, download, thumbnail
   media-token/ETag gate, own-vs-all ownership, API keys, auth-disabled and SD-missing paths
+- `tests/test_simulator_queue.py` - model/G-code/scheduled/tri-state helpers, queue create/list/
+  filter/PATCH/cancel/delete/reorder HTTP flow with archive enrichment and insert positioning,
+  validation and semantic errors, own-vs-all ownership + review/clears_plate/reprint gates,
+  API keys, auth-disabled and SD-missing paths
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
@@ -200,8 +210,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `main/ws_hub.cpp` on ESP32-P4 |
-| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v10) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
+| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*`, `/api/v1/queue/*`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `main/ws_hub.cpp` on ESP32-P4 |
+| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v11) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
 | Phase-1d/2 preview page (`?demo=1` fills in the demo admin) | Later: upstream React SPA built with `npm run build` and served from `/sdcard/bambuddy/static` |
@@ -226,7 +236,7 @@ The images in `docs/screenshots/` were captured from this simulator (headless Ch
   endpoints) — 1280×1120
 - `simulation-full.png` — full page including the admin card (users/groups/API keys), the
   Phase-2 card (printers/locations/spools plus filament catalog, AMS assignments and printer
-  locations), API response, SD layout and roadmap — 1280×2697
+  locations), API response, SD layout and roadmap — 1280×2735
 
 Regenerate after UI changes:
 
@@ -242,11 +252,13 @@ Regenerate after UI changes:
 #   #1E88E5), "Regal" (home, #43A047), "Lager 2" (box, #8E24AA); assignments PLA/PETG/ABS on
 #   X1C AMS 0 trays 0/1/2; maintenance: X1C print hours set to 30 (Clean Build Plate due); print
 #   archives: two uploaded 3MF files ("3DBenchy" on X1C, "Kalibrierung Wuerfel" via
-#   prefer_filename_for_name) with PNG thumbnails, so the preview shows `Archiv: 2`. The 2FA flow was exercised via HTTP and TOTP disabled again before
+#   prefer_filename_for_name) with PNG thumbnails, so the preview shows `Archiv: 2` and print queue: two pending jobs (`3DBenchy` labeled "Order 42" with
+#   timelapse/ams_mapping, `Kalibrierung Wuerfel` scheduled 2026-12-28T07:00:00Z) on the X1C, so
+#   the preview shows `Queue: 2 (2 offen)`. The 2FA flow was exercised via HTTP and TOTP disabled again before
 #   the screenshots (demo auto-login uses password only).
 chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,1120 `
   --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-overview.png 'http://127.0.0.1:8080/?demo=1'
-chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,2697 `
+chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,2735 `
   --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-full.png 'http://127.0.0.1:8080/?demo=1'
 ```
 

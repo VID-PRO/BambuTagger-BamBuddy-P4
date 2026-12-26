@@ -103,8 +103,10 @@ Consequences:
   `maintenance_log_entries`; schema v9) lives in `components/bam_maintenance/` - see
   `docs/MAINTENANCE.md`. Print archives (`print_archives`; schema v10, 24 tables) live in
   `components/bam_archives/` (`bam_archives.cpp`, `bam_threemf.cpp` for 3MF ZIP/XML/JSON
-  metadata + PNG thumbnails; stored under `archives/`) - see `docs/ARCHIVES.md`. Remaining
-  domain models (library, queue, projects, …), printer connectivity as MQTT/FTPS
+  metadata + PNG thumbnails; stored under `archives/`) - see `docs/ARCHIVES.md`. The print
+  queue (`print_queue`; schema v11, 25 tables) lives in `components/bam_queue/` - see
+  `docs/QUEUE.md`. Remaining
+  domain models (library, projects, …), printer connectivity as MQTT/FTPS
   client and live slot configuration follow in Phase 2c–4; the realtime WebSocket hub lives in
   `main/ws_hub.{h,cpp}`.
 - API endpoint inventory: `upstream/routes.json` is generated from upstream route files; each

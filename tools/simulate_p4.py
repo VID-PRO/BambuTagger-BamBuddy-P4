@@ -442,8 +442,62 @@ CREATE TABLE IF NOT EXISTS print_archives (
   deleted_at DATETIME
 );
 CREATE INDEX IF NOT EXISTS ix_print_archives_printer_id ON print_archives (printer_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '10')
-  ON CONFLICT(key) DO UPDATE SET value='10';
+-- Phase 2c: print queue (mirrors components/bam_queue), schema_version -> '11'
+CREATE TABLE IF NOT EXISTS print_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_id INTEGER REFERENCES printers (id) ON DELETE CASCADE,
+  target_model VARCHAR(50),
+  target_location VARCHAR(100),
+  required_filament_types TEXT,
+  waiting_reason TEXT,
+  archive_id INTEGER REFERENCES print_archives (id) ON DELETE CASCADE,
+  library_file_id INTEGER,
+  cost_center_id INTEGER,
+  estimated_cost REAL,
+  project_id INTEGER,
+  batch_id INTEGER,
+  position INTEGER NOT NULL DEFAULT 0,
+  scheduled_time DATETIME,
+  manual_start BOOLEAN NOT NULL DEFAULT 0,
+  require_previous_success BOOLEAN NOT NULL DEFAULT 0,
+  auto_off_after BOOLEAN NOT NULL DEFAULT 0,
+  ams_mapping TEXT,
+  slicer_ams_mapping TEXT,
+  filament_overrides TEXT,
+  plate_id INTEGER,
+  print_time_seconds INTEGER,
+  been_jumped BOOLEAN NOT NULL DEFAULT 0,
+  gcode_injection BOOLEAN NOT NULL DEFAULT 0,
+  dispatch_attempts INTEGER NOT NULL DEFAULT 0,
+  cleanup_library_after_dispatch BOOLEAN NOT NULL DEFAULT 0,
+  bed_levelling VARCHAR(8) NOT NULL DEFAULT 'auto',
+  flow_cali VARCHAR(8) NOT NULL DEFAULT 'auto',
+  vibration_cali BOOLEAN NOT NULL DEFAULT 1,
+  layer_inspect BOOLEAN NOT NULL DEFAULT 0,
+  timelapse BOOLEAN NOT NULL DEFAULT 0,
+  use_ams BOOLEAN NOT NULL DEFAULT 1,
+  nozzle_offset_cali VARCHAR(8) NOT NULL DEFAULT 'auto',
+  confirm_outcome BOOLEAN NOT NULL DEFAULT 0,
+  clears_plate BOOLEAN NOT NULL DEFAULT 0,
+  preheat_override VARCHAR(10) NOT NULL DEFAULT 'inherit',
+  preheat_chamber_target_override INTEGER,
+  preheat_note TEXT,
+  label VARCHAR(100),
+  status VARCHAR(20) NOT NULL DEFAULT 'pending',
+  dispatching_at DATETIME,
+  gate_acknowledged BOOLEAN NOT NULL DEFAULT 0,
+  filament_short BOOLEAN NOT NULL DEFAULT 0,
+  skip_filament_check BOOLEAN NOT NULL DEFAULT 0,
+  started_at DATETIME,
+  completed_at DATETIME,
+  error_message TEXT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS ix_print_queue_printer_id ON print_queue (printer_id);
+CREATE INDEX IF NOT EXISTS ix_print_queue_archive_id ON print_queue (archive_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '11')
+  ON CONFLICT(key) DO UPDATE SET value='11';
 """
 
 STATE: dict[str, object] = {}
@@ -5804,6 +5858,9 @@ def archives_delete(archive_id: int, purge_stats: bool) -> tuple[int, object]:
         if row is None:
             return 404, {"detail": "Archive not found"}
         if purge_stats:
+            # Mirrors ON DELETE CASCADE on print_queue.archive_id (foreign_keys
+            # are not enforced in the simulator connection).
+            con.execute("DELETE FROM print_queue WHERE archive_id = ?", (archive_id,))
             con.execute("DELETE FROM print_archives WHERE id = ?", (archive_id,))
         else:
             con.execute("UPDATE print_archives SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?", (archive_id,))
@@ -5843,6 +5900,829 @@ def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, o
         "bytes": data, "filename": filename, "mtime": mtime,
         "content_type": "image/png" if thumbnail else "application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
     }
+
+
+# ---- Phase 2c: print queue (mirrors components/bam_queue) ------------------
+
+_QUEUE_MODEL_MAP = {
+    "BL-P001": "X1C", "BL-P002": "X1", "C13": "X1E", "C11": "P1P", "C12": "P1S", "P1P": "P1P", "P1S": "P1S",
+    "N7": "P2S", "P2S": "P2S", "N6": "X2D", "N9": "A2L", "A11": "A1", "A12": "A1 Mini", "N1": "A1 Mini",
+    "N2S": "A1", "A04": "A1 Mini", "O1D": "H2D", "O1E": "H2D Pro", "O2D": "H2D Pro", "O1C": "H2C",
+    "O1C2": "H2C", "O1S": "H2S", "N10": "H3C", "Bambu Lab X1 Carbon": "X1C", "Bambu Lab X1": "X1",
+    "Bambu Lab X1E": "X1E", "Bambu Lab P1S": "P1S", "Bambu Lab P1P": "P1P", "Bambu Lab P2S": "P2S",
+    "Bambu Lab A1": "A1", "Bambu Lab A1 Mini": "A1 Mini", "Bambu Lab A1 mini": "A1 Mini",
+    "Bambu Lab A1M": "A1 Mini", "Bambu Lab H2D": "H2D", "Bambu Lab H2D Pro": "H2D Pro",
+    "Bambu Lab H2C": "H2C", "Bambu Lab H2S": "H2S", "Bambu Lab X2D": "X2D", "Bambu Lab A2L": "A2L",
+    "Bambu Lab H3C": "H3C", "Bambu Lab P3C": "P3C",
+}
+_QUEUE_GCODE_FAMILY = ("X1", "X1C", "X1E", "P1P", "P1S")
+_QUEUE_SCHED_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|z|[+-]\d{2}:\d{2})?$")
+_QUEUE_SELECT = (
+    "SELECT q.*, a.id AS a_id, a.filename AS a_filename, a.print_name AS a_print_name, "
+    "a.thumbnail_path AS a_thumbnail_path, a.deleted_at AS a_deleted_at, "
+    "a.print_time_seconds AS a_print_time_seconds, a.filament_used_grams AS a_filament_used_grams, "
+    "a.filament_type AS a_filament_type, a.filament_color AS a_filament_color, "
+    "a.layer_height AS a_layer_height, a.nozzle_diameter AS a_nozzle_diameter, "
+    "a.sliced_for_model AS a_sliced_for_model, a.bed_type AS a_bed_type, "
+    "p.name AS p_name, u.username AS u_username "
+    "FROM print_queue q LEFT JOIN print_archives a ON a.id = q.archive_id "
+    "LEFT JOIN printers p ON p.id = q.printer_id LEFT JOIN users u ON u.id = q.created_by_id"
+)
+
+
+def _queue_normalize_model(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    if s in _QUEUE_MODEL_MAP:
+        return _QUEUE_MODEL_MAP[s]
+    if s.lower().startswith("bambu lab "):
+        s = s[10:].strip()
+    return s
+
+
+def _queue_gcode_key(raw: str) -> str:
+    resolved = _queue_normalize_model(raw)
+    key = "".join(ch.upper() for ch in resolved if ch not in " -")
+    return {"X1CARBON": "X1C", "A1M": "A1MINI"}.get(key, key)
+
+
+def _queue_gcode_mismatch(sliced_for: object, target: object) -> str | None:
+    if not sliced_for or not target:
+        return None
+    a, b = _queue_gcode_key(str(sliced_for)), _queue_gcode_key(str(target))
+    if a == b or (a in _QUEUE_GCODE_FAMILY and b in _QUEUE_GCODE_FAMILY):
+        return None
+    return f"File was sliced for {sliced_for} and cannot be dispatched to {target} printers"
+
+
+def _queue_iso_z(value: object) -> str | None:
+    if value is None or value == "":
+        return None
+    s = str(value).replace(" ", "T", 1)
+    if not s.endswith("Z"):
+        s += "Z"
+    return s
+
+
+def _queue_parse_scheduled(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    match = _QUEUE_SCHED_RE.match(raw.strip())
+    if not match:
+        return None
+    year, month, day, hour, minute, second = (int(match.group(i)) for i in range(1, 7))
+    if not (1970 <= year <= 2200 and 1 <= month <= 12 and 1 <= day <= 31 and hour <= 23
+            and minute <= 59 and second <= 60):
+        return None
+    tz = match.group(7)
+    offset = 0
+    if tz and tz not in ("Z", "z"):
+        sign = 1 if tz[0] == "+" else -1
+        oh, om = int(tz[1:3]), int(tz[4:6])
+        if oh > 23 or om > 59:
+            return None
+        offset = sign * (oh * 3600 + om * 60)
+    try:
+        epoch = calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0)) - offset
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _q_is_int(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value) and value == math.floor(value)
+
+
+def _q_opt_int(payload: dict, key: str) -> tuple[bool, int | None]:
+    if key not in payload or payload[key] is None:
+        return True, None
+    if not _q_is_int(payload[key]):
+        return False, None
+    return True, int(payload[key])
+
+
+def _q_tristate(value: object) -> str | None:
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if _q_is_int(value):
+        v = int(value)
+        return "off" if v == 0 else ("on" if v == 1 else "auto")
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1"):
+            return "on"
+        if low in ("false", "0"):
+            return "off"
+        if low in ("off", "on", "auto"):
+            return low
+    return None
+
+
+def _q_int_list(value: object) -> tuple[bool, str | None]:
+    """Validates ams_mapping; returns compact JSON or None for an empty list."""
+    if not isinstance(value, list) or len(value) > 128:
+        return False, None
+    out: list[int] = []
+    for el in value:
+        if not _q_is_int(el) or abs(int(el)) > 1000000:
+            return False, None
+        out.append(int(el))
+    if not out:
+        return True, None
+    return True, json.dumps(out, separators=(",", ":"))
+
+
+def _q_overrides(value: object) -> tuple[bool, str | None, list[str]]:
+    if not isinstance(value, list) or len(value) > 64:
+        return False, None, []
+    types: list[str] = []
+    for el in value:
+        if not isinstance(el, dict):
+            return False, None, []
+        slot = el.get("slot_id")
+        if slot is not None and (not _q_is_int(slot) or int(slot) < 1):
+            return False, None, []
+        ftype = el.get("type")
+        if ftype is not None:
+            if not isinstance(ftype, str):
+                return False, None, []
+            if ftype:
+                types.append(ftype)
+        if el.get("color") is not None and not isinstance(el["color"], str):
+            return False, None, []
+    if not value:
+        return True, None, []
+    return True, json.dumps(value, separators=(",", ":"), ensure_ascii=False), types
+
+
+def _queue_actor_user(actor: dict | None) -> int:
+    if not actor or not actor.get("auth_enabled") or not actor.get("has_user"):
+        return 0
+    uid = int(actor.get("user_id") or 0)
+    return uid if uid > 0 else 0
+
+
+def _queue_review_required(actor: dict | None) -> bool:
+    return bool(actor and actor.get("auth_enabled") and not actor.get("can_start_unreviewed")
+                and not actor.get("can_queue_update_all"))
+
+
+def _queue_actor_owns(actor: dict | None, row: sqlite3.Row | dict) -> bool:
+    uid = _queue_actor_user(actor)
+    return uid > 0 and row["created_by_id"] is not None and row["created_by_id"] == uid
+
+
+def _q_json_value(raw: object, expect: type):
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(str(raw))
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, expect) else None
+
+
+def _queue_row_json(row: sqlite3.Row) -> dict:
+    live_archive = row["archive_id"] is not None and row["a_id"] is not None and row["a_deleted_at"] is None
+    archive_deleted = row["archive_id"] is not None and row["a_id"] is not None and row["a_deleted_at"] is not None
+
+    def nstr(col: str) -> str | None:
+        value = row[col]
+        return None if value is None else str(value)
+
+    out: dict = {
+        "id": int(row["id"]),
+        "printer_id": int(row["printer_id"]) if row["printer_id"] is not None else None,
+        "target_model": nstr("target_model"),
+        "target_location": nstr("target_location"),
+        "required_filament_types": _q_json_value(row["required_filament_types"], list),
+        "filament_overrides": _q_json_value(row["filament_overrides"], list),
+        "waiting_reason": nstr("waiting_reason"),
+        "gate_failed_models": [],
+        "archive_id": int(row["archive_id"]) if row["archive_id"] is not None else None,
+        "library_file_id": None,
+        "cost_center_id": None,
+        "cost_center_name": None,
+        "estimated_cost": None,
+        "position": int(row["position"]),
+        "scheduled_time": _queue_iso_z(row["scheduled_time"]),
+        "require_previous_success": bool(row["require_previous_success"]),
+        "auto_off_after": bool(row["auto_off_after"]),
+        "manual_start": bool(row["manual_start"]),
+        "filament_short": bool(row["filament_short"]),
+        "skip_filament_check": bool(row["skip_filament_check"]),
+        "ams_mapping": _q_json_value(row["ams_mapping"], list),
+        "plate_id": int(row["plate_id"]) if row["plate_id"] is not None else None,
+        "bed_levelling": row["bed_levelling"] or "auto",
+        "flow_cali": row["flow_cali"] or "auto",
+        "vibration_cali": bool(row["vibration_cali"]),
+        "layer_inspect": bool(row["layer_inspect"]),
+        "timelapse": bool(row["timelapse"]),
+        "use_ams": bool(row["use_ams"]),
+        "nozzle_offset_cali": row["nozzle_offset_cali"] or "auto",
+        "confirm_outcome": bool(row["confirm_outcome"]),
+        "clears_plate": bool(row["clears_plate"]),
+        "preheat_override": row["preheat_override"] or "inherit",
+        "preheat_chamber_target_override": (int(row["preheat_chamber_target_override"])
+                                            if row["preheat_chamber_target_override"] is not None else None),
+        "preheat_note": _q_json_value(row["preheat_note"], dict),
+        "label": nstr("label"),
+        "status": row["status"] or "pending",
+        "started_at": _queue_iso_z(row["started_at"]),
+        "completed_at": _queue_iso_z(row["completed_at"]),
+        "error_message": nstr("error_message"),
+        "created_at": _queue_iso_z(row["created_at"]),
+        "archive_deleted": bool(archive_deleted),
+        "archive_name": None,
+        "archive_thumbnail": None,
+        "library_file_name": None,
+        "library_file_thumbnail": None,
+        "printer_name": nstr("p_name"),
+        "print_time_seconds": None,
+        "filament_used_grams": None,
+        "filament_type": None,
+        "filament_color": None,
+        "layer_height": None,
+        "nozzle_diameter": None,
+        "sliced_for_model": None,
+        "bed_type": None,
+        "archive_has_slicer_ams_mapping": False,
+        "slicer_ams_mapping": None,
+        "created_by_id": int(row["created_by_id"]) if row["created_by_id"] is not None else None,
+        "created_by_username": nstr("u_username"),
+        "batch_id": None,
+        "batch_name": None,
+        "variants": [],
+        "been_jumped": bool(row["been_jumped"]),
+        "gcode_injection": bool(row["gcode_injection"]),
+        "cleanup_library_after_dispatch": False,
+        "nozzle_mapping": None,
+        "nozzle_rack_choice": None,
+        "color_substitutions": None,
+    }
+    if live_archive:
+        print_name = row["a_print_name"]
+        out["archive_name"] = print_name if print_name else (row["a_filename"] or "")
+        out["archive_thumbnail"] = row["a_thumbnail_path"]
+        out["print_time_seconds"] = (int(row["a_print_time_seconds"])
+                                     if row["a_print_time_seconds"] is not None else None)
+        out["filament_used_grams"] = (float(row["a_filament_used_grams"])
+                                      if row["a_filament_used_grams"] is not None else None)
+        out["filament_type"] = row["a_filament_type"] or None
+        out["filament_color"] = row["a_filament_color"] or None
+        out["layer_height"] = float(row["a_layer_height"]) if row["a_layer_height"] is not None else None
+        out["nozzle_diameter"] = float(row["a_nozzle_diameter"]) if row["a_nozzle_diameter"] is not None else None
+        out["sliced_for_model"] = row["a_sliced_for_model"] or None
+        out["bed_type"] = row["a_bed_type"] or None
+    return out
+
+
+def queue_get(item_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Queue item not found"}
+        return 200, _queue_row_json(row)
+    finally:
+        con.close()
+
+
+def queue_list(has_printer: bool, printer_id: int | None, target_model: str | None,
+               status_csv: str | None, owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    sql = _QUEUE_SELECT + " WHERE 1=1"
+    args: list[object] = []
+    statuses: list[str] = []
+    if status_csv is not None:
+        statuses = [part.strip() for part in status_csv.split(",") if part.strip()]
+        if not statuses:
+            return 200, []
+    if has_printer:
+        if printer_id == -1:
+            sql += " AND q.printer_id IS NULL"
+        else:
+            effective = target_model or ""
+            if not effective:
+                con = db_connect()
+                try:
+                    row = con.execute("SELECT model FROM printers WHERE id = ?", (printer_id,)).fetchone()
+                    effective = row["model"] if row is not None and row["model"] else ""
+                finally:
+                    con.close()
+            if effective:
+                sql += (" AND (q.printer_id = ? OR (q.printer_id IS NULL AND q.target_model IS NOT NULL "
+                        "AND lower(q.target_model) = lower(?)))")
+                args.extend([printer_id, effective])
+            else:
+                sql += " AND q.printer_id = ?"
+                args.append(printer_id)
+    elif target_model:
+        sql += " AND q.target_model IS NOT NULL AND lower(q.target_model) = lower(?)"
+        args.append(target_model)
+    if statuses:
+        sql += " AND q.status IN (" + ",".join("?" * len(statuses)) + ")"
+        args.extend(statuses)
+    if owner_user_id:
+        sql += " AND q.created_by_id = ?"
+        args.append(owner_user_id)
+    sql += " ORDER BY q.position, q.id"
+    con = db_connect()
+    try:
+        rows = con.execute(sql, args).fetchall()
+        return 200, [_queue_row_json(r) for r in rows]
+    finally:
+        con.close()
+
+
+def queue_create(payload: object, actor: dict) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    vals: dict[str, int | None] = {}
+    for key in ("archive_id", "library_file_id", "printer_id", "plate_id", "quantity", "insert_position",
+                "preheat_chamber_target_override", "project_id", "batch_id"):
+        ok, val = _q_opt_int(payload, key)
+        if not ok:
+            return 422, {"detail": "Invalid request"}
+        vals[key] = val
+    archive_id = vals["archive_id"] or 0
+    if archive_id < 0:
+        archive_id = 0
+    if (vals["library_file_id"] or 0) != 0:
+        return 400, {"detail": "Library files are not supported yet"}
+    if archive_id == 0:
+        return 400, {"detail": "Either archive_id or library_file_id must be provided"}
+    if vals["project_id"] is not None:
+        return 404, {"detail": "Project not found"}
+    if vals["batch_id"] is not None:
+        return 404, {"detail": "Batch not found"}
+    plate_id = vals["plate_id"] or 0
+    if plate_id <= 0:
+        plate_id = 0
+    quantity = vals["quantity"] if vals["quantity"] is not None else 1
+    quantity = max(1, quantity)
+    if quantity > 100:
+        return 422, {"detail": "Invalid request"}
+    preheat_present = vals["preheat_chamber_target_override"] is not None
+    preheat_chamber = vals["preheat_chamber_target_override"] or 0
+    if preheat_present and not (0 <= preheat_chamber <= 65):
+        return 422, {"detail": "Invalid request"}
+    insert_position = vals["insert_position"]
+    ins_pos_present = insert_position is not None
+
+    def opt_str(key: str, max_len: int) -> tuple[bool, str | None]:
+        if key not in payload or payload[key] is None:
+            return True, None
+        value = payload[key]
+        if not isinstance(value, str) or len(value) > max_len:
+            return False, None
+        return True, value
+
+    def opt_bool(key: str, default: bool = False) -> tuple[bool, bool]:
+        if key not in payload or payload[key] is None:
+            return True, default
+        if not isinstance(payload[key], bool):
+            return False, default
+        return True, payload[key]
+
+    ok, target_model_raw = opt_str("target_model", 50)
+    ok2, target_location = opt_str("target_location", 100)
+    if not (ok and ok2):
+        return 422, {"detail": "Invalid request"}
+    bools: dict[str, bool] = {}
+    for key, default in (("require_previous_success", False), ("auto_off_after", False), ("manual_start", False),
+                         ("skip_filament_check", False), ("vibration_cali", True), ("layer_inspect", False),
+                         ("timelapse", False), ("use_ams", True), ("confirm_outcome", False),
+                         ("clears_plate", False), ("gcode_injection", False), ("insert_at_top", False)):
+        good, value = opt_bool(key, default)
+        if not good:
+            return 422, {"detail": "Invalid request"}
+        bools[key] = value
+    has_clear_plate = "clears_plate" in payload and payload["clears_plate"] is not None
+    clear_plate = bools["clears_plate"]
+    tris: dict[str, str] = {}
+    for key in ("bed_levelling", "flow_cali", "nozzle_offset_cali"):
+        if key not in payload or payload[key] is None:
+            tris[key] = "auto"
+        else:
+            tri = _q_tristate(payload[key])
+            if tri is None:
+                return 422, {"detail": "Invalid request"}
+            tris[key] = tri
+    label: str | None = None
+    if "label" in payload and payload["label"] is not None:
+        if not isinstance(payload["label"], str) or len(payload["label"].strip()) > 100:
+            return 422, {"detail": "Invalid request"}
+        label = payload["label"].strip() or None
+    ams_json: str | None = None
+    if "ams_mapping" in payload and payload["ams_mapping"] is not None:
+        good, ams_json = _q_int_list(payload["ams_mapping"])
+        if not good:
+            return 422, {"detail": "Invalid request"}
+    overrides_json: str | None = None
+    override_types: list[str] = []
+    if "filament_overrides" in payload and payload["filament_overrides"] is not None:
+        good, overrides_json, override_types = _q_overrides(payload["filament_overrides"])
+        if not good:
+            return 422, {"detail": "Invalid request"}
+    preheat_override = "inherit"
+    if "preheat_override" in payload and payload["preheat_override"] is not None:
+        value = payload["preheat_override"]
+        if not isinstance(value, str) or value not in ("inherit", "on", "off"):
+            return 422, {"detail": "Invalid request"}
+        preheat_override = value
+    scheduled_time: str | None = None
+    if "scheduled_time" in payload and payload["scheduled_time"] is not None:
+        scheduled_time = _queue_parse_scheduled(payload["scheduled_time"])
+        if scheduled_time is None:
+            return 422, {"detail": "Invalid request"}
+    has_printer = "printer_id" in payload and payload["printer_id"] is not None
+    printer_id = vals["printer_id"] or 0
+    target_model = _queue_normalize_model(target_model_raw or "")
+    if has_printer and target_model:
+        return 400, {"detail": "Cannot specify both printer_id and target_model"}
+    if not has_printer and not (target_model_raw or ""):
+        overrides_json = None
+    con = db_connect()
+    try:
+        printer_model = None
+        if has_printer:
+            row = con.execute("SELECT model FROM printers WHERE id = ?", (printer_id,)).fetchone()
+            if row is None:
+                return 400, {"detail": "Printer not found"}
+            printer_model = row["model"] or ""
+        canonical = ""
+        if target_model:
+            row = con.execute(
+                "SELECT model FROM printers WHERE lower(model) = lower(?) AND is_active = 1 ORDER BY id LIMIT 1",
+                (target_model,)).fetchone()
+            if row is None:
+                return 400, {"detail": f"No active printers for model: {target_model}"}
+            canonical = row["model"] or target_model
+        ar = con.execute(
+            "SELECT created_by_id, deleted_at, sliced_for_model, filament_type, print_time_seconds, filename "
+            "FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+        if ar is None or ar["deleted_at"] is not None:
+            return 404, {"detail": "Archive not found"}
+        if actor.get("auth_enabled"):
+            owns = _queue_actor_user(actor) > 0 and ar["created_by_id"] is not None \
+                and ar["created_by_id"] == _queue_actor_user(actor)
+            if not actor.get("can_archive_read_all") and not owns:
+                return 404, {"detail": "Archive not found"}
+            if not (actor.get("can_archive_reprint_all") or (owns and actor.get("can_archive_reprint_own"))):
+                return 403, {"detail": "Permission archives:reprint_own or archives:reprint_all required"}
+        gate_model = canonical or printer_model or ""
+        mismatch = _queue_gcode_mismatch(ar["sliced_for_model"] or "", gate_model)
+        if mismatch:
+            return 400, {"detail": mismatch}
+        if has_clear_plate and clear_plate and actor.get("auth_enabled") and not actor.get("can_clear_plate"):
+            return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
+        required_types = None
+        if canonical:
+            types = {t.strip() for t in (ar["filament_type"] or "").split(",") if t.strip()}
+            types.update(override_types)
+            if types:
+                required_types = json.dumps(sorted(types), separators=(",", ":"))
+        manual_start = bool(bools["manual_start"])
+        if _queue_review_required(actor):
+            manual_start = True
+        max_pos = int(con.execute(
+            "SELECT COALESCE(MAX(position), 0) FROM print_queue WHERE status = 'pending'").fetchone()[0] or 0)
+        start_position = max_pos + 1
+        if bools["insert_at_top"] or ins_pos_present:
+            insert_pos = max(1, int(insert_position)) if ins_pos_present else 1
+            insert_pos = min(insert_pos, max_pos + 1)
+            con.execute("UPDATE print_queue SET position = position + ? WHERE status = 'pending' AND position >= ?",
+                        (quantity, insert_pos))
+            start_position = insert_pos
+        created_by = _queue_actor_user(actor) or None
+        first_id = 0
+        for i in range(quantity):
+            cur = con.execute(
+                "INSERT INTO print_queue (printer_id, target_model, target_location, required_filament_types, "
+                "archive_id, position, scheduled_time, manual_start, require_previous_success, auto_off_after, "
+                "skip_filament_check, "
+                "ams_mapping, filament_overrides, plate_id, print_time_seconds, gcode_injection, bed_levelling, "
+                "flow_cali, vibration_cali, layer_inspect, timelapse, use_ams, nozzle_offset_cali, confirm_outcome, "
+                "clears_plate, preheat_override, preheat_chamber_target_override, label, status, created_by_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                (printer_id if has_printer else None, canonical or None, target_location, required_types, archive_id,
+                 start_position + i, scheduled_time, 1 if manual_start else 0,
+                 1 if bools["require_previous_success"] else 0, 1 if bools["auto_off_after"] else 0,
+                 1 if bools["skip_filament_check"] else 0, ams_json,
+                 overrides_json, plate_id if plate_id > 0 else None, ar["print_time_seconds"],
+                 1 if bools["gcode_injection"] else 0, tris["bed_levelling"], tris["flow_cali"],
+                 1 if bools["vibration_cali"] else 0, 1 if bools["layer_inspect"] else 0,
+                 1 if bools["timelapse"] else 0, 1 if bools["use_ams"] else 0, tris["nozzle_offset_cali"],
+                 1 if bools["confirm_outcome"] else 0, 1 if clear_plate else 0, preheat_override,
+                 preheat_chamber if preheat_present else None, label, created_by))
+            if i == 0:
+                first_id = int(cur.lastrowid)
+        con.commit()
+    finally:
+        con.close()
+    return queue_get(first_id)
+
+
+def queue_update(item_id: int, payload: object, actor: dict, can_modify_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Queue item not found"}
+        if not can_modify_all and not _queue_actor_owns(actor, row):
+            return 403, {"detail": "You can only update your own queue items"}
+        if (row["status"] or "pending") != "pending":
+            return 400, {"detail": "Can only update pending items"}
+        data = dict(row)
+        ok, position_val = _q_opt_int(payload, "position")
+        if not ok:
+            return 422, {"detail": "Invalid request"}
+        ok, plate_val = _q_opt_int(payload, "plate_id")
+        if not ok:
+            return 422, {"detail": "Invalid request"}
+        ok, preheat_val = _q_opt_int(payload, "preheat_chamber_target_override")
+        if not ok:
+            return 422, {"detail": "Invalid request"}
+        ok, printer_val = _q_opt_int(payload, "printer_id")
+        if not ok:
+            return 422, {"detail": "Invalid request"}
+        printer_present = "printer_id" in payload and payload["printer_id"] is not None
+
+        def opt_str(key: str, max_len: int) -> tuple[bool, str | None]:
+            if key not in payload or payload[key] is None:
+                return True, None
+            value = payload[key]
+            if not isinstance(value, str) or len(value) > max_len:
+                return False, None
+            return True, value
+
+        def bool_update(key: str) -> tuple[bool, bool | None]:
+            if key not in payload or payload[key] is None:
+                return True, None
+            if not isinstance(payload[key], bool):
+                return False, None
+            return True, payload[key]
+
+        ok, target_model_val = opt_str("target_model", 50)
+        ok2, target_location_val = opt_str("target_location", 100)
+        if not (ok and ok2):
+            return 422, {"detail": "Invalid request"}
+        target_model_present = "target_model" in payload and payload["target_model"] is not None
+        target_location_present = "target_location" in payload and payload["target_location"] is not None
+        for key, col in (("require_previous_success", "require_previous_success"), ("auto_off_after", "auto_off_after"),
+                         ("skip_filament_check", "skip_filament_check"), ("vibration_cali", "vibration_cali"),
+                         ("layer_inspect", "layer_inspect"), ("timelapse", "timelapse"), ("use_ams", "use_ams"),
+                         ("confirm_outcome", "confirm_outcome"), ("clears_plate", "clears_plate"),
+                         ("gcode_injection", "gcode_injection")):
+            good, value = bool_update(key)
+            if not good:
+                return 422, {"detail": "Invalid request"}
+            if value is not None:
+                data[col] = 1 if value else 0
+        manual_start_present = "manual_start" in payload and payload["manual_start"] is not None
+        manual_start_val = False
+        if manual_start_present:
+            if not isinstance(payload["manual_start"], bool):
+                return 422, {"detail": "Invalid request"}
+            manual_start_val = payload["manual_start"]
+        for key in ("bed_levelling", "flow_cali", "nozzle_offset_cali"):
+            if key in payload and payload[key] is not None:
+                tri = _q_tristate(payload[key])
+                if tri is None:
+                    return 422, {"detail": "Invalid request"}
+                data[key] = tri
+        if "preheat_override" in payload and payload["preheat_override"] is not None:
+            value = payload["preheat_override"]
+            if not isinstance(value, str) or value not in ("inherit", "on", "off"):
+                return 422, {"detail": "Invalid request"}
+            data["preheat_override"] = value
+        if "scheduled_time" in payload:
+            if payload["scheduled_time"] is None:
+                data["scheduled_time"] = None
+            else:
+                parsed = _queue_parse_scheduled(payload["scheduled_time"])
+                if parsed is None:
+                    return 422, {"detail": "Invalid request"}
+                data["scheduled_time"] = parsed
+        if "preheat_chamber_target_override" in payload:
+            if preheat_val is None:
+                data["preheat_chamber_target_override"] = None
+            else:
+                if not (0 <= preheat_val <= 65):
+                    return 422, {"detail": "Invalid request"}
+                data["preheat_chamber_target_override"] = preheat_val
+        overrides_present = False
+        overrides_json = None
+        if "filament_overrides" in payload:
+            if payload["filament_overrides"] is None:
+                data["filament_overrides"] = None
+            else:
+                good, overrides_json, _types = _q_overrides(payload["filament_overrides"])
+                if not good:
+                    return 422, {"detail": "Invalid request"}
+                overrides_present = True
+        if "ams_mapping" in payload:
+            if payload["ams_mapping"] is None:
+                data["ams_mapping"] = None
+            else:
+                good, ams_json = _q_int_list(payload["ams_mapping"])
+                if not good:
+                    return 422, {"detail": "Invalid request"}
+                data["ams_mapping"] = ams_json
+        label_present = False
+        label_val: str | None = None
+        if "label" in payload:
+            label_present = True
+            if payload["label"] is not None:
+                if not isinstance(payload["label"], str) or len(payload["label"].strip()) > 100:
+                    return 422, {"detail": "Invalid request"}
+                label_val = payload["label"].strip() or None
+
+        old_manual_start = bool(row["manual_start"])
+        if old_manual_start and manual_start_present and not manual_start_val:
+            may_start = bool(can_modify_all) or not actor.get("auth_enabled") or (
+                not _queue_review_required(actor)
+                and (row["created_by_id"] is None or row["created_by_id"] == _queue_actor_user(actor)))
+            if not may_start:
+                return 403, {"detail": "This job waits for review: someone who can manage all queue jobs has to start it"}
+        if manual_start_present:
+            data["manual_start"] = 1 if manual_start_val else 0
+
+        eff_has_printer = row["printer_id"] is not None
+        if printer_present:
+            eff_has_printer = printer_val != 0
+        elif "printer_id" in payload and payload["printer_id"] is None:
+            eff_has_printer = False
+        if target_model_present:
+            eff_target = _queue_normalize_model(target_model_val or "")
+        elif "target_model" in payload and payload["target_model"] is None:
+            eff_target = ""
+        else:
+            eff_target = row["target_model"] or ""
+        if eff_has_printer and eff_target:
+            return 400, {"detail": "Cannot specify both printer_id and target_model"}
+        if not row["clears_plate"] and data["clears_plate"] and actor.get("auth_enabled") \
+                and not actor.get("can_clear_plate"):
+            return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
+
+        if printer_present:
+            if printer_val <= 0:
+                return 400, {"detail": "Printer not found"}
+            p_row = con.execute("SELECT model FROM printers WHERE id = ?", (printer_val,)).fetchone()
+            if p_row is None:
+                return 400, {"detail": "Printer not found"}
+            if row["archive_id"] is not None:
+                ar = con.execute("SELECT sliced_for_model FROM print_archives WHERE id = ?",
+                                 (row["archive_id"],)).fetchone()
+                if ar is not None:
+                    mismatch = _queue_gcode_mismatch(ar["sliced_for_model"] or "", p_row["model"] or "")
+                    if mismatch:
+                        return 400, {"detail": mismatch}
+            data["printer_id"] = printer_val
+        elif "printer_id" in payload and payload["printer_id"] is None:
+            data["printer_id"] = None
+        if target_model_present:
+            norm = _queue_normalize_model(target_model_val or "")
+            if not norm:
+                data["target_model"] = None
+            else:
+                a_row = con.execute(
+                    "SELECT model FROM printers WHERE lower(model) = lower(?) AND is_active = 1 ORDER BY id LIMIT 1",
+                    (norm,)).fetchone()
+                if a_row is None:
+                    return 400, {"detail": f"No active printers for model: {norm}"}
+                canonical = a_row["model"] or norm
+                if row["archive_id"] is not None:
+                    ar = con.execute("SELECT sliced_for_model FROM print_archives WHERE id = ?",
+                                     (row["archive_id"],)).fetchone()
+                    if ar is not None:
+                        mismatch = _queue_gcode_mismatch(ar["sliced_for_model"] or "", canonical)
+                        if mismatch:
+                            return 400, {"detail": mismatch}
+                data["target_model"] = canonical
+        elif "target_model" in payload and payload["target_model"] is None:
+            data["target_model"] = None
+        if target_location_present:
+            data["target_location"] = target_location_val
+        elif "target_location" in payload and payload["target_location"] is None:
+            data["target_location"] = None
+        if data.get("target_model") and data["printer_id"] is None:
+            data["ams_mapping"] = None
+            if row["printer_id"] is not None and "skip_filament_check" not in payload:
+                data["skip_filament_check"] = 0
+        if overrides_present:
+            data["filament_overrides"] = overrides_json
+        elif "filament_overrides" in payload and payload["filament_overrides"] is None:
+            data["filament_overrides"] = None
+        if "plate_id" in payload:
+            data["plate_id"] = plate_val if (plate_val is not None and plate_val > 0) else None
+        if position_val is not None:
+            data["position"] = position_val
+        if label_present:
+            data["label"] = label_val
+        con.execute(
+            "UPDATE print_queue SET printer_id = ?, target_model = ?, target_location = ?, position = ?, "
+            "scheduled_time = ?, manual_start = ?, require_previous_success = ?, auto_off_after = ?, ams_mapping = ?, "
+            "filament_overrides = ?, plate_id = ?, skip_filament_check = ?, bed_levelling = ?, flow_cali = ?, "
+            "vibration_cali = ?, layer_inspect = ?, timelapse = ?, use_ams = ?, nozzle_offset_cali = ?, "
+            "confirm_outcome = ?, clears_plate = ?, preheat_override = ?, preheat_chamber_target_override = ?, "
+            "label = ?, gcode_injection = ? WHERE id = ?",
+            (data["printer_id"], data["target_model"], data["target_location"], data["position"],
+             data["scheduled_time"], data["manual_start"], data["require_previous_success"], data["auto_off_after"],
+             data["ams_mapping"], data["filament_overrides"], data["plate_id"], data["skip_filament_check"],
+             data["bed_levelling"], data["flow_cali"], data["vibration_cali"], data["layer_inspect"],
+             data["timelapse"], data["use_ams"], data["nozzle_offset_cali"], data["confirm_outcome"],
+             data["clears_plate"], data["preheat_override"], data["preheat_chamber_target_override"], data["label"],
+             data["gcode_injection"], item_id))
+        con.commit()
+    finally:
+        con.close()
+    return queue_get(item_id)
+
+
+def queue_delete(item_id: int, actor: dict, can_modify_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Queue item not found"}
+        if not can_modify_all and not _queue_actor_owns(actor, row):
+            return 403, {"detail": "You can only delete your own queue items"}
+        if row["status"] == "printing":
+            return 400, {"detail": "Cannot delete item that is currently printing"}
+        con.execute("DELETE FROM print_queue WHERE id = ?", (item_id,))
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"message": "Queue item deleted", "deleted": True}
+
+
+def queue_cancel(item_id: int, actor: dict, can_modify_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Queue item not found"}
+        if not can_modify_all and not _queue_actor_owns(actor, row):
+            return 403, {"detail": "You can only cancel your own queue items"}
+        if (row["status"] or "pending") != "pending":
+            return 400, {"detail": f"Cannot cancel item with status '{row['status']}'"}
+        con.execute("UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (item_id,))
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"message": "Queue item cancelled"}
+
+
+def queue_reorder(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return 422, {"detail": "Invalid request"}
+    items = payload["items"]
+    if len(items) > 1000:
+        return 422, {"detail": "Invalid request"}
+    pairs: list[tuple[int, int]] = []
+    positions: set[int] = set()
+    for item in items:
+        if not isinstance(item, dict) or not _q_is_int(item.get("id")) or not _q_is_int(item.get("position")):
+            return 422, {"detail": "Invalid request"}
+        pos = int(item["position"])
+        if pos in positions:
+            return 422, {"detail": "Invalid request"}
+        positions.add(pos)
+        pairs.append((int(item["id"]), pos))
+    con = db_connect()
+    try:
+        for item_id, pos in pairs:
+            con.execute("UPDATE print_queue SET position = ? WHERE id = ? AND status = 'pending'", (pos, item_id))
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"message": f"Reordered {len(pairs)} items"}
 
 
 # ---- Phase 2c: external sidebar links (mirrors bam_domain.cpp) --------------
@@ -7520,6 +8400,182 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _queue_request(self, path: str, method: str, query: str = "") -> bool:
+        if not (path == "/api/v1/queue" or path.startswith("/api/v1/queue/")):
+            return False
+        segs: list[str] = [s for s in path.split("/") if s][3:] if path.startswith("/api/v1/queue/") else []
+        params: dict[str, str] = {}
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key:
+                params[unquote(key)] = unquote(value)
+
+        def bad_positive(value: str) -> bool:
+            return not (value.isdigit() and int(value) > 0 and len(value) <= 18)
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def read_json_body():
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return None
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return None
+            return payload
+
+        def ownership(all_perm: str, own_perm: str):
+            first = self._authorize((all_perm,))
+            if first["allowed"]:
+                return first["caller"], True
+            if first["status"] != 403:
+                gate_failure(first)
+                return None
+            second = self._authorize((own_perm,))
+            if second["allowed"]:
+                return second["caller"], False
+            if second["status"] != 403:
+                gate_failure(second)
+                return None
+            self._error(403, f"Missing permission: {own_perm} or {all_perm}")
+            return None
+
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        def build_actor(caller: dict) -> dict:
+            return {
+                "auth_enabled": bool(caller.get("auth_enabled")),
+                "via_api_key": bool(caller.get("via_api_key")),
+                "has_user": bool(caller.get("has_user")),
+                "user_id": int(caller.get("user_id") or 0),
+                "can_archive_read_all": caller_can("archives:read_all"),
+                "can_archive_reprint_all": caller_can("archives:reprint_all"),
+                "can_archive_reprint_own": caller_can("archives:reprint_own"),
+                "can_start_unreviewed": caller_can("queue:start_unreviewed"),
+                "can_queue_update_all": caller_can("queue:update_all"),
+                "can_clear_plate": caller_can("printers:clear_plate"),
+            }
+
+        if method == "GET":
+            if not segs:
+                access = ownership("queue:read_all", "queue:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                printer_id = None
+                if "printer_id" in params:
+                    raw = params["printer_id"]
+                    if not re.match(r"^-?\d{1,18}$", raw):
+                        self._error(422, "Invalid request")
+                        return True
+                    printer_id = int(raw)
+                target_model = params.get("target_model") if "target_model" in params else None
+                status_csv = params.get("status") if "status" in params else None
+                owner = None if read_all else (_queue_actor_user({"auth_enabled": True, "has_user": caller.get("has_user"),
+                                                                   "user_id": caller.get("user_id")}) or None)
+                self._result(*queue_list(printer_id is not None, printer_id, target_model, status_csv, owner))
+                return True
+            if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
+                archive_id = int(segs[0])
+                access = ownership("queue:read_all", "queue:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                status, body = queue_get(archive_id)
+                if status == 200 and not read_all:
+                    uid = _queue_actor_user({"auth_enabled": True, "has_user": caller.get("has_user"),
+                                             "user_id": caller.get("user_id")})
+                    if not (uid > 0 and body.get("created_by_id") == uid):
+                        self._error(404, "Queue item not found")
+                        return True
+                self._result(status, body)
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "PATCH":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            item_id = int(segs[0])
+            access = ownership("queue:update_all", "queue:update_own")
+            if access is None:
+                return True
+            caller, read_all = access
+            payload = read_json_body()
+            if payload is None:
+                return True
+            actor = {
+                "auth_enabled": bool(caller.get("auth_enabled")),
+                "via_api_key": bool(caller.get("via_api_key")),
+                "has_user": bool(caller.get("has_user")),
+                "user_id": int(caller.get("user_id") or 0),
+                "can_start_unreviewed": caller_can("queue:start_unreviewed"),
+                "can_queue_update_all": caller_can("queue:update_all"),
+                "can_clear_plate": caller_can("printers:clear_plate"),
+            }
+            self._result(*queue_update(item_id, payload, actor, read_all))
+            return True
+        if method == "DELETE":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            item_id = int(segs[0])
+            access = ownership("queue:delete_all", "queue:delete_own")
+            if access is None:
+                return True
+            caller, read_all = access
+            actor = {
+                "auth_enabled": bool(caller.get("auth_enabled")),
+                "via_api_key": bool(caller.get("via_api_key")),
+                "has_user": bool(caller.get("has_user")),
+                "user_id": int(caller.get("user_id") or 0),
+            }
+            self._result(*queue_delete(item_id, actor, read_all))
+            return True
+        if method == "POST":
+            if not segs:
+                res = self._authorize(("queue:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                caller = res["caller"]
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*queue_create(payload, build_actor(caller)))
+                return True
+            if segs == ["reorder"]:
+                res = self._authorize(("queue:update_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*queue_reorder(payload))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "cancel":
+                item_id = int(segs[0])
+                access = ownership("queue:update_all", "queue:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                actor = {
+                    "auth_enabled": bool(caller.get("auth_enabled")),
+                    "via_api_key": bool(caller.get("via_api_key")),
+                    "has_user": bool(caller.get("has_user")),
+                    "user_id": int(caller.get("user_id") or 0),
+                }
+                self._result(*queue_cancel(item_id, actor, read_all))
+                return True
+            self._error(404, "Not Found")
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def _external_links_request(self, path: str, method: str) -> bool:
         if not (path == "/api/v1/external-links" or path.startswith("/api/v1/external-links/")):
             return False
@@ -7663,6 +8719,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(path, "GET"):
             return
+        if self._queue_request(path, "GET", urlparse(self.path).query):
+            return
         if self._archives_request(path, "GET", urlparse(self.path).query):
             return
         if self._maintenance_request(path, "GET", urlparse(self.path).query):
@@ -7718,6 +8776,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(path, method):
             return
+        if self._queue_request(path, method, urlparse(self.path).query):
+            return
         if self._archives_request(path, method, urlparse(self.path).query):
             return
         if self._maintenance_request(path, method, urlparse(self.path).query):
@@ -7740,6 +8800,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(parsed.path, "DELETE"):
             return
+        if self._queue_request(parsed.path, "DELETE", parsed.query):
+            return
         if self._archives_request(parsed.path, "DELETE", parsed.query):
             return
         if self._maintenance_request(parsed.path, "DELETE", parsed.query):
@@ -7755,6 +8817,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._admin_request(parsed.path, "POST"):
             return
         if self._external_links_request(parsed.path, "POST"):
+            return
+        if self._queue_request(parsed.path, "POST", parsed.query):
             return
         if self._archives_request(parsed.path, "POST", parsed.query):
             return

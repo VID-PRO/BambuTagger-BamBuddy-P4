@@ -1,0 +1,131 @@
+# Phase 2c - Print queue (core)
+
+Subset of upstream `models/print_queue.py` + `schemas/print_queue.py` +
+`api/routes/print_queue.py`: queue items created from print archives, filtered listing,
+PATCH for pending items, cancel, delete, favorite-free reordering. Schema **v11** adds
+`print_queue` (25 tables total). Firmware: `components/bam_queue/bam_queue.cpp` + routes in
+`main/http_api.cpp`; simulator mirror + `tests/test_simulator_queue.py`.
+
+## Endpoints
+
+| Method | Path | Permission | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/queue` (and `/`) | `queue:read_all` or `queue:read_own` | Ordered `position, id`. `?printer_id=` (signed; `-1` = unassigned; otherwise pinned items plus unassigned model-targeted jobs whose `target_model` matches the printer's model or `?target_model=`), `?target_model=` (case-insensitive), `?status=` comma-separated (empty list -> `[]`). Own-only callers see rows with `created_by_id ==` their user id |
+| `POST` | `/api/v1/queue` (and `/`) | `queue:create` (+ archive ownership/reprint gates) | JSON body; returns the first created item (`200`). `quantity` 1..100 creates N rows at consecutive positions (clamped to 1 below 1, `422` above 100); `insert_at_top=true` / `insert_position` shifts pending rows |
+| `GET` | `/api/v1/queue/{id}` | `queue:read_all` / `queue:read_own` | Invisible rows answer `404 Queue item not found` (own-only mismatch or missing) |
+| `PATCH` | `/api/v1/queue/{id}` | `queue:update_all` / `queue:update_own` | Pending items only (`400 Can only update pending items`); own-only mismatch `403 You can only update your own queue items` |
+| `DELETE` | `/api/v1/queue/{id}` | `queue:delete_all` / `queue:delete_own` | Own-only mismatch `403 You can only delete your own queue items`; `status=printing` -> `400 Cannot delete item that is currently printing`; else deletes the row and returns `{"message": "Queue item deleted", "deleted": true}` |
+| `POST` | `/api/v1/queue/{id}/cancel` | `queue:update_all` / `queue:update_own` | Only pending items (`400 Cannot cancel item with status '<status>'`); own-only mismatch `403 You can only cancel your own queue items`; sets `status=cancelled`, `completed_at`; returns `{"message": "Queue item cancelled"}` |
+| `POST` | `/api/v1/queue/reorder` | `queue:update_all` | Body `{"items": [{"id": int, "position": int}, ...]}`; duplicate positions -> `422 Invalid request`; updates pending rows with the given ids (unknown ids ignored), returns `{"message": "Reordered N items"}` where N is the payload length |
+
+Upstream standard permission error texts are used (`Missing required permissions: ...` for
+`queue:create` / `queue:update_all` gates; `Missing permission: queue:<own> or queue:<all>`
+for ownership gates). Own-only mismatch on PATCH/DELETE/cancel is `403` (the row is looked up
+first, matching upstream); GET hides it as `404`.
+
+### Create body
+
+| Field | Rules |
+| --- | --- |
+| `archive_id` | required (unless `library_file_id` is sent, which answers `400 Library files are not supported yet`); missing/0 -> `400 Either archive_id or library_file_id must be provided`; soft-deleted or unknown -> `404 Archive not found` |
+| `printer_id` | optional int; must exist (`400 Printer not found`); `null` = unassigned |
+| `target_model` | optional string <= 50, normalized like upstream (`"Bambu Lab X1 Carbon"` / codes -> `X1C`, `"Bambu Lab ..."` prefix stripped); must match an active printer's `model` case-insensitively (`400 No active printers for model: <normalized>`) and is stored in that printer's spelling; mutually exclusive with `printer_id` (`400 Cannot specify both printer_id and target_model`) |
+| `target_location` | optional string <= 100 |
+| `scheduled_time` | optional ISO datetime (`YYYY-MM-DD[T ]HH:MM:SS[.frac][Z|+-HH:MM]`, offsets converted); stored/returned as `...Z`; `null` = ASAP |
+| `quantity` | int 1..100 (see above) |
+| `insert_at_top`, `insert_position` | pending rows with `position >= insert_position` shift by `quantity`; target clamped to `1..max_pending+1`; otherwise appended at `max_pending+1` |
+| `plate_id`, `ams_mapping`, `filament_overrides` | `plate_id` > 0 stored else `null`; `ams_mapping` list of ints (<= 128, `[]` -> `null`); `filament_overrides` list of <= 64 objects (validated `slot_id` >= 1 / string `type`,`color`) |
+| `manual_start`, `require_previous_success`, `auto_off_after`, `skip_filament_check`, `gcode_injection`, `confirm_outcome`, `clears_plate` | booleans; `manual_start` is forced to `true` when the caller holds neither `queue:start_unreviewed` nor `queue:update_all` (review gate) |
+| `bed_levelling`, `flow_cali`, `nozzle_offset_cali` | tri-state `auto` (default) / `on` / `off`; legacy coercion: bool -> on/off, int 0 -> off, 1 -> on, other int -> auto, strings `"true"/"1"` -> on, `"false"/"0"` -> off |
+| `vibration_cali` (default `true`), `layer_inspect`, `timelapse`, `use_ams` (default `true`) | booleans |
+| `preheat_override` | `inherit` (default) / `on` / `off`; `preheat_chamber_target_override` int 0..65 or `null` |
+| `label` | string, trimmed, blank -> `null`, max 100 |
+| `project_id`, `batch_id` | non-null -> `404 Project not found` / `404 Batch not found` (projects/batches out of scope) |
+
+Archive gates for queueing: the archive must be visible (caller holds `archives:read_all`, or
+owns it via `created_by_id ==` caller user id; API keys act as their owner for `created_by_id`)
+else `404 Archive not found`; the caller needs `archives:reprint_all` or (own archive and
+`archives:reprint_own`), else `403 Permission archives:reprint_own or archives:reprint_all
+required`. `clears_plate: true` requires `printers:clear_plate` (`403 Setting clears_plate
+requires printers:clear_plate`). Cross-model G-code gate: an archive whose `sliced_for_model`
+is incompatible with the printer model / target model (same normalized key or both in the
+X1/P1 family) answers `400 File was sliced for <sliced> and cannot be dispatched to <target>
+printers`.
+
+For model-targeted jobs `required_filament_types` is the sorted unique list of the archive's
+`filament_type` values plus override types (upstream parses the 3MF; the archive metadata is
+used here). `filament_overrides` are stored only when a printer or target model is set.
+`created_by_id` is the caller user id (JWT user, or API key owner; legacy ownerless API keys
+and auth-off uploads -> `null`).
+
+### PATCH body
+
+Absent fields stay unchanged. `null` clears nullable columns (`printer_id`, `target_model`,
+`target_location`, `scheduled_time`, `plate_id`, `ams_mapping`, `filament_overrides`, `label`,
+`preheat_chamber_target_override`); `null` is ignored for non-nullable columns (`position`,
+booleans, tri-states, `preheat_override`).
+
+Supported: `printer_id` (exists; G-code gate), `target_model` (normalized; active printer;
+G-code gate), `target_location`, `position`, `scheduled_time`, `manual_start`,
+`require_previous_success`, `auto_off_after`, `skip_filament_check`, `ams_mapping`,
+`filament_overrides`, `plate_id`, `bed_levelling`, `flow_cali`, `vibration_cali`,
+`layer_inspect`, `timelapse`, `use_ams`, `nozzle_offset_cali`, `confirm_outcome`,
+`clears_plate`, `preheat_override`, `preheat_chamber_target_override`, `label`,
+`gcode_injection`.
+
+Rules: mutual exclusion of printer and target model is evaluated on the effective values after
+the edit (`400`); setting `manual_start` from `true` to `false` requires review authority
+(`queue:update_all`, or the job is the caller's / ownerless and the caller holds
+`queue:start_unreviewed` or `queue:update_all`), else `403 This job waits for review: someone
+who can manage all queue jobs has to start it`; turning `clears_plate` on requires
+`printers:clear_plate`; moving a printer-pinned job to a model target clears `ams_mapping` and
+(unless sent explicitly) `skip_filament_check`. `position` is written as sent (no shift, like
+upstream PATCH).
+
+## Response shape (`PrintQueueItemResponse`-compatible subset)
+
+`id, printer_id, target_model, target_location, required_filament_types, filament_overrides,
+waiting_reason (null), gate_failed_models ([]), archive_id, library_file_id (null),
+cost_center_id/cost_center_name/estimated_cost (null), position, scheduled_time,
+require_previous_success, auto_off_after, manual_start, filament_short (false),
+skip_filament_check, ams_mapping, plate_id, bed_levelling, flow_cali, vibration_cali,
+layer_inspect, timelapse, use_ams, nozzle_offset_cali, confirm_outcome, clears_plate,
+preheat_override, preheat_chamber_target_override, preheat_note (null), label, status,
+started_at (null), completed_at, error_message (null), created_at, archive_name,
+archive_thumbnail, archive_deleted, library_file_name/library_file_thumbnail (null),
+printer_name, print_time_seconds, filament_used_grams, filament_type, filament_color,
+layer_height, nozzle_diameter, sliced_for_model, bed_type, archive_has_slicer_ams_mapping
+(false), slicer_ams_mapping (null), created_by_id, created_by_username, batch_id/batch_name
+(null), variants ([]), been_jumped, gcode_injection, cleanup_library_after_dispatch (false),
+nozzle_mapping/nozzle_rack_choice/color_substitutions (null)`.
+
+Queue timestamps (`scheduled_time`, `started_at`, `completed_at`, `created_at`) are serialized
+ISO-8601 UTC with a trailing `Z`. Archive-derived fields (`archive_name` = print name or
+filename, `archive_thumbnail`, `print_time_seconds`, `filament_*`, `layer_height`,
+`nozzle_diameter`, `sliced_for_model`, `bed_type`) are suppressed (`null`) and
+`archive_deleted=true` when the archive was soft-deleted while the queue row stays (upstream
+behavior for soft-deleted archives); hard-deleting an archive (`?purge_stats=true`) cascades
+to its queue rows via the `print_queue.archive_id` foreign key.
+
+## Deviations / deferred
+
+- **Dispatch/scheduler deferred**: `POST /queue/{id}/start`, `/start-now`, `/stop`,
+  `/printer/{id}/resume`, `/model/{model}/resume`; no MQTT/FTPS upload, no print start, no
+  status transitions beyond cancel, no `waiting_reason`/`filament_short` scheduler flags.
+- **Batches/variants/library files/todo/history**: batches (`POST /batches*`, `batch_id`
+  rejected as `404 Batch not found`), cross-model `variants`, `/queue/todo`, `/queue/history`
+  (+ clear), `/queue/duplicate`, `/queue/bulk`, library-file queue sources (`library_file_id`
+  -> `400 Library files are not supported yet`) and `cleanup_library_after_dispatch` are
+  deferred; `batch_*`, `variants`, `library_file_*`, `cost_center_*`, `estimated_cost` stay
+  `null`/empty.
+- **Review-required setting**: upstream gates `manual_start` per caller permissions
+  (`queue:start_unreviewed`/`queue:update_all`), no global setting; mirrored.
+- **No print defaults from settings**: absent print options default to `auto`/`true`/`false`
+  (upstream may take them from Settings -> Print Queue).
+- **No per-plate time re-extraction** on `plate_id` PATCH (cached archive time stays).
+- **No printer scope / filament scope enforcement**; API keys and owner checks work as above.
+- **Projects/cost centers/finance budgets** not implemented: `project_id` -> `404 Project not
+  found`, `cost_center_id`/`estimated_cost` accepted but stored `null`; `batch_id` -> `404
+  Batch not found`.
+- **No realtime queue events yet** (`queue_item_*` toasts/broadcasts stay for the WS event
+  slice, see `docs/REALTIME.md`).
