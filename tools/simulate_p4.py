@@ -28,6 +28,7 @@ import argparse
 import base64
 import calendar
 import csv
+import email
 import hashlib
 import hmac
 import io
@@ -40,6 +41,7 @@ import sqlite3
 import struct
 import threading
 import time
+import zipfile
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -394,8 +396,54 @@ CREATE TABLE IF NOT EXISTS external_link_badges (
   count INTEGER DEFAULT 0,
   updated_at DATETIME NOT NULL
 );
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '9')
-  ON CONFLICT(key) DO UPDATE SET value='9';
+-- Phase 2c: print archives (3MF uploads), schema_version -> '10'
+CREATE TABLE IF NOT EXISTS print_archives (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_id INTEGER REFERENCES printers (id) ON DELETE SET NULL,
+  project_id INTEGER,
+  library_file_id INTEGER,
+  cost_center_id INTEGER,
+  filename VARCHAR(255) NOT NULL,
+  file_path VARCHAR(500) NOT NULL,
+  file_size INTEGER NOT NULL DEFAULT 0,
+  content_hash VARCHAR(64),
+  thumbnail_path VARCHAR(500),
+  source_3mf_path VARCHAR(500),
+  f3d_path VARCHAR(500),
+  print_name VARCHAR(255),
+  print_time_seconds INTEGER,
+  filament_used_grams REAL,
+  filament_type VARCHAR(200),
+  filament_color VARCHAR(200),
+  layer_height REAL,
+  total_layers INTEGER,
+  nozzle_diameter REAL,
+  bed_temperature INTEGER,
+  bed_type VARCHAR(64),
+  nozzle_temperature INTEGER,
+  sliced_for_model VARCHAR(50),
+  status VARCHAR(20) DEFAULT 'completed',
+  started_at DATETIME,
+  completed_at DATETIME,
+  extra_data TEXT,
+  makerworld_url VARCHAR(500),
+  designer VARCHAR(255),
+  external_url VARCHAR(500),
+  is_favorite BOOLEAN DEFAULT 0,
+  tags TEXT,
+  notes TEXT,
+  cost REAL,
+  failure_reason VARCHAR(100),
+  quantity INTEGER DEFAULT 1,
+  user_verdict VARCHAR(10),
+  user_verdict_source VARCHAR(16),
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  deleted_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS ix_print_archives_printer_id ON print_archives (printer_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '10')
+  ON CONFLICT(key) DO UPDATE SET value='10';
 """
 
 STATE: dict[str, object] = {}
@@ -5212,6 +5260,591 @@ def maintenance_log_csv(printer_id: int | None = None) -> tuple[int, object, str
     return 200, buf.getvalue().encode("utf-8"), filename
 
 
+# ---- Phase 2c: print archives (mirrors components/bam_archives) ------------
+
+_ARCHIVE_COLUMNS = (
+    "id, printer_id, filename, file_path, file_size, content_hash, thumbnail_path, print_name, "
+    "print_time_seconds, filament_used_grams, filament_type, filament_color, layer_height, "
+    "nozzle_diameter, bed_type, sliced_for_model, status, extra_data, makerworld_url, designer, "
+    "external_url, is_favorite, tags, notes, cost, failure_reason, quantity, user_verdict, "
+    "user_verdict_source, created_by_id, created_at, deleted_at"
+)
+_ARCHIVE_MAX_UPLOAD = 16 * 1024 * 1024
+_ARCHIVE_STATUSES = ("completed", "failed", "aborted", "cancelled")
+_ARCHIVE_VERDICTS = ("good", "reject")
+_ARCHIVE_VERDICT_SOURCES = ("dialog", "printer_card", "api")
+
+
+def _archive_clean_text(raw: str) -> str:
+    out = "".join(ch for ch in raw if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    return out.strip(" \t")
+
+
+def _archive_clean_name(raw: str) -> str:
+    return _archive_clean_text(raw)[:255]
+
+
+def _archive_base_filename(filename: str) -> str:
+    base = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    base = "".join(ch for ch in base if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    base = base.lstrip(" .")[:200]
+    return base or "archive.3mf"
+
+
+def _archive_stem(filename: str) -> str:
+    if len(filename) > 4 and filename[-4:].lower() == ".3mf":
+        return filename[:-4]
+    return filename
+
+
+def _archive_json_number(value: object) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) else 0.0
+    if isinstance(value, str):
+        match = re.match(r"\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value)
+        if match:
+            try:
+                number = float(match.group(0))
+            except ValueError:
+                return 0.0
+            return number if math.isfinite(number) else 0.0
+        return 0.0
+    if isinstance(value, list) and value:
+        return _archive_json_number(value[0])
+    return 0.0
+
+
+def _archive_xml_attr(tag: str, name: str) -> str:
+    for prefix in (" ", "\t"):
+        needle = prefix + name + '="'
+        pos = tag.find(needle)
+        if pos >= 0:
+            pos += len(needle)
+            end = tag.find('"', pos)
+            return tag[pos:end] if end >= 0 else ""
+    return ""
+
+
+def _archive_xml_unescape(value: str) -> str:
+    for src, dst in (("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'")):
+        value = value.replace(src, dst)
+    return value
+
+
+def _archive_parse_slice_info(xml: str) -> dict:
+    out = {"print_time_seconds": 0, "has_time": False, "filament_used_grams": 0.0, "has_grams": False,
+           "filament_type": "", "filament_color": "", "bed_type": ""}
+    type_list: list[str] = []
+    color_list: list[str] = []
+    total_seconds = 0.0
+    total_grams = 0.0
+    any_time = False
+    any_grams = False
+    pos = 0
+    while True:
+        pos = xml.find("<plate", pos)
+        if pos < 0:
+            break
+        tag_end = xml.find(">", pos)
+        if tag_end < 0:
+            break
+        plate_end = xml.find("</plate>", tag_end)
+        if plate_end < 0:
+            plate_end = len(xml)
+        plate_weight = 0.0
+        has_weight = False
+        plate_filament_g = 0.0
+        m = tag_end
+        while True:
+            meta = xml.find("<metadata", m)
+            if meta < 0 or meta >= plate_end:
+                break
+            me = xml.find(">", meta)
+            if me < 0 or me > plate_end:
+                break
+            tag = xml[meta:me + 1]
+            key = _archive_xml_attr(tag, "key")
+            value = _archive_xml_unescape(_archive_xml_attr(tag, "value"))
+            if key == "prediction":
+                match = re.match(r"\s*([+-]?\d+)", value)
+                secs = int(match.group(1)) if match else 0
+                if secs > 0:
+                    total_seconds += secs
+                    any_time = True
+            elif key == "weight":
+                try:
+                    weight = float(value)
+                except ValueError:
+                    weight = None
+                if weight is not None and math.isfinite(weight) and weight >= 0:
+                    plate_weight = weight
+                    has_weight = True
+            elif key in ("bed_type", "curr_bed_type") and value:
+                if not out["bed_type"]:
+                    out["bed_type"] = value
+            m = me + 1
+        f = tag_end
+        while True:
+            fil = xml.find("<filament", f)
+            if fil < 0 or fil >= plate_end:
+                break
+            fe = xml.find(">", fil)
+            if fe < 0 or fe > plate_end:
+                break
+            tag = xml[fil:fe + 1]
+            ftype = _archive_xml_unescape(_archive_xml_attr(tag, "type"))
+            fcolor = _archive_xml_unescape(_archive_xml_attr(tag, "color"))
+            used_text = _archive_xml_attr(tag, "used_g")
+            try:
+                used = float(used_text) if used_text else 0.0
+            except ValueError:
+                used = 0.0
+            if math.isfinite(used) and used > 0:
+                plate_filament_g += used
+            if ftype and ftype not in type_list:
+                type_list.append(ftype)
+            if fcolor and fcolor not in color_list:
+                color_list.append(fcolor)
+            f = fe + 1
+        if has_weight:
+            total_grams += plate_weight
+            any_grams = True
+        elif plate_filament_g > 0:
+            total_grams += plate_filament_g
+            any_grams = True
+        pos = plate_end + 1
+    if any_time:
+        out["print_time_seconds"] = int(math.floor(total_seconds + 0.5))
+        out["has_time"] = out["print_time_seconds"] > 0
+    if any_grams:
+        out["filament_used_grams"] = math.floor(total_grams * 100.0 + 0.5) / 100.0
+        out["has_grams"] = True
+    out["filament_type"] = ",".join(type_list)
+    out["filament_color"] = ",".join(color_list)
+    return out
+
+
+def _archive_parse_project_settings(text: str, meta: dict) -> None:
+    try:
+        root = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return
+    if not isinstance(root, dict):
+        return
+    model = root.get("printer_model")
+    if isinstance(model, str) and model:
+        meta["sliced_for_model"] = model
+    title = root.get("title")
+    if isinstance(title, str) and title:
+        meta["print_name"] = _archive_clean_text(title)
+    layer = _archive_json_number(root.get("layer_height"))
+    if layer > 0:
+        meta["layer_height"] = layer
+        meta["has_layer"] = True
+    nozzle = _archive_json_number(root.get("nozzle_diameter"))
+    if nozzle > 0:
+        meta["nozzle_diameter"] = nozzle
+        meta["has_nozzle"] = True
+
+
+def _archive_parse_3mf(content: bytes) -> dict | None:
+    meta = {"print_name": "", "sliced_for_model": "", "filament_type": "", "filament_color": "",
+            "bed_type": "", "print_time_seconds": 0, "filament_used_grams": 0.0, "layer_height": 0.0,
+            "nozzle_diameter": 0.0, "has_time": False, "has_grams": False, "has_layer": False,
+            "has_nozzle": False, "thumbnail_png": None}
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content))
+        names = zf.namelist()
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return None
+    if not names:
+        return None
+
+    def read_entry(name: str, max_size: int) -> bytes | None:
+        try:
+            info = zf.getinfo(name)
+        except KeyError:
+            return None
+        if info.file_size <= 0 or info.file_size > max_size:
+            return None
+        try:
+            data = zf.read(info)
+        except Exception:
+            return None
+        return data if len(data) == info.file_size else None
+
+    raw = read_entry("Metadata/slice_info.config", 4 * 1024 * 1024)
+    if raw is not None:
+        meta.update(_archive_parse_slice_info(raw.decode("utf-8", errors="replace")))
+    raw = read_entry("Metadata/project_settings.config", 4 * 1024 * 1024)
+    if raw is not None:
+        _archive_parse_project_settings(raw.decode("utf-8", errors="replace"), meta)
+    thumb = read_entry("Metadata/plate_1.png", 2 * 1024 * 1024)
+    if thumb is None:
+        thumb = read_entry("Metadata/thumbnail.png", 2 * 1024 * 1024)
+    if thumb is not None and len(thumb) >= 8 and thumb[:4] == b"\x89PNG":
+        meta["thumbnail_png"] = thumb
+    try:
+        zf.close()
+    except Exception:
+        pass
+    return meta
+
+
+def _archive_to_json(row: sqlite3.Row) -> dict:
+    def nstr(key: str) -> str | None:
+        value = row[key]
+        return None if value is None else str(value)
+
+    extra: object = None
+    if row["extra_data"]:
+        try:
+            extra = json.loads(row["extra_data"])
+        except (json.JSONDecodeError, TypeError):
+            extra = None
+    return {
+        "id": int(row["id"]),
+        "printer_id": int(row["printer_id"]) if row["printer_id"] is not None else None,
+        "project_id": None, "project_name": None,
+        "filename": row["filename"], "file_path": row["file_path"], "file_size": int(row["file_size"]),
+        "content_hash": nstr("content_hash"),
+        "thumbnail_path": nstr("thumbnail_path"),
+        "timelapse_path": None, "source_3mf_path": None, "f3d_path": None,
+        "duplicates": None, "duplicate_count": 0, "duplicate_sequence": 0,
+        "original_archive_id": None, "object_count": None,
+        "print_name": nstr("print_name"),
+        "plate_id": None,
+        "print_time_seconds": int(row["print_time_seconds"]) if row["print_time_seconds"] is not None else None,
+        "actual_time_seconds": None, "time_accuracy": None, "time_estimate_seconds": None,
+        "filament_used_grams": float(row["filament_used_grams"]) if row["filament_used_grams"] is not None else None,
+        "filament_type": nstr("filament_type"), "filament_color": nstr("filament_color"),
+        "layer_height": float(row["layer_height"]) if row["layer_height"] is not None else None,
+        "total_layers": None,
+        "nozzle_diameter": float(row["nozzle_diameter"]) if row["nozzle_diameter"] is not None else None,
+        "bed_temperature": None,
+        "bed_type": nstr("bed_type"),
+        "nozzle_temperature": None,
+        "sliced_for_model": nstr("sliced_for_model"),
+        "status": row["status"] or "completed", "started_at": None, "completed_at": None,
+        "extra_data": extra,
+        "makerworld_url": nstr("makerworld_url"), "designer": nstr("designer"),
+        "external_url": nstr("external_url"),
+        "is_favorite": bool(row["is_favorite"]),
+        "tags": nstr("tags"), "notes": nstr("notes"),
+        "cost": float(row["cost"]) if row["cost"] is not None else None,
+        "photos": None,
+        "failure_reason": nstr("failure_reason"),
+        "quantity": int(row["quantity"]) if row["quantity"] is not None else 1,
+        "user_verdict": nstr("user_verdict"), "user_verdict_source": nstr("user_verdict_source"),
+        "user_verdict_at": None,
+        "confirm_requested": False, "clears_plate": False,
+        "run_id": None, "latest_run_id": None, "timelapse_count": 0,
+        "energy_kwh": None, "energy_cost": None, "wear_cost": None,
+        "created_at": _iso(row["created_at"]),
+        "created_by_id": int(row["created_by_id"]) if row["created_by_id"] is not None else None,
+        "created_by_username": None,
+        "run_count": 0, "last_run_at": None,
+        "total_filament_actual_grams": None, "successful_run_count": 0, "failed_run_count": 0,
+        "total_cost": None, "total_energy_kwh": None, "total_energy_cost": None, "total_wear_cost": None,
+    }
+
+
+def _archive_row(con: sqlite3.Connection, archive_id: int) -> sqlite3.Row | None:
+    row = con.execute(f"SELECT {_ARCHIVE_COLUMNS} FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+    if row is None or row["deleted_at"] is not None:
+        return None
+    return row
+
+
+def archives_list(has_printer: bool, printer_id: int | None, owner_user_id: int | None,
+                  limit: int, offset: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if limit < 1 or limit > 500 or offset < 0:
+        return 422, {"detail": "Invalid request"}
+    sql = f"SELECT {_ARCHIVE_COLUMNS} FROM print_archives WHERE deleted_at IS NULL"
+    args: list[object] = []
+    if has_printer:
+        sql += " AND printer_id = ?"
+        args.append(printer_id)
+    if owner_user_id:
+        sql += " AND created_by_id = ?"
+        args.append(owner_user_id)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    args.extend([limit, offset])
+    con = db_connect()
+    try:
+        rows = con.execute(sql, args).fetchall()
+        return 200, [_archive_to_json(r) for r in rows]
+    finally:
+        con.close()
+
+
+def archives_get(archive_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _archive_row(con, archive_id)
+        if row is None:
+            return 404, {"detail": "Archive not found"}
+        return 200, _archive_to_json(row)
+    finally:
+        con.close()
+
+
+def archives_create(content: bytes, filename: str, has_printer: bool, printer_id: int | None,
+                    prefer_filename: bool, created_by_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    base = _archive_base_filename(filename or "")
+    if len(base) < 4 or base[-4:].lower() != ".3mf":
+        return 400, {"detail": "File must be a .3mf file"}
+    meta = _archive_parse_3mf(content)
+    if meta is None:
+        return 400, {"detail": "Failed to archive file"}
+    if prefer_filename or not meta["print_name"]:
+        print_name = _archive_clean_name(_archive_stem(base))
+    else:
+        print_name = _archive_clean_name(meta["print_name"])
+    if not print_name:
+        print_name = "Untitled"
+    suffix = secrets.token_hex(8)
+    rel_file = f"archives/archive_{suffix}.3mf"
+    thumb = meta["thumbnail_png"]
+    rel_thumb = f"archives/archive_{suffix}.png" if thumb else None
+    new_id = 0
+    con = None
+    try:
+        storage = SIM_DATA
+        (storage / "archives").mkdir(parents=True, exist_ok=True)
+        (storage / rel_file).write_bytes(content)
+        if thumb:
+            (storage / rel_thumb).write_bytes(thumb)
+        content_hash = hashlib.sha256(content).hexdigest()
+        con = db_connect()
+        if has_printer:
+            if con.execute("SELECT 1 FROM printers WHERE id = ? LIMIT 1", (printer_id,)).fetchone() is None:
+                return 400, {"detail": "Printer not found"}
+        cur = con.execute(
+            "INSERT INTO print_archives (printer_id, filename, file_path, file_size, content_hash, "
+            "thumbnail_path, print_name, print_time_seconds, filament_used_grams, filament_type, "
+            "filament_color, layer_height, nozzle_diameter, bed_type, sliced_for_model, status, "
+            "is_favorite, quantity, created_by_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', 0, 1, ?)",
+            (printer_id if has_printer else None, base, rel_file, len(content), content_hash, rel_thumb,
+             print_name,
+             meta["print_time_seconds"] if meta["has_time"] else None,
+             meta["filament_used_grams"] if meta["has_grams"] else None,
+             meta["filament_type"] or None, meta["filament_color"] or None,
+             meta["layer_height"] if meta["has_layer"] else None,
+             meta["nozzle_diameter"] if meta["has_nozzle"] else None,
+             meta["bed_type"] or None, meta["sliced_for_model"] or None,
+             created_by_id if created_by_id else None))
+        con.commit()
+        new_id = int(cur.lastrowid)
+    except (OSError, sqlite3.Error):
+        return 500, {"detail": "Failed to archive file"}
+    finally:
+        if con is not None:
+            con.close()
+    return archives_get(new_id)
+
+
+def _archive_opt_str(payload: dict, key: str, max_len: int) -> tuple[bool, bool, str | None]:
+    if key not in payload:
+        return True, False, None
+    value = payload[key]
+    if value is None:
+        return True, True, None
+    if not isinstance(value, str) or len(value) > max_len:
+        return False, True, None
+    return True, True, value
+
+
+def _archive_opt_num(payload: dict, key: str, low: float, high: float) -> tuple[bool, bool, float | None]:
+    if key not in payload:
+        return True, False, None
+    value = payload[key]
+    if value is None:
+        return True, True, None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False, True, None
+    number = float(value)
+    if not math.isfinite(number) or number < low or number > high:
+        return False, True, None
+    return True, True, number
+
+
+def _archive_opt_int(payload: dict, key: str, low: int, high: int) -> tuple[bool, bool, int | None]:
+    if key not in payload:
+        return True, False, None
+    value = payload[key]
+    if value is None:
+        return True, True, None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False, True, None
+    if isinstance(value, float) and (not math.isfinite(value) or value != math.floor(value)):
+        return False, True, None
+    number = int(value)
+    if number < low or number > high:
+        return False, True, None
+    return True, True, number
+
+
+def archives_update(archive_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        row = _archive_row(con, archive_id)
+        if row is None:
+            return 404, {"detail": "Archive not found"}
+        data = dict(row)
+        checks_str = {"print_name": 4000, "tags": 100000, "notes": 100000, "failure_reason": 100,
+                      "external_url": 500, "status": 20, "user_verdict": 10, "user_verdict_source": 16}
+        parsed: dict[str, tuple[bool, bool, str | None]] = {}
+        for key, max_len in checks_str.items():
+            ok, present, value = _archive_opt_str(payload, key, max_len)
+            if not ok:
+                return 422, {"detail": "Invalid request"}
+            parsed[key] = (present, value is None, value)
+        cost_ok, cost_p, cost_v = _archive_opt_num(payload, "cost", 0.0, 1000000.0)
+        grams_ok, grams_p, grams_v = _archive_opt_num(payload, "filament_used_grams", 0.0, 100000.0)
+        qty_ok, qty_p, qty_v = _archive_opt_int(payload, "quantity", 0, 10000)
+        printer_ok, printer_p, printer_v = _archive_opt_int(payload, "printer_id", 1, 2147483647)
+        project_ok, _project_p, _project_v = _archive_opt_int(payload, "project_id", 1, 2147483647)
+        fav_p, fav_v = False, None
+        if "is_favorite" in payload and payload["is_favorite"] is not None:
+            if not isinstance(payload["is_favorite"], bool):
+                return 422, {"detail": "Invalid request"}
+            fav_p, fav_v = True, payload["is_favorite"]
+        if not (cost_ok and grams_ok and qty_ok and printer_ok and project_ok):
+            return 422, {"detail": "Invalid request"}
+        if parsed["status"][0] and not parsed["status"][1] and parsed["status"][2] not in _ARCHIVE_STATUSES:
+            return 422, {"detail": "Invalid request"}
+        if parsed["user_verdict"][0] and not parsed["user_verdict"][1] \
+                and parsed["user_verdict"][2] not in _ARCHIVE_VERDICTS:
+            return 422, {"detail": "Invalid request"}
+        if parsed["user_verdict_source"][0] and not parsed["user_verdict_source"][1] \
+                and parsed["user_verdict_source"][2] not in _ARCHIVE_VERDICT_SOURCES:
+            return 422, {"detail": "Invalid request"}
+        if parsed["print_name"][0]:
+            data["print_name"] = None if parsed["print_name"][1] else _archive_clean_name(parsed["print_name"][2] or "")
+        if parsed["tags"][0]:
+            data["tags"] = None if parsed["tags"][1] else parsed["tags"][2]
+        if parsed["notes"][0]:
+            data["notes"] = None if parsed["notes"][1] else parsed["notes"][2]
+        if parsed["failure_reason"][0]:
+            data["failure_reason"] = None if parsed["failure_reason"][1] else parsed["failure_reason"][2]
+        if parsed["external_url"][0]:
+            value = None if parsed["external_url"][1] else parsed["external_url"][2]
+            data["external_url"] = value if value else None
+        if parsed["status"][0] and not parsed["status"][1]:
+            data["status"] = parsed["status"][2]
+        if parsed["user_verdict"][0]:
+            data["user_verdict"] = None if parsed["user_verdict"][1] else parsed["user_verdict"][2]
+        if parsed["user_verdict_source"][0]:
+            data["user_verdict_source"] = None if parsed["user_verdict_source"][1] else parsed["user_verdict_source"][2]
+        if cost_p:
+            data["cost"] = None if cost_v is None else cost_v
+        if grams_p:
+            data["filament_used_grams"] = None if grams_v is None else grams_v
+        if qty_p and qty_v is not None:
+            data["quantity"] = qty_v
+        if fav_p:
+            data["is_favorite"] = 1 if fav_v else 0
+        if printer_p:
+            if printer_v is None:
+                data["printer_id"] = None
+            else:
+                if con.execute("SELECT 1 FROM printers WHERE id = ? LIMIT 1", (printer_v,)).fetchone() is None:
+                    return 400, {"detail": "Printer not found"}
+                data["printer_id"] = printer_v
+        con.execute(
+            "UPDATE print_archives SET printer_id = ?, print_name = ?, is_favorite = ?, tags = ?, notes = ?, "
+            "cost = ?, failure_reason = ?, quantity = ?, external_url = ?, status = ?, user_verdict = ?, "
+            "user_verdict_source = ?, filament_used_grams = ? WHERE id = ?",
+            (data["printer_id"], data["print_name"], data["is_favorite"], data["tags"], data["notes"],
+             data["cost"], data["failure_reason"], data["quantity"], data["external_url"], data["status"],
+             data["user_verdict"], data["user_verdict_source"], data["filament_used_grams"], archive_id))
+        con.commit()
+    finally:
+        con.close()
+    return archives_get(archive_id)
+
+
+def archives_favorite(archive_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _archive_row(con, archive_id)
+        if row is None:
+            return 404, {"detail": "Archive not found"}
+        con.execute("UPDATE print_archives SET is_favorite = ? WHERE id = ?",
+                    (0 if row["is_favorite"] else 1, archive_id))
+        con.commit()
+    finally:
+        con.close()
+    return archives_get(archive_id)
+
+
+def archives_delete(archive_id: int, purge_stats: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _archive_row(con, archive_id)
+        if row is None:
+            return 404, {"detail": "Archive not found"}
+        if purge_stats:
+            con.execute("DELETE FROM print_archives WHERE id = ?", (archive_id,))
+        else:
+            con.execute("UPDATE print_archives SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?", (archive_id,))
+        con.commit()
+        file_path, thumb_path = row["file_path"], row["thumbnail_path"]
+    finally:
+        con.close()
+    for rel in (file_path, thumb_path):
+        if rel:
+            try:
+                (SIM_DATA / rel).unlink()
+            except OSError:
+                pass
+    return 200, {"status": "deleted", "purged_from_stats": bool(purge_stats)}
+
+
+def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _archive_row(con, archive_id)
+        if row is None:
+            return 404, {"detail": "Archive not found"}
+        rel = row["thumbnail_path"] if thumbnail else row["file_path"]
+        filename = "thumbnail.png" if thumbnail else row["filename"]
+    finally:
+        con.close()
+    if not rel:
+        return 404, {"detail": "Thumbnail not found" if thumbnail else "File not found"}
+    try:
+        data = (SIM_DATA / rel).read_bytes()
+        mtime = int((SIM_DATA / rel).stat().st_mtime)
+    except OSError:
+        return 404, {"detail": "Thumbnail file not found" if thumbnail else "File not found"}
+    return 200, {
+        "bytes": data, "filename": filename, "mtime": mtime,
+        "content_type": "image/png" if thumbnail else "application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
+    }
+
+
 # ---- Phase 2c: external sidebar links (mirrors bam_domain.cpp) --------------
 
 _LINK_COLUMNS = "id, name, url, icon, custom_icon, open_in_new_tab, sort_order, created_at, updated_at"
@@ -6587,6 +7220,306 @@ class Handler(BaseHTTPRequestHandler):
         self._error(405, "Method Not Allowed")
         return True
 
+    def _archives_request(self, path: str, method: str, query: str = "") -> bool:
+        if not (path == "/api/v1/archives" or path.startswith("/api/v1/archives/")):
+            return False
+        segs: list[str] = [s for s in path.split("/") if s][3:] if path.startswith("/api/v1/archives/") else []
+        params: dict[str, str] = {}
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key:
+                params[unquote(key)] = unquote(value)
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def read_json_body():
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return None
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return None
+            return payload
+
+        def ownership(all_perm: str, own_perm: str):
+            first = self._authorize((all_perm,))
+            if first["allowed"]:
+                return first["caller"], True
+            if first["status"] != 403:
+                gate_failure(first)
+                return None
+            second = self._authorize((own_perm,))
+            if second["allowed"]:
+                return second["caller"], False
+            if second["status"] != 403:
+                gate_failure(second)
+                return None
+            self._error(403, f"Missing permission: {own_perm} or {all_perm}")
+            return None
+
+        def archive_user(caller: dict) -> int | None:
+            if caller["has_user"] and caller["via_jwt"] and caller["user_id"] > 0:
+                return int(caller["user_id"])
+            return None
+
+        def can_own(caller: dict, row: dict) -> bool:
+            uid = archive_user(caller)
+            return uid is not None and row.get("created_by_id") == uid
+
+        def visible_archive(archive_id: int, caller: dict, read_all: bool):
+            status, body = archives_get(archive_id)
+            if status != 200:
+                self._result(status, body)
+                return None
+            if not read_all and not can_own(caller, body):
+                self._error(404, "Archive not found")
+                return None
+            return body
+
+        def parse_bool_param(name: str, default: bool) -> bool | None:
+            raw = params.get(name)
+            if raw is None:
+                return default
+            lowered = raw.lower()
+            if lowered in ("true", "1", "yes", "on"):
+                return True
+            if lowered in ("false", "0", "no", "off"):
+                return False
+            return None
+
+        def send_binary(data: bytes, content_type: str, headers: dict[str, str]) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def bad_positive(value: str) -> bool:
+            return not (value.isdigit() and int(value) > 0)
+
+        if method == "GET":
+            if not segs:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                printer_id = None
+                if "printer_id" in params:
+                    if bad_positive(params["printer_id"]):
+                        self._error(422, "Invalid request")
+                        return True
+                    printer_id = int(params["printer_id"])
+                try:
+                    limit = int(params.get("limit", "50"))
+                    offset = int(params.get("offset", "0"))
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                if limit < 1 or limit > 500 or offset < 0:
+                    self._error(422, "Invalid request")
+                    return True
+                owner = None if read_all else archive_user(caller)
+                self._result(*archives_list(printer_id is not None, printer_id, owner, limit, offset))
+                return True
+            if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                body = visible_archive(archive_id, caller, read_all)
+                if body is not None:
+                    self._result(200, body)
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "download":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                inline = parse_bool_param("inline", False)
+                if inline is None:
+                    self._error(422, "Invalid request")
+                    return True
+                status, res = archives_read_file(archive_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found")
+                    return True
+                safe_name = "".join(ch for ch in res["filename"]
+                                    if ord(ch) >= 0x20 and ord(ch) != 0x7F and ch not in '"\\')
+                send_binary(res["bytes"], res["content_type"], {
+                    "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{safe_name}"',
+                    "Cache-Control": "no-store",
+                })
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "thumbnail":
+                archive_id = int(segs[0])
+                con = db_connect()
+                try:
+                    auth_on = _is_auth_enabled(con)
+                finally:
+                    con.close()
+                if not auth_on:
+                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                else:
+                    token = params.get("token", "")
+                    if token:
+                        username = verify_media_token(token)
+                        if not username:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        con = db_connect()
+                        try:
+                            user = _load_user(con, "username", username)
+                        finally:
+                            con.close()
+                        if user is None or not user["is_active"]:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        if _has_permission(user, "archives:read_all"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                        elif _has_permission(user, "archives:read_own"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                        else:
+                            self._error(403, "Missing permission: archives:read_own or archives:read_all")
+                            return True
+                    else:
+                        access = ownership("archives:read_all", "archives:read_own")
+                        if access is None:
+                            return True
+                        caller, read_all = access
+                body = visible_archive(archive_id, caller, read_all)
+                if body is None:
+                    return True
+                if body["thumbnail_path"] is None:
+                    self._error(404, "Thumbnail not found")
+                    return True
+                status, res = archives_read_file(archive_id, True)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "Thumbnail file not found")
+                    return True
+                send_binary(res["bytes"], "image/png", {
+                    "Cache-Control": "no-cache, must-revalidate",
+                    "ETag": f'"{res["mtime"]}"',
+                })
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "PATCH":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            archive_id = int(segs[0])
+            access = ownership("archives:update_all", "archives:update_own")
+            if access is None:
+                return True
+            caller, read_all = access
+            if visible_archive(archive_id, caller, read_all) is None:
+                return True
+            payload = read_json_body()
+            if payload is None:
+                return True
+            self._result(*archives_update(archive_id, payload))
+            return True
+        if method == "DELETE":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            archive_id = int(segs[0])
+            access = ownership("archives:delete_all", "archives:delete_own")
+            if access is None:
+                return True
+            caller, read_all = access
+            purge = parse_bool_param("purge_stats", False)
+            if purge is None:
+                self._error(422, "Invalid request")
+                return True
+            if not read_all:
+                status, body = archives_get(archive_id)
+                if status != 200:
+                    self._result(status, body)
+                    return True
+                if not can_own(caller, body):
+                    self._error(403, "You can only delete your own archives")
+                    return True
+            self._result(*archives_delete(archive_id, purge))
+            return True
+        if method == "POST":
+            if segs == ["upload"]:
+                res = self._authorize(("archives:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                caller = res["caller"]
+                printer_id = None
+                if "printer_id" in params:
+                    if bad_positive(params["printer_id"]):
+                        self._error(422, "Invalid request")
+                        return True
+                    printer_id = int(params["printer_id"])
+                prefer = parse_bool_param("prefer_filename_for_name", False)
+                if prefer is None:
+                    self._error(422, "Invalid request")
+                    return True
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                if length > _ARCHIVE_MAX_UPLOAD:
+                    self._error(413, "File too large")
+                    return True
+                raw = self.rfile.read(length)
+                content_type = self.headers.get("Content-Type", "")
+                upload = None
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " + content_type.encode("latin-1", "replace") + b"\r\n"
+                        b"MIME-Version: 1.0\r\n\r\n" + raw)
+                    if message.is_multipart():
+                        for part in message.get_payload():
+                            if part.get_param("name", header="content-disposition") == "file":
+                                upload = (part.get_filename(), part.get_payload(decode=True))
+                                break
+                except Exception:
+                    upload = None
+                if upload is None or upload[0] is None or upload[1] is None:
+                    self._error(400, "Invalid request body")
+                    return True
+                created_by = archive_user(caller)
+                self._result(*archives_create(upload[1], upload[0], printer_id is not None, printer_id,
+                                              bool(prefer), created_by))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "favorite":
+                archive_id = int(segs[0])
+                access = ownership("archives:update_all", "archives:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                self._result(*archives_favorite(archive_id))
+                return True
+            self._error(404, "Not Found")
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def _external_links_request(self, path: str, method: str) -> bool:
         if not (path == "/api/v1/external-links" or path.startswith("/api/v1/external-links/")):
             return False
@@ -6730,6 +7663,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(path, "GET"):
             return
+        if self._archives_request(path, "GET", urlparse(self.path).query):
+            return
         if self._maintenance_request(path, "GET", urlparse(self.path).query):
             return
         if self._domain_request(path, "GET", urlparse(self.path).query):
@@ -6783,6 +7718,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(path, method):
             return
+        if self._archives_request(path, method, urlparse(self.path).query):
+            return
         if self._maintenance_request(path, method, urlparse(self.path).query):
             return
         if self._domain_request(path, method, urlparse(self.path).query):
@@ -6803,6 +7740,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(parsed.path, "DELETE"):
             return
+        if self._archives_request(parsed.path, "DELETE", parsed.query):
+            return
         if self._maintenance_request(parsed.path, "DELETE", parsed.query):
             return
         if self._domain_request(parsed.path, "DELETE", parsed.query):
@@ -6816,6 +7755,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._admin_request(parsed.path, "POST"):
             return
         if self._external_links_request(parsed.path, "POST"):
+            return
+        if self._archives_request(parsed.path, "POST", parsed.query):
             return
         if self._maintenance_request(parsed.path, "POST", parsed.query):
             return

@@ -238,4 +238,27 @@ bool bam_auth_auth_enabled(void) {
   return is_auth_enabled_locked();
 }
 
+int bam_auth_media_token_access(const char *token, const char *all_perm, const char *own_perm,
+                                int64_t *user_id_out, bool *read_all_out) {
+  if (user_id_out != nullptr) *user_id_out = 0;
+  if (read_all_out != nullptr) *read_all_out = false;
+  if (!s_initialized || token == nullptr || token[0] == '\0' || all_perm == nullptr || own_perm == nullptr) return 401;
+  char username[128] = "";
+  if (!bam_auth_verify_media_token(token, username, sizeof(username)) || username[0] == '\0') return 401;
+  DbLock lock;
+  UserRow user;
+  if (!load_user_by_username_locked(username, user) || !user.is_active) return 401;
+  if (user.has_permission(all_perm)) {
+    if (user_id_out != nullptr) *user_id_out = user.id;
+    if (read_all_out != nullptr) *read_all_out = true;
+    return 0;
+  }
+  if (user.has_permission(own_perm)) {
+    if (user_id_out != nullptr) *user_id_out = user.id;
+    if (read_all_out != nullptr) *read_all_out = false;
+    return 0;
+  }
+  return 403;
+}
+
 }  // extern "C"

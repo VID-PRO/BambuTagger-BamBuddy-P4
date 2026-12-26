@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 
+#include "bam_archives.h"
 #include "bam_auth.h"
 #include "bam_domain.h"
 #include "bam_maintenance.h"
@@ -258,6 +259,8 @@ extern "C" void app_main(void) {
       ESP_LOGW(TAG, "Domain tables unavailable (printers/inventory disabled)");
     } else if (bam_maintenance_init() != ESP_OK) {
       ESP_LOGW(TAG, "Maintenance tables unavailable (maintenance tracking disabled)");
+    } else if (bam_archives_init(BAM_SD_DATA_DIR) != ESP_OK) {
+      ESP_LOGW(TAG, "Archive tables unavailable (print archives disabled)");
     }
   } else {
     ESP_LOGW(TAG, "Continuing without SD card; storage-dependent features are unavailable");

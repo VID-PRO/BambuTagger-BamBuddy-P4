@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <vector>
 
+#include "bam_archives.h"
 #include "bam_auth.h"
 #include "bam_auth_internal.h"
 #include "bam_domain.h"
@@ -50,6 +51,7 @@ esp_err_t send_json_obj(httpd_req_t *req, cJSON *root, int code = 200) {
     case 404: httpd_resp_set_status(req, "404 Not Found"); break;
     case 405: httpd_resp_set_status(req, "405 Method Not Allowed"); break;
     case 422: httpd_resp_set_status(req, "422 Unprocessable Entity"); break;
+    case 413: httpd_resp_set_status(req, "413 Payload Too Large"); break;
     case 429: httpd_resp_set_status(req, "429 Too Many Requests"); break;
     case 503: httpd_resp_set_status(req, "503 Service Unavailable"); break;
     default: httpd_resp_set_status(req, "500 Internal Server Error"); break;
@@ -1649,6 +1651,416 @@ esp_err_t external_links_reorder_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- /api/v1/archives (Phase 2c: 3MF print archives) -----------------------
+
+constexpr size_t kMaxArchiveUploadBytes = 16 * 1024 * 1024;
+
+struct ArchiveAccess {
+  bool read_all = true;
+  int64_t user_id = 0;
+};
+
+std::string archive_lower(std::string s) {
+  for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+// Ownership gate mirroring upstream require_ownership_permission(all, own):
+// *_all first (admin, auth-off, API keys carrying the mapped flag), then
+// *_own with per-row created_by_id ownership in the handler. Sends the
+// 401/403 response itself on failure.
+bool archive_ownership_gate(httpd_req_t *req, const char *all_perm, const char *own_perm, ArchiveAccess *out,
+                            esp_err_t *send_err) {
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  int status = 500;
+  bool www = false;
+  char detail[256] = "";
+  bam_auth_caller_t caller = {};
+  if (bam_auth_authorize(authorization.c_str(), api_key.c_str(), &all_perm, 1, false, false, &caller, &status, &www,
+                         detail, sizeof(detail))) {
+    *out = {true, caller.has_user ? caller.user_id : 0};
+    return true;
+  }
+  // Only a permission failure falls through to the own-permission check;
+  // authentication errors (401) and storage failures (503) are forwarded.
+  if (status != 403) {
+    *send_err = send_auth_failure(req, status, detail[0] != '\0' ? detail : "Forbidden", www);
+    return false;
+  }
+  status = 500;
+  www = false;
+  detail[0] = '\0';
+  bam_auth_caller_t own_caller = {};
+  if (bam_auth_authorize(authorization.c_str(), api_key.c_str(), &own_perm, 1, false, false, &own_caller, &status,
+                         &www, detail, sizeof(detail))) {
+    *out = {false, own_caller.has_user ? own_caller.user_id : 0};
+    return true;
+  }
+  if (status != 403) {
+    *send_err = send_auth_failure(req, status, detail[0] != '\0' ? detail : "Forbidden", www);
+    return false;
+  }
+  const std::string msg = std::string("Missing permission: ") + own_perm + " or " + all_perm;
+  *send_err = send_error_json(req, 403, msg.c_str());
+  return false;
+}
+
+bool archive_owned(const cJSON *archive, const ArchiveAccess &access) {
+  if (archive == nullptr) return false;
+  if (access.read_all) return true;
+  const cJSON *creator = cJSON_GetObjectItemCaseSensitive(archive, "created_by_id");
+  return access.user_id > 0 && cJSON_IsNumber(creator) &&
+         static_cast<int64_t>(creator->valuedouble) == access.user_id;
+}
+
+// Fetches an archive and enforces owner visibility. Returns nullptr after
+// sending the error (404 "Archive not found" for missing or invisible rows,
+// mirroring upstream _ensure_archive_visible which never leaks existence).
+cJSON *archive_get_visible(httpd_req_t *req, int64_t id, const ArchiveAccess &access, int *status_out,
+                           esp_err_t *send_err) {
+  int status = 500;
+  cJSON *obj = bam_archives_get_json(id, &status);
+  if (status != 200) {
+    *send_err = send_api_result(req, obj, status, false);
+    return nullptr;
+  }
+  if (!archive_owned(obj, access)) {
+    cJSON_Delete(obj);
+    *send_err = send_error_json(req, 404, "Archive not found");
+    return nullptr;
+  }
+  if (status_out != nullptr) *status_out = status;
+  return obj;
+}
+
+bool parse_bool_query_value(const std::string &v, bool *out) {
+  const std::string l = archive_lower(v);
+  if (l == "true" || l == "1" || l == "yes" || l == "on") {
+    *out = true;
+    return true;
+  }
+  if (l == "false" || l == "0" || l == "no" || l == "off") {
+    *out = false;
+    return true;
+  }
+  return false;
+}
+
+bool read_body_limit(httpd_req_t *req, size_t max_len, std::string &out) {
+  if (req->content_len <= 0 || static_cast<size_t>(req->content_len) > max_len) return false;
+  out.resize(static_cast<size_t>(req->content_len));
+  size_t received = 0;
+  while (received < out.size()) {
+    const int n = httpd_req_recv(req, &out[received], out.size() - received);
+    if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+    if (n <= 0) return false;
+    received += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+// Finds `key=value` (optionally quoted) among the semicolon-separated
+// parameters of a Content-Type / Content-Disposition header value.
+bool header_param(const std::string &header, const char *key, std::string &out) {
+  const std::string lower = archive_lower(header);
+  const std::string lk = archive_lower(key);
+  size_t pos = 0;
+  while (pos < lower.size()) {
+    const size_t eq = lower.find('=', pos);
+    if (eq == std::string::npos) return false;
+    size_t ks = eq;
+    while (ks > pos && lower[ks - 1] != ';' && lower[ks - 1] != ' ' && lower[ks - 1] != '\t') ks--;
+    const std::string found_key = lower.substr(ks, eq - ks);
+    size_t vs = eq + 1;
+    while (vs < header.size() && (header[vs] == ' ' || header[vs] == '\t')) vs++;
+    std::string value;
+    if (vs < header.size() && header[vs] == '"') {
+      const size_t ve = header.find('"', vs + 1);
+      if (ve == std::string::npos) return false;
+      value = header.substr(vs + 1, ve - vs - 1);
+      pos = ve + 1;
+    } else {
+      size_t ve = header.find(';', vs);
+      if (ve == std::string::npos) ve = header.size();
+      value = header.substr(vs, ve - vs);
+      while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
+      pos = ve + 1;
+    }
+    if (found_key == lk) {
+      out = value;
+      return true;
+    }
+  }
+  return false;
+}
+
+struct MultipartFile {
+  bool found = false;
+  std::string filename;
+  const char *data = nullptr;
+  size_t size = 0;
+};
+
+// Extracts the `file` part from a multipart/form-data body.
+bool parse_multipart_file(const std::string &content_type, const std::string &body, MultipartFile *out) {
+  std::string boundary;
+  if (!header_param(content_type, "boundary", boundary) || boundary.empty()) return false;
+  const std::string delim = "--" + boundary;
+  size_t pos = body.find(delim);
+  if (pos == std::string::npos) return false;
+  for (;;) {
+    size_t p = pos + delim.size();
+    if (p + 1 < body.size() && body[p] == '-' && body[p + 1] == '-') break;  // closing delimiter
+    if (p + 1 < body.size() && body[p] == '\r' && body[p + 1] == '\n') p += 2;
+    else if (p < body.size() && body[p] == '\n') p += 1;
+    else break;
+    const size_t hdr_end = body.find("\r\n\r\n", p);
+    if (hdr_end == std::string::npos) break;
+    const size_t data_start = hdr_end + 4;
+    const size_t next = body.find("\r\n" + delim, data_start);
+    if (next == std::string::npos) break;
+    const std::string headers = body.substr(p, hdr_end - p);
+    const std::string lower_headers = archive_lower(headers);
+    const size_t cd_pos = lower_headers.find("content-disposition:");
+    if (cd_pos != std::string::npos) {
+      size_t cd_end = headers.find("\r\n", cd_pos);
+      if (cd_end == std::string::npos) cd_end = headers.size();
+      const std::string disp = headers.substr(cd_pos, cd_end - cd_pos);
+      std::string name, filename;
+      if (header_param(disp, "name", name) && name == "file" && header_param(disp, "filename", filename)) {
+        out->found = true;
+        out->filename = filename;
+        out->data = body.data() + data_start;
+        out->size = next - data_start;
+        return true;
+      }
+    }
+    pos = next + 2;
+  }
+  return false;
+}
+
+// Thumbnail auth: auth-off allows anonymous; otherwise `?token=` is a media
+// token resolved to an active user's ownership access, and header callers
+// (JWT / API key) use the regular ownership gate.
+bool archive_thumbnail_access(httpd_req_t *req, ArchiveAccess *out, esp_err_t *send_err) {
+  if (!bam_auth_auth_enabled()) {
+    *out = {true, 0};
+    return true;
+  }
+  std::string token;
+  if (query_value(req, "token", token) && !token.empty()) {
+    int64_t uid = 0;
+    bool read_all = false;
+    const int rc = bam_auth_media_token_access(token.c_str(), "archives:read_all", "archives:read_own", &uid, &read_all);
+    if (rc == 0) {
+      *out = {read_all, uid};
+      return true;
+    }
+    if (rc == 401) {
+      *send_err = send_error_json(req, 401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token");
+      return false;
+    }
+    *send_err = send_error_json(req, 403, "Missing permission: archives:read_own or archives:read_all");
+    return false;
+  }
+  return archive_ownership_gate(req, "archives:read_all", "archives:read_own", out, send_err);
+}
+
+esp_err_t archives_list_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  ArchiveAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!archive_ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  std::string v;
+  if (query_value(req, "printer_id", v)) {
+    if (!parse_positive_id(v, &printer_id)) return send_error_json(req, 422, "Invalid request");
+    has_printer = true;
+  }
+  int limit = 50;
+  int offset = 0;
+  if (query_value(req, "limit", v)) {
+    int64_t parsed = 0;
+    if (!parse_positive_id(v, &parsed) || parsed > 500) return send_error_json(req, 422, "Invalid request");
+    limit = static_cast<int>(parsed);
+  }
+  if (query_value(req, "offset", v)) {
+    int64_t parsed = 0;
+    if (!parse_nonneg_id(v, &parsed) || parsed > 1000000000) return send_error_json(req, 422, "Invalid request");
+    offset = static_cast<int>(parsed);
+  }
+  int status = 500;
+  cJSON *resp = bam_archives_list_json(has_printer, printer_id, access.read_all ? 0 : access.user_id, limit, offset,
+                                       &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t archives_upload_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"archives:create"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  std::string v;
+  if (query_value(req, "printer_id", v)) {
+    if (!parse_positive_id(v, &printer_id)) return send_error_json(req, 422, "Invalid request");
+    has_printer = true;
+  }
+  bool prefer_filename = false;
+  if (query_value(req, "prefer_filename_for_name", v)) {
+    if (!parse_bool_query_value(v, &prefer_filename)) return send_error_json(req, 422, "Invalid request");
+  }
+  if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+  if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
+    return send_error_json(req, 413, "File too large");
+  }
+  std::string body;
+  if (!read_body_limit(req, kMaxArchiveUploadBytes, body)) return send_error_json(req, 400, "Invalid request body");
+  MultipartFile part;
+  if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part)) {
+    return send_error_json(req, 400, "Invalid request body");
+  }
+  int status = 500;
+  cJSON *resp = bam_archives_create_from_3mf_json(reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                                  part.filename.c_str(), has_printer, printer_id, prefer_filename,
+                                                  caller.has_user ? caller.user_id : 0, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t archives_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
+  int64_t id = 0;
+  if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
+    ArchiveAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = archive_get_visible(req, id, access, &status, &send_err);
+    if (resp == nullptr) return send_err;
+    return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "download") {
+    ArchiveAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    bool inline_disposition = false;
+    std::string v;
+    if (query_value(req, "inline", v) && !parse_bool_query_value(v, &inline_disposition)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    std::string bytes, filename, content_type;
+    int status = 500;
+    if (!bam_archives_read_file(id, false, &bytes, &filename, &content_type, nullptr, &status)) {
+      if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "File not found");
+    }
+    std::string safe_name;
+    for (unsigned char c : filename) {
+      if (c >= 0x20 && c != 0x7F && c != '"' && c != '\\') safe_name += static_cast<char>(c);
+    }
+    httpd_resp_set_type(req, content_type.c_str());
+    char disp[400];
+    snprintf(disp, sizeof(disp), "%s; filename=\"%s\"", inline_disposition ? "inline" : "attachment", safe_name.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "thumbnail") {
+    ArchiveAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    const cJSON *thumb = cJSON_GetObjectItemCaseSensitive(row, "thumbnail_path");
+    const bool has_thumb_path = cJSON_IsString(thumb) && thumb->valuestring != nullptr && thumb->valuestring[0] != '\0';
+    cJSON_Delete(row);
+    if (!has_thumb_path) return send_error_json(req, 404, "Thumbnail not found");
+    std::string bytes, filename, content_type;
+    int64_t mtime = 0;
+    int status = 500;
+    if (!bam_archives_read_file(id, true, &bytes, &filename, &content_type, &mtime, &status)) {
+      if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "Thumbnail file not found");
+    }
+    httpd_resp_set_type(req, content_type.c_str());
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, must-revalidate");
+    char etag[48];
+    snprintf(etag, sizeof(etag), "\"%lld\"", static_cast<long long>(mtime));
+    httpd_resp_set_hdr(req, "ETag", etag);
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
+  return send_error_json(req, 404, "Not Found");
+}
+
+esp_err_t archives_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  ArchiveAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!archive_ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+  cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+  if (row == nullptr) return send_err;
+  cJSON_Delete(row);
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_archives_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t archives_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  ArchiveAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!archive_ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
+  bool purge = false;
+  std::string v;
+  if (query_value(req, "purge_stats", v) && !parse_bool_query_value(v, &purge)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  if (!access.read_all) {
+    int st = 500;
+    cJSON *row = bam_archives_get_json(id, &st);
+    if (st != 200) return send_api_result(req, row, st, false);
+    const bool owned = archive_owned(row, access);
+    cJSON_Delete(row);
+    if (!owned) return send_error_json(req, 403, "You can only delete your own archives");
+  }
+  int status = 500;
+  cJSON *resp = bam_archives_delete_json(id, purge, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t archives_post_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
+  if (segs.size() == 1 && segs[0] == "upload") return archives_upload_handler(req);
+  int64_t id = 0;
+  if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "favorite")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  ArchiveAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!archive_ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+  cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+  if (row == nullptr) return send_err;
+  cJSON_Delete(row);
+  int status = 500;
+  cJSON *resp = bam_archives_favorite_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -1687,7 +2099,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.server_port = BAM_HTTP_PORT;
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 96;
+  cfg.max_uri_handlers = 160;  // 130+ routes incl. exact + wildcard aliases
   cfg.max_open_sockets = 10;  // HTTP + up to 8 realtime /api/v1/ws clients
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
@@ -1808,6 +2220,15 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_GET, external_links_get_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_PATCH, external_links_patch_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_DELETE, external_links_delete_handler);
+
+  // Phase-2c: print archives (3MF upload, list/get/patch/delete/favorite, download, thumbnail).
+  register_uri(s_httpd, "/api/v1/archives", HTTP_GET, archives_list_handler);
+  register_uri(s_httpd, "/api/v1/archives/", HTTP_GET, archives_list_handler);
+  register_uri(s_httpd, "/api/v1/archives/upload", HTTP_POST, archives_upload_handler);
+  register_uri(s_httpd, "/api/v1/archives/*", HTTP_POST, archives_post_handler);
+  register_uri(s_httpd, "/api/v1/archives/*", HTTP_GET, archives_get_handler);
+  register_uri(s_httpd, "/api/v1/archives/*", HTTP_PATCH, archives_patch_handler);
+  register_uri(s_httpd, "/api/v1/archives/*", HTTP_DELETE, archives_delete_handler);
 
   // Phase-1c admin API: API keys, users, groups (permission-gated).
   register_uri(s_httpd, "/api/v1/api-keys", HTTP_GET, api_keys_list_handler);

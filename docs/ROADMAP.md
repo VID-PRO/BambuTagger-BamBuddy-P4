@@ -121,12 +121,22 @@ loads from SD and talks to the ported API; core jobs survive network loss.
         intervals, 10 % warning window, due/warning counts, auto-created system rows), item
         patch/assign/remove, `perform` resets with history + audit log (actor identity), log
         paging/age cleanup/entry delete, summary, print-hours offset
-      - schema v9 (`maintenance_types`, `printer_maintenance`, `maintenance_history`,
-        `maintenance_log_entries`; 21 tables), simulator + `tests/test_simulator_maintenance.py`,
+      - schema v9 added (`maintenance_types`, `printer_maintenance`, `maintenance_history`,
+        `maintenance_log_entries`; schema is now v10 / 24 tables after archives), simulator + `tests/test_simulator_maintenance.py`,
         preview maintenance line; CSV exports (`/log/export`, `/printers/{id}/log/export`) and admin 2FA reset (`DELETE /auth/2fa/admin/{user_id}`) included; H3C model types deferred
 - [x] **Phase 2c: external sidebar links core** (`/api/v1/external-links` CRUD + `PUT /reorder`,
-      permissions `external_links:*`, schema v9 `external_links`/`external_link_badges` (23 tables),
+      permissions `external_links:*`, schema v9 `external_links`/`external_link_badges` (23 tables then),
       simulator + `tests/test_simulator_external_links.py`; badge reporting and custom icons deferred).
+- [x] **Phase 2c: print archives core** (`components/bam_archives/`, `/api/v1/archives/*`,
+      contract in `docs/ARCHIVES.md`): 3MF multipart upload with ZIP/XML/JSON metadata extraction
+      (`Metadata/slice_info.config`, `Metadata/project_settings.config`, PNG thumbnail
+      `Metadata/plate_1.png`/`thumbnail.png`), list/get/PATCH (null handling, ranges/enums),
+      soft delete + `?purge_stats=true`, favorite toggle, download (attachment/inline),
+      thumbnail via media token or header ownership with ETag; ownership gates
+      `archives:read|update|delete_all|own` (invisible rows 404), files in `archives/`, schema
+      v10 (`print_archives`, 24 tables), simulator + preview archive count +
+      `tests/test_simulator_archives.py`; plates/plate thumbnails/bulk/merge/search/stats/tags
+      endpoints and `archive_created`/`archive_updated` WS events deferred.
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
@@ -174,10 +184,10 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v9 / 23 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v10 / 24 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
-   domain CRUD (printers/spools/filaments/assignments/printer locations), SNTP sync and
-   clock-floor restore.
+   domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
+   thumbnail serving, SNTP sync and clock-floor restore.
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
    `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
    printer/spool inventory flow on the device.

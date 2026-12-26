@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v9, 21 tables, upstream-compatible; see
+Schema created on first open (schema v10, 24 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -202,9 +202,27 @@ CREATE TABLE IF NOT EXISTS maintenance_log_entries (
   performed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   history_id INTEGER REFERENCES maintenance_history (id) ON DELETE SET NULL
 );
+
+-- Phase 2c: print archives (3MF uploads), schema_version -> '10'
+CREATE TABLE IF NOT EXISTS print_archives (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_id INTEGER REFERENCES printers (id) ON DELETE SET NULL, project_id INTEGER, library_file_id INTEGER, cost_center_id INTEGER,
+  filename VARCHAR(255) NOT NULL, file_path VARCHAR(500) NOT NULL, file_size INTEGER NOT NULL DEFAULT 0,
+  content_hash VARCHAR(64), thumbnail_path VARCHAR(500), source_3mf_path VARCHAR(500), f3d_path VARCHAR(500),
+  print_name VARCHAR(255), print_time_seconds INTEGER, filament_used_grams REAL, filament_type VARCHAR(200),
+  filament_color VARCHAR(200), layer_height REAL, total_layers INTEGER, nozzle_diameter REAL,
+  bed_temperature INTEGER, bed_type VARCHAR(64), nozzle_temperature INTEGER, sliced_for_model VARCHAR(50),
+  status VARCHAR(20) DEFAULT 'completed', started_at DATETIME, completed_at DATETIME, extra_data TEXT,
+  makerworld_url VARCHAR(500), designer VARCHAR(255), external_url VARCHAR(500), is_favorite BOOLEAN DEFAULT 0,
+  tags TEXT, notes TEXT, cost REAL, failure_reason VARCHAR(100), quantity INTEGER DEFAULT 1,
+  user_verdict VARCHAR(10), user_verdict_source VARCHAR(16),
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS ix_print_archives_printer_id ON print_archives (printer_id);
 ```
 
-The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/queue/archive
+The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/queue/library/project
 relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `filaments` rows
 are standalone (no filament-preset links yet); `spool_assignment` holds one spool per
 `(printer_id, ams_id, tray_id)` slot; `printer_locations` only adds styled entries for the

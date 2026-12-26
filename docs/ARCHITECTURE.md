@@ -101,8 +101,10 @@ Consequences:
   `docs/DOMAIN.md` (domain event hook for realtime broadcasts: `docs/REALTIME.md`). Phase-2c
   maintenance tracking (`maintenance_types`, `printer_maintenance`, `maintenance_history`,
   `maintenance_log_entries`; schema v9) lives in `components/bam_maintenance/` - see
-  `docs/MAINTENANCE.md`. Remaining
-  domain models (archives, library, queue, maintenance, …), printer connectivity as MQTT/FTPS
+  `docs/MAINTENANCE.md`. Print archives (`print_archives`; schema v10, 24 tables) live in
+  `components/bam_archives/` (`bam_archives.cpp`, `bam_threemf.cpp` for 3MF ZIP/XML/JSON
+  metadata + PNG thumbnails; stored under `archives/`) - see `docs/ARCHIVES.md`. Remaining
+  domain models (library, queue, projects, …), printer connectivity as MQTT/FTPS
   client and live slot configuration follow in Phase 2c–4; the realtime WebSocket hub lives in
   `main/ws_hub.{h,cpp}`.
 - API endpoint inventory: `upstream/routes.json` is generated from upstream route files; each

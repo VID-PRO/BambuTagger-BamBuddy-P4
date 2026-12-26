@@ -283,7 +283,7 @@ Styled printer-location groups (#2962): the location name itself stays the free-
 - Inventory color catalog/suppliers/SKU settings, filament presets, K-profiles, usage history,
   spool export/import, bulk operations.
 - Queue/scheduler (including rewriting `print_queue.target_location` on location renames),
-  3MF archive ingestion/metadata, library, projects, notifications, statistics/finance,
+  library, projects, notifications, statistics/finance,
   WebSocket/SSE live updates.
 - Email OTP 2FA, password reset, OIDC/LDAP, SMTP, ws/media tokens, long-lived tokens and the
   admin "disable 2FA for user" route (see [AUTH.md](AUTH.md)).

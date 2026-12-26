@@ -76,7 +76,9 @@ the simulator calls the matching `ws_broadcast_*` helpers in the same places.
 Not yet emitted / not ported: `printer_status`, `print_start`, `print_complete`,
 `print_confirm_request`, `archive_created`, `archive_updated`, `library_files_changed`,
 `missing_spool_assignment`, queue toasts (`queue_item_*`), `spoolbuddy_*` — these depend on
-MQTT/FTPS telemetry, archives, queue or SpoolBuddy features from the remaining Phase-2c work.
+MQTT/FTPS telemetry, queue/library or SpoolBuddy features from the remaining Phase-2c work.
+Archive writes exist since the print-archives slice (`docs/ARCHIVES.md`) but do not emit
+`archive_created`/`archive_updated` yet.
 
 ## Deviations / deferred
 

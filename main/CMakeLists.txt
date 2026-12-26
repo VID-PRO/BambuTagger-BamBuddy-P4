@@ -6,6 +6,7 @@ idf_component_register(
         bam_auth
         bam_domain
         bam_maintenance
+        bam_archives
         esp_http_server
         esp_eth
         esp_netif

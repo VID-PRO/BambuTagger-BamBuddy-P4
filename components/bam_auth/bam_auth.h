@@ -86,6 +86,13 @@ bool bam_auth_verify_media_token(const char *token, char *username_out, size_t u
 bool bam_auth_ws_principal_may_connect(const char *username, int64_t api_key_id);
 // Whether auth is enabled; fail-closed (true) when auth storage is not ready.
 bool bam_auth_auth_enabled(void);
+// Media-token ownership gate (mirrors upstream require_media_token_ownership):
+// resolves a `?token=` media token to an active local user and reports whether
+// that user holds all_perm (read_all=true) or only own_perm (read_all=false,
+// user_id set). Returns 0 on success, 401 for an invalid/expired/API-key token
+// or missing/inactive user, 403 when the user holds neither permission.
+int bam_auth_media_token_access(const char *token, const char *all_perm, const char *own_perm,
+                                int64_t *user_id_out, bool *read_all_out);
 
 // ---- Phase-1c permission gate (mirrors upstream RequireAdminIfAuthEnabled /
 // RequirePermissionIfAuthEnabled / RequireAnyPermissionIfAuthEnabled) -------
