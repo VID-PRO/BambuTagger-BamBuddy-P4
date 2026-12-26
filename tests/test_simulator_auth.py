@@ -83,7 +83,13 @@ class JwtTests(SimAuthTestCase):
             sim.json.dumps({"sub": "evil", "exp": 1_800_003_600, "jti": "abc123", "iat": 1_800_000_000}).encode()
         )
         self.assertIsNone(sim.jwt_decode_verify(f"{header}.{forged_payload}.{signature}"))
-        self.assertIsNone(sim.jwt_decode_verify(f"{header}.{payload}.{signature[:-1]}A"))
+        # Flip the last base64url character (always to a different one: the last
+        # character of a 32-byte signature only carries 4 significant bits, so a
+        # fixed replacement char would occasionally leave the signature unchanged).
+        flipped = "A" if signature[-1] != "A" else "B"
+        tampered_signature = signature[:-1] + flipped
+        self.assertNotEqual(tampered_signature, signature)
+        self.assertIsNone(sim.jwt_decode_verify(f"{header}.{payload}.{tampered_signature}"))
         self.assertIsNone(sim.jwt_decode_verify(token, secret="other-secret"))
         # alg=none style header must be rejected even when correctly signed.
         none_header = sim._b64url_encode(b'{"alg":"none","typ":"JWT"}')
