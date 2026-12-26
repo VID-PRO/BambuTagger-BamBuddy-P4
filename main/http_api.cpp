@@ -381,6 +381,24 @@ esp_err_t auth_2fa_totp_regenerate_post_handler(httpd_req_t *req) {
   return send_auth_result(req, resp, status, www);
 }
 
+esp_err_t auth_2fa_admin_disable_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/auth/2fa/admin");
+  int64_t user_id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &user_id))) return send_error_json(req, 404, "Not Found");
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (req->content_len > 0) {
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+  }
+  int status = 500;
+  bool www = false;
+  const std::string auth = get_header(req, "Authorization");
+  cJSON *resp = bam_auth_2fa_admin_disable_json(auth.c_str(), user_id, doc, &status, &www);
+  if (doc != nullptr) cJSON_Delete(doc);
+  if (status == 200) bam_ws_close_all(4401);  // client list has no per-user ids yet: reconnect everyone
+  return send_auth_result(req, resp, status, www);
+}
+
 esp_err_t auth_2fa_verify_post_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   esp_err_t send_err = ESP_OK;
@@ -1360,6 +1378,22 @@ esp_err_t maintenance_overview_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+esp_err_t maintenance_log_export_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"maintenance:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  std::string csv, filename;
+  if (!bam_maintenance_log_export_csv(false, 0, &csv, &filename, &status)) {
+    return send_error_json(req, 500, "Failed to export maintenance log");
+  }
+  httpd_resp_set_type(req, "text/csv; charset=utf-8");
+  char disp[512];
+  snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"; filename*=UTF-8''%s", filename.c_str(), filename.c_str());
+  httpd_resp_set_hdr(req, "Content-Disposition", disp);
+  return httpd_resp_send(req, csv.data(), csv.size());
+}
+
 esp_err_t maintenance_summary_handler(httpd_req_t *req) {
   static const char *const perms[] = {"maintenance:read"};
   esp_err_t send_err = ESP_OK;
@@ -1380,6 +1414,17 @@ esp_err_t maintenance_printers_get_handler(httpd_req_t *req) {
   if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
   int status = 500;
   cJSON *resp = nullptr;
+  if (segs.size() == 4 && segs[2] == "log" && segs[3] == "export") {
+    std::string csv, filename;
+    if (!bam_maintenance_log_export_csv(true, printer_id, &csv, &filename, &status)) {
+      return send_error_json(req, status == 404 ? 404 : 500, status == 404 ? "Printer not found" : "Failed to export maintenance log");
+    }
+    httpd_resp_set_type(req, "text/csv; charset=utf-8");
+    char disp[512];
+    snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"; filename*=UTF-8''%s", filename.c_str(), filename.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    return httpd_resp_send(req, csv.data(), csv.size());
+  }
   if (segs.size() == 2) {
     resp = bam_maintenance_printer_overview_json(printer_id, &status);
   } else if (segs.size() == 3 && segs[2] == "log") {
@@ -1604,6 +1649,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/auth/2fa/totp/regenerate-backup-codes", HTTP_POST,
                auth_2fa_totp_regenerate_post_handler);
   register_uri(s_httpd, "/api/v1/auth/2fa/verify", HTTP_POST, auth_2fa_verify_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/admin/*", HTTP_DELETE, auth_2fa_admin_disable_handler);
 
   // Phase-2 domain APIs: printers + inventory locations/spools.
   register_uri(s_httpd, "/api/v1/printers", HTTP_GET, printers_list_handler);
@@ -1667,6 +1713,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/maintenance/types/*", HTTP_DELETE, maintenance_types_delete_handler);
   register_uri(s_httpd, "/api/v1/maintenance/overview", HTTP_GET, maintenance_overview_handler);
   register_uri(s_httpd, "/api/v1/maintenance/summary", HTTP_GET, maintenance_summary_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/log/export", HTTP_GET, maintenance_log_export_handler);
   register_uri(s_httpd, "/api/v1/maintenance/printers/*", HTTP_GET, maintenance_printers_get_handler);
   register_uri(s_httpd, "/api/v1/maintenance/printers/*", HTTP_POST, maintenance_printers_post_handler);
   register_uri(s_httpd, "/api/v1/maintenance/printers/*", HTTP_PATCH, maintenance_printers_patch_handler);

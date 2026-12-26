@@ -245,8 +245,17 @@ with `401 Could not validate credentials`).
   `otpauth_uri` is always returned as a fallback.
 - **Email OTP / OIDC / LDAP / WebAuthn** are not implemented; `email_otp_enabled` is always
   `false` and `/auth/2fa/verify` with `method=email` answers as above.
-- `/auth/2fa/admin/{user_id}` (admin reset with re-auth), `/auth/2fa/email/*`, `/auth/oidc/*`
-  are not ported.
+- `/auth/2fa/email/*`, `/auth/oidc/*` are not ported.
+- **Admin 2FA reset** (`DELETE /api/v1/auth/2fa/admin/{user_id}`) requires an admin JWT with
+  `users:update` (`403` otherwise; API keys are refused by the admin gate) and re-authenticates
+  the admin with their own local password in the optional JSON body (`401 Admin password
+  required` when missing/wrong; external accounts without a local password hash are exempt).
+  Auth disabled: no password/authorization needed. Unknown target → `404 User not found`.
+  Effect: deletes the target's `user_totp` row, bumps `password_changed_at` (invalidating their
+  JWTs), drops their ephemeral ws/media/pre-auth tokens, and closes realtime sockets. The
+  response reports `had_2fa` (TOTP enabled before the call). Deviation: because socket clients
+  do not track a user id yet, the firmware/simulator close all WS clients with 4401 instead of
+  only the target user's sockets.
 - `user_totp.secret` is stored as plain base32 (no `MFA_ENCRYPTION_KEY`; at-rest encryption is
   a future hardening item, see STORAGE.md). Backup codes are hashed like passwords.
 - The simulator runs `init_db()` with the same schema and identical TOTP/cookie logic

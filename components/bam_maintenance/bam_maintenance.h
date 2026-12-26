@@ -45,3 +45,13 @@ cJSON *bam_maintenance_printer_hours_set_json(int64_t printer_id, double total_h
 #ifdef __cplusplus
 }
 #endif
+
+#ifdef __cplusplus
+#include <string>
+extern "C" {
+// CSV export of the maintenance log (BOM + CRLF, spreadsheet-safe text,
+// newest first); returns false on storage error / unknown printer (404).
+bool bam_maintenance_log_export_csv(bool has_printer, int64_t printer_id, std::string *csv, std::string *filename,
+                                    int *status);
+}
+#endif

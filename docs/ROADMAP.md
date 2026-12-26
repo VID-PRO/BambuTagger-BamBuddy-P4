@@ -69,8 +69,7 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
       - simulator + `tests/test_simulator_tokens.py`, QR/PNG checks in
         `tests/test_simulator_twofa.py`; host-verified C++ QR matrix/pixels against python-qrcode
 - [ ] Auth/identity follow-ups (Phase 1e rest): email OTP 2FA, forgot/reset password, SMTP,
-      LDAP/OIDC, long-lived tokens, advanced-auth mode, `/auth/2fa/admin/{user_id}`,
-      `user_totp.secret` encryption at rest.
+      LDAP/OIDC, long-lived tokens, advanced-auth mode, `user_totp.secret` encryption at rest.
 - [ ] More `/api/v1/*` routes/models from `upstream/routes.json` and an API conformance
       harness against upstream fixtures (simulator covers health/settings/auth/admin APIs).
 - [ ] Native host-side C++ tests for storage/auth logic (current host tests cover the Python
@@ -124,7 +123,7 @@ loads from SD and talks to the ported API; core jobs survive network loss.
         paging/age cleanup/entry delete, summary, print-hours offset
       - schema v8 (`maintenance_types`, `printer_maintenance`, `maintenance_history`,
         `maintenance_log_entries`; 21 tables), simulator + `tests/test_simulator_maintenance.py`,
-        preview maintenance line; CSV exports / H3C model types deferred
+        preview maintenance line; CSV exports (`/log/export`, `/printers/{id}/log/export`) and admin 2FA reset (`DELETE /auth/2fa/admin/{user_id}`) included; H3C model types deferred
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,

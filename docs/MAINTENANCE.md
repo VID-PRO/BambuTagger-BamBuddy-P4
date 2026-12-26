@@ -74,14 +74,16 @@ API-key scopes: `maintenance:read` → `can_read_status`; `maintenance:create/up
   printer (`404 Printer not found`); fleet-wide covers all entries. `older_than_days` is a
   required query parameter validated to 1..36500 (`422 Invalid request`).
 - Timestamps in JSON are ISO with `T` (UTC, no `Z` suffix), matching the other domain routes.
+- **CSV exports:** UTF-8 BOM + `\r\n`, header `Performed at (UTC),Printer,Task,Performed by,Print hours,Comment`,
+  newest first; ISO timestamps with `Z`; hours rounded to one decimal; cells starting with a
+  formula character (`=` `+` `-` `@` after leading spaces, or tab/CR/LF) get a leading apostrophe
+  (`_spreadsheet_text`); fields containing `,`/`"`/newlines are quoted with doubled quotes.
 
 ## Deviations / deferred
 
 - **Model-specific defaults omitted:** upstream seeds H3C/AMS 3H model types and filters
   rod-type-specific system tasks per printer model; this port seeds only the 9 universal
   default types and applies all system types to every printer.
-- **No CSV exports:** `GET /maintenance/printers/{id}/log/export` and `GET /maintenance/log/export`
-  are not ported yet.
 - No maintenance-due notifications / MQTT relay publish on perform (notification/MQTT services
   are later phases); no printer-scope filtering (all printers visible, as in the other Phase-2
   routes).

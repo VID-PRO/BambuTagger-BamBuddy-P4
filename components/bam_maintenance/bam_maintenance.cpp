@@ -1348,6 +1348,66 @@ cJSON *bam_maintenance_summary_json(int *status) {
   return o;
 }
 
+static std::string csv_cell(const std::string &value) {
+  bool needs_quotes = false;
+  for (char c : value) {
+    if (c == ',' || c == '"' || c == '\r' || c == '\n') needs_quotes = true;
+  }
+  if (!needs_quotes) return value;
+  std::string out = "\"";
+  for (char c : value) {
+    if (c == '"') out += '"';
+    out += c;
+  }
+  out += '"';
+  return out;
+}
+
+// Mirrors ExportService._spreadsheet_text (leading formula characters are
+// prefixed with an apostrophe so spreadsheets keep them as text).
+static std::string spreadsheet_text(const std::string &value) {
+  if (value.empty()) return value;
+  const char first = value[0];
+  if (first == '\t' || first == '\r' || first == '\n') return "'" + value;
+  size_t i = 0;
+  while (i < value.size() && (value[i] == ' ' || value[i] == '\t')) i++;
+  if (i < value.size() && (value[i] == '=' || value[i] == '+' || value[i] == '-' || value[i] == '@')) {
+    return "'" + value;
+  }
+  return value;
+}
+
+static std::string export_iso_utc(const std::string &sqlite_dt) {
+  return sqlite_dt.empty() ? "" : to_iso_datetime(sqlite_dt) + "Z";
+}
+
+static std::string export_slug(const std::string &label) {
+  std::string out;
+  bool last_underscore = false;
+  for (unsigned char c : label) {
+    const bool keep = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-';
+    if (keep) {
+      out += static_cast<char>(c);
+      last_underscore = false;
+    } else if (!last_underscore) {
+      out += '_';
+      last_underscore = true;
+    }
+  }
+  while (!out.empty() && out.front() == '_') out.erase(out.begin());
+  while (!out.empty() && out.back() == '_') out.pop_back();
+  return out.empty() ? "printer" : out;
+}
+
+static std::string export_timestamp() {
+  time_t t = static_cast<time_t>(now_utc());
+  struct tm tmv = {};
+  gmtime_r(&t, &tmv);
+  char buf[24];
+  strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tmv);
+  return buf;
+}
+
 cJSON *bam_maintenance_printer_hours_set_json(int64_t printer_id, double total_hours, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
@@ -1383,3 +1443,55 @@ cJSON *bam_maintenance_printer_hours_set_json(int64_t printer_id, double total_h
 }
 
 }  // extern "C"
+
+bool bam_maintenance_log_export_csv(bool has_printer, int64_t printer_id, std::string *csv, std::string *filename,
+                                    int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  if (csv == nullptr || filename == nullptr) {
+    if (status != nullptr) *status = 422;
+    return false;
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  std::string scope_label = "all";
+  if (has_printer) {
+    MaintPrinter printer;
+    if (!load_maint_printer_locked(printer_id, printer)) {
+      if (status != nullptr) *status = 404;
+      return false;
+    }
+    scope_label = printer.name;
+  }
+  std::string out = "\xEF\xBB\xBF";
+  out += "Performed at (UTC),Printer,Task,Performed by,Print hours,Comment\r\n";
+  const std::string sql = std::string("SELECT performed_at, printer_name, maintenance_type_name, performed_by_username, "
+                                      "hours_at_maintenance, notes FROM maintenance_log_entries ") +
+                          (has_printer ? "WHERE printer_id = ?1 " : "") + "ORDER BY performed_at DESC, id DESC;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return false;
+  if (has_printer) sqlite3_bind_int64(st, 1, printer_id);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    char hours[32];
+    snprintf(hours, sizeof(hours), "%.1f", sqlite3_column_double(st, 4));
+    const std::string performed = export_iso_utc(col_str(st, 0));
+    const std::string printer_name = spreadsheet_text(col_str(st, 1));
+    const std::string type_name = spreadsheet_text(col_str(st, 2));
+    const std::string actor = col_has(st, 3) ? spreadsheet_text(col_str(st, 3)) : "";
+    const std::string notes = col_has(st, 5) ? spreadsheet_text(col_str(st, 5)) : "";
+    out += csv_cell(performed) + "," + csv_cell(printer_name) + "," + csv_cell(type_name) + "," + csv_cell(actor) +
+           "," + hours + "," + csv_cell(notes) + "\r\n";
+  }
+  sqlite3_finalize(st);
+  *csv = std::move(out);
+  *filename = "maintenance_log_" + export_slug(scope_label) + "_" + export_timestamp() + ".csv";
+  if (status != nullptr) *status = 200;
+  return true;
+}

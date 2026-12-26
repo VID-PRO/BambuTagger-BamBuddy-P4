@@ -321,6 +321,73 @@ cJSON *bam_auth_2fa_status_json(const char *authorization, int *status, bool *ww
   return obj;
 }
 
+cJSON *bam_auth_2fa_admin_disable_json(const char *authorization, int64_t user_id, const cJSON *body, int *status,
+                                       bool *www_auth) {
+  if (status != nullptr) *status = 500;
+  if (www_auth != nullptr) *www_auth = false;
+  if (!s_initialized) return error_body(503, kStorageNotReadyDetail, status, www_auth, false);
+  static const char *const perms[] = {"users:update"};
+  bam_auth_caller_t caller = {};
+  int auth_status = 500;
+  bool auth_www = false;
+  char detail[256] = "";
+  if (!bam_auth_authorize(authorization, nullptr, perms, 1, false, true, &caller, &auth_status, &auth_www, detail,
+                          sizeof(detail))) {
+    return error_body(auth_status, detail[0] != '\0' ? detail : "Forbidden", status, www_auth, auth_www);
+  }
+  if (body != nullptr && !cJSON_IsObject(body)) return error_body(422, "Invalid request", status, www_auth, false);
+  std::string admin_password;
+  const cJSON *pw_j = body != nullptr ? cJSON_GetObjectItemCaseSensitive(body, "admin_password") : nullptr;
+  if (pw_j != nullptr && !cJSON_IsNull(pw_j)) {
+    if (!cJSON_IsString(pw_j) || pw_j->valuestring == nullptr) {
+      return error_body(422, "Invalid request", status, www_auth, false);
+    }
+    admin_password = pw_j->valuestring;
+  }
+  bool had_2fa = false;
+  {
+    DbLock lock;
+    if (caller.auth_enabled) {
+      UserRow admin;
+      if (load_user_by_id_locked(caller.user_id, admin) && admin.has_password_hash && !admin.password_hash.empty()) {
+        if (admin_password.empty() || !password_hash_verify(admin_password, admin.password_hash)) {
+          return error_body(401, "Admin password required", status, www_auth, false);
+        }
+      }
+    }
+    UserRow target;
+    if (!load_user_by_id_locked(user_id, target)) {
+      return error_body(404, "User not found", status, www_auth, false);
+    }
+    TotpRow totp;
+    load_totp_locked(user_id, totp);
+    had_2fa = totp.exists && totp.enabled;
+    sqlite3 *db = bam_storage_db();
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "DELETE FROM user_totp WHERE user_id = ?1;", -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, user_id);
+      sqlite3_step(st);
+      sqlite3_finalize(st);
+    }
+    if (sqlite3_prepare_v2(db,
+                           "UPDATE users SET password_changed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
+                           "WHERE id = ?1;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, user_id);
+      sqlite3_step(st);
+      sqlite3_finalize(st);
+    }
+    drop_pending_tokens_locked(target.username);
+  }
+  cJSON *obj = cJSON_CreateObject();
+  if (obj != nullptr) {
+    cJSON_AddStringToObject(obj, "message", "2FA disabled for user");
+    cJSON_AddBoolToObject(obj, "had_2fa", had_2fa);
+  }
+  if (obj != nullptr && status != nullptr) *status = 200;
+  return obj;
+}
+
 cJSON *bam_auth_2fa_totp_setup_json(const char *authorization, const cJSON *body, int *status, bool *www_auth) {
   if (status != nullptr) *status = 500;
   if (www_auth != nullptr) *www_auth = false;

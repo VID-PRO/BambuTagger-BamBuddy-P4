@@ -27,8 +27,10 @@ from __future__ import annotations
 import argparse
 import base64
 import calendar
+import csv
 import hashlib
 import hmac
+import io
 import json
 import math
 import re
@@ -2956,6 +2958,42 @@ def auth_2fa_verify(payload: object, challenge: str | None = None) -> tuple[int,
         con.close()
 
 
+def auth_2fa_admin_disable(authorization: str | None, user_id: int, payload: object) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    res = authorize(authorization, None, ("users:update",), require_admin=True)
+    if not res["allowed"]:
+        return res["status"], {"detail": res["detail"]}, bool(res.get("www"))
+    caller = res["caller"]
+    if payload is not None and not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}, False
+    admin_password = payload.get("admin_password") if isinstance(payload, dict) else None
+    if admin_password is not None and not isinstance(admin_password, str):
+        return 422, {"detail": "Invalid request"}, False
+    con = db_connect()
+    try:
+        if caller.get("auth_enabled"):
+            admin = con.execute("SELECT password_hash FROM users WHERE id = ?", (int(caller["user_id"]),)).fetchone()
+            if admin is not None and admin["password_hash"]:
+                if not admin_password or not password_hash_verify(admin_password, admin["password_hash"]):
+                    return 401, {"detail": "Admin password required"}, False
+        target = con.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+        if target is None:
+            return 404, {"detail": "User not found"}, False
+        had_2fa = con.execute("SELECT 1 FROM user_totp WHERE user_id = ? AND is_enabled = 1",
+                              (user_id,)).fetchone() is not None
+        con.execute("DELETE FROM user_totp WHERE user_id = ?", (user_id,))
+        con.execute(
+            "UPDATE users SET password_changed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (user_id,))
+        _drop_pending_tokens(con, target["username"])
+        con.commit()
+    finally:
+        con.close()
+    ws_close_all(4401)  # no per-user socket list yet: everyone reconnects
+    return 200, {"message": "2FA disabled for user", "had_2fa": had_2fa}, False
+
+
 # ---- Phase-1e: opaque websocket/media tokens (mirrors bam_auth_tokens.cpp) --
 
 WS_TOKEN_TTL_SECONDS = 60 * 60
@@ -5115,6 +5153,48 @@ def maintenance_printer_set_hours(printer_id: int, total_hours: float) -> tuple[
         con.close()
 
 
+def _maint_csv_safe(value: object) -> object:
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in "\t\r\n" or value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+def maintenance_log_csv(printer_id: int | None = None) -> tuple[int, object, str | None]:
+    """Returns (status, bytes_or_error_dict, filename); Excel-friendly UTF-8 BOM CSV."""
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, None
+    con = db_connect()
+    try:
+        scope_label = "all"
+        where, params = "", ()
+        if printer_id is not None:
+            printer = _maint_load_printer(con, printer_id)
+            if printer is None:
+                return 404, {"detail": "Printer not found"}, None
+            scope_label = printer["name"]
+            where, params = "WHERE printer_id = ? ", (printer_id,)
+        rows = con.execute(
+            f"SELECT performed_at, printer_name, maintenance_type_name, performed_by_username, hours_at_maintenance, "
+            f"notes FROM maintenance_log_entries {where}ORDER BY performed_at DESC, id DESC", params).fetchall()
+    finally:
+        con.close()
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    writer = csv.writer(buf)
+    writer.writerow(["Performed at (UTC)", "Printer", "Task", "Performed by", "Print hours", "Comment"])
+    for r in rows:
+        writer.writerow([
+            (_iso(r["performed_at"]) or "") + "Z", _maint_csv_safe(r["printer_name"]),
+            _maint_csv_safe(r["maintenance_type_name"]), _maint_csv_safe(r["performed_by_username"] or ""),
+            round(float(r["hours_at_maintenance"] or 0.0), 1), _maint_csv_safe(r["notes"] or ""),
+        ])
+    slug = re.sub(r"[^\w-]+", "_", scope_label, flags=re.UNICODE).strip("_") or "printer"
+    filename = f"maintenance_log_{slug}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+    return 200, buf.getvalue().encode("utf-8"), filename
+
+
 # ---- settings subset (mirrors components/bam_storage/bam_storage.cpp) ------
 
 
@@ -5563,6 +5643,23 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if path == "/api/v1/auth/2fa/status":
                 status, body, www = auth_2fa_status(auth)
+                self._json(status, body, www)
+                return True
+        if self.command == "DELETE":
+            segs = [s for s in path.split("/") if s]
+            if len(segs) == 6 and segs[:4] == ["api", "v1", "auth", "2fa"] and segs[4] == "admin" \
+                    and segs[5].isdigit():
+                payload: object = {}
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length > 0:
+                    payload, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                status, body, www = auth_2fa_admin_disable(auth, int(segs[5]), payload)
                 self._json(status, body, www)
                 return True
         if self.command == "POST":
@@ -6185,7 +6282,29 @@ class Handler(BaseHTTPRequestHandler):
                 return {}, None
             return self._read_json()
 
+        def send_csv(out):
+            status, data, filename = out
+            if status != 200:
+                self._result(status, data)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition",
+                             f"attachment; filename=\"{filename}\"; filename*=UTF-8''{quote(filename)}")
+            self.end_headers()
+            self.wfile.write(data)
+
         if method == "GET":
+            if segs == ["log", "export"]:
+                if gate("maintenance:read") is None: return True
+                send_csv(maintenance_log_csv())
+                return True
+            if len(segs) == 4 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "log" \
+                    and segs[3] == "export":
+                if gate("maintenance:read") is None: return True
+                send_csv(maintenance_log_csv(pos(segs[1])))
+                return True
             if segs == ["types"]:
                 if gate("maintenance:read") is None: return True
                 self._result(*maintenance_types_list())
@@ -6468,6 +6587,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        if self._auth_endpoint(parsed.path):
+            return
         if self._admin_request(parsed.path, "DELETE"):
             return
         if self._maintenance_request(parsed.path, "DELETE", parsed.query):

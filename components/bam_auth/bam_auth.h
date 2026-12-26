@@ -66,6 +66,13 @@ cJSON *bam_auth_logout_json(const char *authorization, int *status);
 // POST /api/v1/auth/disable (admin JWT required)
 cJSON *bam_auth_disable_json(const char *authorization, int *status, bool *www_auth);
 
+// DELETE /api/v1/auth/2fa/admin/{user_id}: body optional {"admin_password": "..."}.
+// Admin JWT (users:update + admin role); re-auth with the admin's own local
+// password when one exists; deletes the target's TOTP record, bumps
+// password_changed_at and drops the target's ephemeral tokens.
+cJSON *bam_auth_2fa_admin_disable_json(const char *authorization, int64_t user_id, const cJSON *body, int *status,
+                                       bool *www_auth);
+
 // ---- Phase 1e: opaque websocket/media tokens (POST /api/v1/auth/ws-token,
 // /auth/media-token). Tokens live in auth_ephemeral_tokens for 60 minutes and
 // are reusable; verification helpers are for the Phase-2c WS/media routes. ----

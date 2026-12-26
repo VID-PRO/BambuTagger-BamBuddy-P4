@@ -528,6 +528,61 @@ class MaintenanceHttpTests(MaintenanceTestCase):
         self.assertEqual(self.http("GET", "/api/v1/maintenance/types", token="bearer nope")[0], 401)
         self.assertEqual(self.http("GET", "/api/v1/maintenance/nope", token=jwt_token)[0], 404)
 
+    def raw_get(self, path: str, token: str | None = None):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method="GET")
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, exc.headers, exc.read()
+            finally:
+                exc.close()
+
+    def test_csv_exports(self) -> None:
+        self.setup_auth()
+        jwt_token = self.login()
+        status, printer = self.http("POST", "/api/v1/printers", {
+            "name": "X1C", "serial_number": "SER0001", "ip_address": "192.168.88.101", "access_code": "123"},
+            jwt_token)
+        self.assertEqual(status, 200, printer)
+        _, ov = self.http("GET", f"/api/v1/maintenance/printers/{printer['id']}", token=jwt_token)
+        item_id = ov["maintenance_items"][0]["id"]
+        self.assertEqual(self.http("POST", f"/api/v1/maintenance/items/{item_id}/perform",
+                                   {"notes": "=SUM(A1)"}, token=jwt_token)[0], 200)
+        self.assertEqual(self.http("POST", f"/api/v1/maintenance/items/{item_id}/perform",
+                                   {"notes": "Cleaned, greased"}, token=jwt_token)[0], 200)
+
+        status, headers, body = self.raw_get(f"/api/v1/maintenance/printers/{printer['id']}/log/export", jwt_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "text/csv; charset=utf-8")
+        disp = headers.get("Content-Disposition")
+        self.assertRegex(disp, r'^attachment; filename="maintenance_log_X1C_\d{8}_\d{6}\.csv"; filename\*=UTF-8\'\'maintenance_log_X1C_\d{8}_\d{6}\.csv$')
+        self.assertTrue(body.startswith(b"\xef\xbb\xbf"))
+        text = body.decode("utf-8-sig")
+        lines = text.split("\r\n")
+        self.assertEqual(lines[0], "Performed at (UTC),Printer,Task,Performed by,Print hours,Comment")
+        self.assertIn('"Cleaned, greased"', text)
+        self.assertIn("'=SUM(A1)", text)  # formula-like text is kept as text
+        self.assertTrue(lines[1].startswith("20"))
+        self.assertIn("Z,X1C,Clean Carbon Rods,admin,0.0,", lines[1])
+        self.assertEqual(len([line for line in lines if line]), 3)  # header + 2 resets
+
+        status, headers, body = self.raw_get("/api/v1/maintenance/log/export", jwt_token)
+        self.assertEqual(status, 200)
+        self.assertIn('filename="maintenance_log_all_', headers.get("Content-Disposition"))
+        self.assertIn(b"X1C,Clean Carbon Rods,admin,0.0,", body)
+        self.assertEqual(self.raw_get("/api/v1/maintenance/log/export")[0], 401)
+        self.assertEqual(self.raw_get("/api/v1/maintenance/printers/999/log/export", jwt_token)[0], 404)
+        # Delete one log entry, export shrinks; deleting older-than also removes linked history.
+        _, page = self.http("GET", f"/api/v1/maintenance/printers/{printer['id']}/log", token=jwt_token)
+        self.assertEqual(self.http("DELETE", f"/api/v1/maintenance/log/{page['items'][0]['id']}", token=jwt_token)[0], 200)
+        status, _, body = self.raw_get(f"/api/v1/maintenance/printers/{printer['id']}/log/export", jwt_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(len([line for line in body.decode("utf-8-sig").split("\r\n") if line]), 2)
+
 
 def clean_plate_id(ov: dict) -> int:
     return next(i["maintenance_type_id"] for i in ov["maintenance_items"]
