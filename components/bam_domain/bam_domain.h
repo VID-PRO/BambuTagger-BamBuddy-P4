@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "bam_auth.h"
 #include "cJSON.h"
 #include "esp_err.h"
 
@@ -35,6 +36,31 @@ cJSON *bam_spools_get_json(int64_t spool_id, int *status);
 cJSON *bam_spools_create_json(const cJSON *body, int *status);
 cJSON *bam_spools_update_json(int64_t spool_id, const cJSON *body, int *status);
 cJSON *bam_spools_delete_json(int64_t spool_id, int *status);
+cJSON *bam_spools_archive_json(int64_t spool_id, int *status);
+cJSON *bam_spools_restore_json(int64_t spool_id, int *status);
+cJSON *bam_spools_reset_consumed_json(int64_t spool_id, int *status);
+
+// /api/v1/filament-catalog (Phase 2b, gated by filaments:*)
+cJSON *bam_filaments_list_json(int *status);
+cJSON *bam_filaments_get_json(int64_t filament_id, int *status);
+cJSON *bam_filaments_create_json(const cJSON *body, int *status);
+cJSON *bam_filaments_update_json(int64_t filament_id, const cJSON *body, int *status);
+cJSON *bam_filaments_delete_json(int64_t filament_id, int *status);
+cJSON *bam_filaments_by_type_json(const char *type_substr, int *status);
+cJSON *bam_filaments_calculate_cost_json(int64_t filament_id, double weight_grams, int *status);
+cJSON *bam_filaments_seed_defaults_json(int *status);
+
+// /api/v1/inventory/assignments (Phase 2b, AMS slot assignments)
+cJSON *bam_assignments_list_json(bool has_printer_filter, int64_t printer_id, int *status);
+cJSON *bam_assignments_create_json(int64_t assigned_by_user_id, const cJSON *body, int *status);
+cJSON *bam_assignments_delete_json(int64_t printer_id, int64_t ams_id, int64_t tray_id, int *status);
+
+// /api/v1/printer-locations (Phase 2b, upstream #2962; gated by printers:read/update)
+cJSON *bam_printer_locations_list_json(int *status);
+cJSON *bam_printer_locations_create_json(const cJSON *body, int *status);
+cJSON *bam_printer_locations_update_json(const bam_auth_caller_t *caller, const cJSON *body, int *status);
+cJSON *bam_printer_locations_delete_json(const bam_auth_caller_t *caller, const cJSON *body, int *status);
+cJSON *bam_printer_locations_assign_json(const bam_auth_caller_t *caller, const cJSON *body, int *status);
 
 #ifdef __cplusplus
 }

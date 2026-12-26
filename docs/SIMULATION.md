@@ -1,11 +1,12 @@
 # Web-UI simulation on the host
 
-The Phase-1d/2a firmware exposes `GET /api/health`, `GET/PUT/PATCH /api/v1/settings`, the auth
+The Phase-2b firmware exposes `GET /api/health`, `GET/PUT/PATCH /api/v1/settings`, the auth
 core (`/api/v1/auth/status|setup|login|me|logout|disable`), TOTP 2FA
 (`/api/v1/auth/2fa/status|totp/setup|totp/enable|totp/disable|totp/regenerate-backup-codes|verify`),
 the permission-gated admin API (`/api/v1/api-keys`, `/api/v1/users`, `/api/v1/groups`), the
-Phase-2a domain API (`/api/v1/printers`, `/api/v1/inventory/locations`,
-`/api/v1/inventory/spools`) and static SPA hosting on port 8000. To try the HTTP/Web-UI access
+Phase-2 domain API (`/api/v1/printers`, `/api/v1/inventory/locations`,
+`/api/v1/inventory/spools`, `/api/v1/filament-catalog`, `/api/v1/inventory/assignments`,
+`/api/v1/printer-locations`) and static SPA hosting on port 8000. To try the HTTP/Web-UI access
 without a flashed ESP32-P4-NANO-WIFI6-DB, a host simulator is included in `tools/`.
 
 ## Start
@@ -30,7 +31,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
 `hmac`, `struct`); no packages to install. It mirrors the firmware contract:
 
 - `GET /api/health` — same JSON schema as `main/http_api.cpp` (`status`, `service`, `board`,
-  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v5 / 14 tables,
+  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v7 / 17 tables,
   `network`, `uptime_ms`)
 - `GET/PUT/PATCH /api/v1/settings` — SQLite-backed settings subset, **permission-gated when
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
@@ -58,12 +59,28 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   (`?include_archived=true`), `GET/PATCH/DELETE /api/v1/inventory/spools/{id}`. API-key callers
   never receive printer `access_code`; write routes need `printers:create/update/delete`
   (admin-only for keys) or `inventory:update` (`can_manage_inventory` for keys).
+- **Phase 2b domain** (details [DOMAIN.md](DOMAIN.md)):
+  - Filament catalog: `GET/POST /api/v1/filament-catalog`, `GET/PATCH/DELETE
+    /api/v1/filament-catalog/{id}`, `POST /api/v1/filament-catalog/seed-defaults`,
+    `POST /api/v1/filament-catalog/calculate-cost?filament_id=&weight_grams=`,
+    `GET /api/v1/filament-catalog/by-type/{type}`; gates `filaments:*` (`filaments:read` maps to
+    `can_read_status` for keys, writes are admin-only for keys).
+  - Spool lifecycle: `POST /api/v1/inventory/spools/{id}/archive|restore|reset-consumed-counter`.
+  - AMS slots: `GET/POST /api/v1/inventory/assignments` (`?printer_id=`),
+    `DELETE /api/v1/inventory/assignments/{printer_id}/{ams_id}/{tray_id}`; gates
+    `inventory:view_assignments` / `inventory:update`; `configured=false`,
+    `pending_config=false`, `printer_offline=true` (no MQTT auto-configure yet).
+  - Printer locations: `GET/POST/PATCH /api/v1/printer-locations`, `POST
+    /api/v1/printer-locations/delete`, `POST /api/v1/printer-locations/assign`; union of rows
+    and `printers.location` in natural order, gates `printers:read` / `printers:update`; group
+    grants (`group_locations`) make grant-changing writes admin-only.
 - `GET /` — Web-UI preview (`tools/sim_web/index.html`) with the BambuTagger logo from `Logo/`,
   live `/api/health` and `/api/v1/auth/status` data, SQLite status, SD layout preview, raw API
   response, the login form and (after login or with `?demo=1`) the admin card (users, groups,
-  API keys, "API-Key erstellen") and the Phase-2 card (printers, storage locations, spools).
+  API keys, "API-Key erstellen") and the Phase-2 card (printers, storage locations, spools,
+  filament catalog, AMS assignments and printer locations).
 
-The simulator DB (`.sim/bambuddy.db`) uses the same schema v5 as the firmware (14 tables), the
+The simulator DB (`.sim/bambuddy.db`) uses the same schema v7 as the firmware (17 tables), the
 seeded system groups (`components/bam_auth/default_groups.json`), the permission catalog and
 API-key scope map (`components/bam_auth/permissions.json`) and the JWT secret in
 `.sim/.jwt_secret`. Everything under `.sim/` is git-ignored.
@@ -94,6 +111,15 @@ Invoke-RestMethod http://127.0.0.1:8080/api/v1/inventory/spools -Method Post -He
   -Body "{`"material`":`"PLA`",`"color_name`":`"Jade White`",`"brand`":`"Bambu Lab`",`"weight_used`":120.5,`"location_id`":$($loc.id)}"
 Invoke-RestMethod http://127.0.0.1:8080/api/v1/inventory/spools -Headers $h
 Invoke-RestMethod http://127.0.0.1:8080/api/v1/printers -Headers @{ 'X-API-Key' = $key.key }   # no access_code
+
+# Phase 2b: filament catalog, assignments, spool lifecycle, printer locations
+Invoke-RestMethod http://127.0.0.1:8080/api/v1/filament-catalog/seed-defaults -Method Post -Headers $h -Body '{}'
+$fil = Invoke-RestMethod http://127.0.0.1:8080/api/v1/filament-catalog -Method Post -Headers $h -ContentType 'application/json' `
+  -Body '{"name":"Prusament PLA Galaxy","type":"PLA","color_hex":"#1B1B1F","cost_per_kg":29.99}'
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/filament-catalog/calculate-cost?filament_id=$($fil.id)&weight_grams=250" -Method Post -Headers $h -Body '{}'
+Invoke-RestMethod http://127.0.0.1:8080/api/v1/inventory/assignments -Headers $h
+Invoke-RestMethod http://127.0.0.1:8080/api/v1/inventory/spools/1/archive -Method Post -Headers $h -Body '{}'
+Invoke-RestMethod http://127.0.0.1:8080/api/v1/printer-locations -Headers $h
 ```
 
 TOTP 2FA (any TOTP app / `pyotp` / the simulator's `totp_code_for_counter`):
@@ -113,19 +139,24 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   replay guard, backup-code consumption/regeneration, cookie binding, 2FA rate limit
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
+- `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
+  by-type, calculate-cost, permissions), spool lifecycle (archive/restore/reset consumed, slot
+  release), AMS assignments (upsert, move, validation, permissions), printer locations (union
+  with `printers.location`, natural sort, case conflicts, style patching, rename cascade, delete
+  ungrouping, assign, grant-based admin protection)
 - `tests/test_import_upstream.py` — upstream import/report/inventory tooling
 
 ## What is simulated vs. real
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` on ESP32-P4 |
-| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v5) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
+| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` on ESP32-P4 |
+| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v7) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
 | Phase-1d/2 preview page (`?demo=1` fills in the demo admin) | Later: upstream React SPA built with `npm run build` and served from `/sdcard/bambuddy/static` |
 | SD layout list (demo data) | Data directories created on microSD at boot |
-| Printers without MQTT/FTPS connection test | Phase 2b adds the MQTT/FTPS client; `printer_ids` lists are still rejected |
+| Printers without MQTT/FTPS connection test; assignment responses report `configured=false` / `printer_offline=true` | Phase 2c adds the MQTT/FTPS client and live slot configuration |
 
 The simulator intentionally does **not** fake the full Bambuddy REST API; it verifies the access
 path, health contract, storage/auth/2FA/admin/domain APIs and network presentation while the
@@ -141,21 +172,28 @@ The images in `docs/screenshots/` were captured from this simulator (headless Ch
 - `simulation-overview.png` — dashboard viewport (board, storage, network, auth card with 2FA
   endpoints) — 1280×1120
 - `simulation-full.png` — full page including the admin card (users/groups/API keys), the
-  Phase-2 domain card (printers/locations/spools), API response, SD layout and roadmap —
-  1280×2620
+  Phase-2 card (printers/locations/spools plus filament catalog, AMS assignments and printer
+  locations), API response, SD layout and roadmap — 1280×2657
 
 Regenerate after UI changes:
 
 ```powershell
 # Demo state used for the screenshots:
-#   simulate_p4.py --reset-sim-db; setup admin/Admin123!; locations "Drybox 10" (identifier
-#   "Regal 1", renamed later to "Shelf 1") + "Lab Shelf"; printers "X1C Werkstatt" (X1 Carbon,
-#   Werkstatt) + "A1 mini Regal" (A1 mini, Regal); spools PLA Jade White (120.5 g, Shelf 1),
-#   PETG Schwarz (340 g, Lab Shelf), ABS Grau (55 g, Shelf 1), TPU Blau (0 g); API key
-#   "SpoolBuddy Kiosk" (read+queue, used once). The 2FA flow was exercised via HTTP and TOTP
-#   disabled again before the screenshots (demo auto-login uses password only).
+#   simulate_p4.py --reset-sim-db; setup admin/Admin123!; user "mara" in Operators; API key
+#   "SpoolBuddy Kiosk" (read+queue, inventory/library manage off); locations "Drybox 10"
+#   (identifier "Regal 1", renamed later to "Shelf 1") + "Lab Shelf"; printers "X1C Werkstatt"
+#   (X1 Carbon, Werkstatt, plates_remaining 3, wear 0.35, require_plate_clear) + "A1 mini Regal"
+#   (A1 mini, Regal); spools PLA Jade White (120.5 g, Shelf 1), PETG Schwarz (340 g, Lab Shelf),
+#   ABS Grau (55 g, Shelf 1), TPU Blau (0 g); filament catalog seeded (9 defaults) + custom
+#   "Prusament PLA Galaxy" (EUR 29.99, #1B1B1F); printer locations "Werkstatt" (printer-3d,
+#   #1E88E5), "Regal" (home, #43A047), "Lager 2" (box, #8E24AA); assignments PLA/PETG/ABS on
+#   X1C AMS 0 trays 0/1/2. The 2FA flow was exercised via HTTP and TOTP disabled again before
+#   the screenshots (demo auto-login uses password only).
 chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,1120 `
   --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-overview.png 'http://127.0.0.1:8080/?demo=1'
-chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,2620 `
+chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,2657 `
   --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-full.png 'http://127.0.0.1:8080/?demo=1'
 ```
+
+The HTTP smoke scripts used during verification live outside the repository (temporary helper
+scripts) and have been run against this simulator for Phase 1d, 2a and 2b routes.

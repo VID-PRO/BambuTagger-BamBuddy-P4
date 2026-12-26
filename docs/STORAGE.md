@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v5, 14 tables, upstream-compatible; see
+Schema created on first open (schema v7, 17 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -142,10 +142,41 @@ CREATE TABLE IF NOT EXISTS spool (
   data_origin VARCHAR(20), tag_type VARCHAR(20), archived_at DATETIME,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Phase 2b: filament catalog + AMS assignments, schema_version -> '6'
+CREATE TABLE IF NOT EXISTS filaments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL, type VARCHAR(50) NOT NULL,
+  brand VARCHAR(100), color VARCHAR(50), color_hex VARCHAR(7),
+  cost_per_kg REAL DEFAULT 25.0, spool_weight_g REAL DEFAULT 1000.0, currency VARCHAR(3) DEFAULT 'USD',
+  density REAL, print_temp_min INTEGER, print_temp_max INTEGER, bed_temp_min INTEGER, bed_temp_max INTEGER,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS spool_assignment (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  spool_id INTEGER NOT NULL REFERENCES spool (id) ON DELETE CASCADE,
+  printer_id INTEGER NOT NULL REFERENCES printers (id) ON DELETE CASCADE,
+  ams_id INTEGER NOT NULL, tray_id INTEGER NOT NULL,
+  fingerprint_color VARCHAR(8), fingerprint_type VARCHAR(50),
+  assigned_by_user_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (printer_id, ams_id, tray_id)
+);
+CREATE INDEX IF NOT EXISTS ix_spool_assignment_spool_id ON spool_assignment (spool_id);
+CREATE INDEX IF NOT EXISTS ix_spool_assignment_printer_id ON spool_assignment (printer_id);
+
+-- Phase 2b: printer locations (styled groups), schema_version -> '7'
+CREATE TABLE IF NOT EXISTS printer_locations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL UNIQUE,
+  icon VARCHAR(50), color VARCHAR(7),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 ```
 
-The Phase-2a tables are a **subset** of the upstream SQLAlchemy models (no MQTT/queue/archive
-relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `secret` in
+The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/queue/archive
+relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `filaments` rows
+are standalone (no filament-preset links yet); `spool_assignment` holds one spool per
+`(printer_id, ams_id, tray_id)` slot; `printer_locations` only adds styled entries for the
+free-text `printers.location` values (ungrouped printers keep `location = NULL`). `secret` in
 `user_totp` is stored as plain base32 today (MFA encryption key deferred); backup codes are
 stored as passlib hashes in `backup_codes_json`.
 

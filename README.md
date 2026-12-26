@@ -41,9 +41,10 @@ and configuration). Only a small boot/recovery NVS partition stays in flash. Det
 
 ### Web-UI-Simulation (Host, ohne ESP32-P4)
 
-Der aktuelle Server (Phase 1d/2a) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
+Der aktuelle Server (Phase 2b) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
 Health-API, SQLite-Status, Settings, Auth-Kern mit TOTP-2FA, Admin-APIs (API-Keys, Benutzer,
-Gruppen, Permission-Gate) und Domain-APIs (Drucker, Lagerorte, Spulen-Inventar):
+Gruppen, Permission-Gate) und Domain-APIs (Drucker, Lagerorte, Spulen-Inventar,
+Filament-Katalog, AMS-Slot-Zuweisungen und Drucker-Standorte):
 
 ```powershell
 python tools/simulate_p4.py
@@ -54,7 +55,8 @@ python tools/simulate_p4.py
 Die Seite ruft `GET /api/health` und `GET /api/v1/auth/status` per `fetch()` ab (gleiches
 JSON-Schema wie die Firmware) und zeigt Board, Speicher auf microSD (`/sdcard/bambuddy/...`),
 SQLite-Status, Ethernet/C5-WLAN-Status, den Auth-Status mit Login-Testformular, nach dem Login
-Benutzer, Gruppen, API-Keys sowie Drucker, Lagerorte und Spulen (inkl. „API-Key erstellen“),
+Benutzer, Gruppen, API-Keys sowie Drucker, Lagerorte, Spulen, Filament-Katalog,
+AMS-Zuweisungen und Drucker-Standorte (inkl. „API-Key erstellen“),
 die rohe API-Antwort und das geplante SD-Kartenlayout. Die spätere echte Bambuddy-React-SPA
 wird von der SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
 
@@ -68,11 +70,12 @@ wird von der SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
 ![BambuTagger-BamBuddy-P4 Simulation – vollständige Seite](docs/screenshots/simulation-full.png)
 
 *Vollständige Seite inkl. Demo-Login, Benutzer/Gruppen/API-Keys, Drucker/Lagerorte/Spulen,
-API-Antwort, SD-Layout und Roadmap (1280×2620).*
+Filament-Katalog/AMS-Zuweisungen, Drucker-Standorten, API-Antwort, SD-Layout und Roadmap
+(1280×2657).*
 
 Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 
-## Current state — Phase 1 (storage, auth & API foundation, in progress)
+## Current state — Phase 2b (storage, auth & domain foundation)
 
 ### Phase 0 (bootstrap) — done
 
@@ -158,10 +161,30 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   and validation, weight auto-lock, drying-date semantics, location resolution rules
 - [x] Schema v5 (`printers`, `locations`, `spool`; 14 tables total); simulator mirrors the
   APIs (`tests/test_simulator_domain.py`), preview shows a Phase-2 domain card
+
+**Phase 2b (filament catalog, spool lifecycle, AMS assignments & printer locations) — done**
+(details: [docs/DOMAIN.md](docs/DOMAIN.md))
+
+- [x] Filament catalog `/api/v1/filament-catalog`: list/create/get/patch/delete,
+  `seed-defaults` (9 idempotent built-ins), `calculate-cost`, `by-type/{type}` (case-insensitive
+  substring); `filaments:*` permissions (`filaments:read` maps to `can_read_status`)
+- [x] Spool lifecycle: `POST /api/v1/inventory/spools/{id}/archive|restore|reset-consumed-counter`
+  (archive releases AMS slots and sets `archived_at`)
+- [x] AMS slot assignments: `GET/POST /api/v1/inventory/assignments` (`?printer_id=`),
+  `DELETE /api/v1/inventory/assignments/{printer_id}/{ams_id}/{tray_id}`; upsert per slot,
+  `move=true` reassigns; `inventory:view_assignments` / `inventory:update`; responses mirror
+  `SpoolAssignmentResponse` (`configured=false`, `printer_offline=true` until MQTT lands)
+- [x] Printer locations `/api/v1/printer-locations`: union of styled rows and
+  `printers.location` in natural order, create/patch (rename cascade to printers and
+  `group_locations` grants)/delete/assign, case-insensitive duplicate `409`, grant changes
+  admin-only under auth; `printers.location` normalized (trim, blank → null)
+- [x] Schema v7 (`filaments`, `spool_assignment`, `printer_locations`; 17 tables total);
+  simulator + `tests/test_simulator_catalog.py`; preview domain card shows filament count,
+  assignments and printer locations
 - [ ] Phase 1e: email OTP, forgot/reset password, SMTP, LDAP/OIDC, ws/media tokens,
   advanced-auth mode, TOTP QR PNG rendering, `user_totp.secret` encryption
-- [ ] Phase 2b: MQTT/FTPS printer connectivity, status/telemetry endpoints, 3MF archives,
-  filaments/colors catalog, queue, WebSocket updates, printer/filament scope enforcement
+- [ ] Phase 2c: MQTT/FTPS printer connectivity, status/telemetry endpoints, 3MF archives,
+  queue, WebSocket updates, printer/filament scope enforcement
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
@@ -240,7 +263,7 @@ components/
   bam_auth/                auth core + admin APIs + TOTP 2FA (setup/login/JWT/API keys/users/groups)
     default_groups.json    generated upstream system groups (seeded into `groups`)
     permissions.json       generated upstream permission catalog + API-key scope map
-  bam_domain/              Phase-2a domain: printers, inventory locations, spool inventory
+  bam_domain/              Phase-2 domain: printers, locations, spools, filament catalog, assignments, printer locations
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
   main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP
@@ -249,7 +272,7 @@ main/
 docs/
   ARCHITECTURE.md          native port architecture + upstream mapping
   AUTH.md                  auth/admin/2FA contract: endpoints, gate, hashing/JWT/TOTP, limits
-  DOMAIN.md                Phase-2a contract: printers, locations, spools, deviations
+  DOMAIN.md                Phase-2 contract: printers, locations, spools, filaments, assignments, printer locations, deviations
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority
@@ -258,7 +281,7 @@ docs/
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, schema v5)
+  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, schema v7)
   sim_web/index.html       Phase-1d/2 Web-UI preview (auth, admin, domain cards, demo login)
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules

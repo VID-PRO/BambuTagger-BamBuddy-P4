@@ -1,14 +1,22 @@
-# Phase 2a — Printers, storage locations and spool inventory
+# Phase 2 — Printers, locations, inventory, filament catalog and assignments
 
-First Phase-2 slice: native CRUD for printers, inventory storage locations and spools
-(`components/bam_domain/` + HTTP handlers in `main/http_api.cpp`), stored in the same
-SQLite database on microSD. Everything is permission-gated by the Phase-1c gate
-(`printers:*`, `inventory:*`, see [AUTH.md](AUTH.md)).
+Phase-2 domain slice (2a + 2b): native CRUD for printers, inventory storage locations, spools,
+the filament catalog, AMS slot assignments and printer locations (`components/bam_domain/` +
+HTTP handlers in `main/http_api.cpp`), stored in the same SQLite database on microSD
+(schema v7, see [STORAGE.md](STORAGE.md)). Everything is permission-gated by the Phase-1c gate
+(`printers:*`, `inventory:*`, `filaments:*`, see [AUTH.md](AUTH.md)).
 
 Upstream references (pinned revision in `upstream.lock.json`):
 
 - `backend/app/api/routes/printers.py` — list/create/get/update/delete (subset)
-- `backend/app/api/routes/inventory.py` — `/inventory/locations*`, `/inventory/spools*` (subset)
+- `backend/app/api/routes/inventory.py` — `/inventory/locations*`, `/inventory/spools*`,
+  spool lifecycle (`/archive`, `/restore`, `/reset-consumed-counter`), `/inventory/assignments*`
+- `backend/app/api/routes/filaments.py`, `schemas/filament.py`, `models/filament.py` —
+  `/filament-catalog*`
+- `backend/app/api/routes/printer_locations.py`, `schemas/printer_location.py`,
+  `models/printer_location.py` — `/printer-locations*` (#2962, #1727)
+- `backend/app/models/spool_assignment.py`, `services/slot_assignment.py` — AMS slot assignment
+  response shape
 - `backend/app/services/location_service.py` — location name key, storage-location resolution
 - `backend/app/models/{printer,location,spool}.py` and `schemas/{printer,location,spool}.py`
 
@@ -19,8 +27,8 @@ Upstream references (pinned revision in `upstream.lock.json`):
 | `GET` | `/api/v1/printers` (and `/`) | `printers:read` | Sorted by `name`; `access_code` omitted for API-key callers |
 | `POST` | `/api/v1/printers` | `printers:create` | `200` + `PrinterResponse` (upstream status code) |
 | `GET` | `/api/v1/printers/{id}` | `printers:read` | `404 Printer not found` |
-| `PATCH` | `/api/v1/printers/{id}` | `printers:update` | Partial update; `null` = unchanged |
-| `DELETE` | `/api/v1/printers/{id}` | `printers:delete` | `200 {"message": "Printer deleted successfully"}` |
+| `PATCH` | `/api/v1/printers/{id}` | `printers:update` | Partial update; `null` = unchanged (except `location`: null/blank clears) |
+| `DELETE` | `/api/v1/printers/{id}` | `printers:delete` | `200 {"message": "Printer deleted successfully"}`; removes assignments and `group_printers` rows |
 | `GET` | `/api/v1/inventory/locations` (and `/`) | `inventory:read` | Case-insensitive name order, with `spool_count` |
 | `POST` | `/api/v1/inventory/locations` | `inventory:update` | `201`, duplicate (case-insensitive) → `409` |
 | `PATCH` | `/api/v1/inventory/locations/{id}` | `inventory:update` | Rename cascades to `spool.storage_location` |
@@ -29,17 +37,42 @@ Upstream references (pinned revision in `upstream.lock.json`):
 | `POST` | `/api/v1/inventory/spools` | `inventory:update` | `200` + `SpoolResponse` (upstream status code) |
 | `GET` | `/api/v1/inventory/spools/{id}` | `inventory:read` | `404 Spool not found` |
 | `PATCH` | `/api/v1/inventory/spools/{id}` | `inventory:update` | Partial update; `null` = unchanged |
-| `DELETE` | `/api/v1/inventory/spools/{id}` | `inventory:update` | `200 {"status": "deleted"}` |
+| `DELETE` | `/api/v1/inventory/spools/{id}` | `inventory:update` | `200 {"status": "deleted"}`; removes its assignments |
+| `POST` | `/api/v1/inventory/spools/{id}/archive` | `inventory:update` | Sets `archived_at`, releases AMS slots, returns `SpoolResponse` |
+| `POST` | `/api/v1/inventory/spools/{id}/restore` | `inventory:update` | Clears `archived_at`, returns `SpoolResponse` |
+| `POST` | `/api/v1/inventory/spools/{id}/reset-consumed-counter` | `inventory:update` | `weight_used_baseline = weight_used`, returns `SpoolResponse` |
+| `GET` | `/api/v1/filament-catalog` (and `/`) | `filaments:read` | Ordered by `type, name, id` |
+| `POST` | `/api/v1/filament-catalog` | `filaments:create` | `200` + `FilamentResponse` |
+| `POST` | `/api/v1/filament-catalog/seed-defaults` | `filaments:create` | `200 {"created": n, "message": "Created n default filaments"}` |
+| `POST` | `/api/v1/filament-catalog/calculate-cost?filament_id=&weight_grams=` | `filaments:read` | `200 {"filament_id", "filament_name", "weight_grams", "cost", "currency"}` |
+| `GET` | `/api/v1/filament-catalog/by-type/{type}` | `filaments:read` | Case-insensitive substring match on `type`, ordered by `name, id` |
+| `GET` | `/api/v1/filament-catalog/{id}` | `filaments:read` | `404 Filament not found` |
+| `PATCH` | `/api/v1/filament-catalog/{id}` | `filaments:update` | Partial update; `null` clears optional fields only |
+| `DELETE` | `/api/v1/filament-catalog/{id}` | `filaments:delete` | `200 {"status": "deleted"}` |
+| `GET` | `/api/v1/inventory/assignments` (and `/`) | `inventory:view_assignments` | Optional `?printer_id=` filter; ordered by `id` |
+| `POST` | `/api/v1/inventory/assignments` | `inventory:update` | Assign a spool to an AMS slot (`SpoolAssignmentResponse`) |
+| `DELETE` | `/api/v1/inventory/assignments/{printer_id}/{ams_id}/{tray_id}` | `inventory:update` | `200 {"status": "deleted"}` / `404 Assignment not found` |
+| `GET` | `/api/v1/printer-locations` (and `/`) | `printers:read` | Union of rows and `printers.location`, natural sort, `printer_count` |
+| `POST` | `/api/v1/printer-locations` | `printers:update` | `201` + `PrinterLocationResponse`; duplicate → `409` |
+| `PATCH` | `/api/v1/printer-locations` | `printers:update` | Rename and/or restyle by `name`, optional `new_name`; `404 Location not found` |
+| `POST` | `/api/v1/printer-locations/delete` | `printers:update` | `{"deleted": n, "printers_ungrouped": m}` |
+| `POST` | `/api/v1/printer-locations/assign` | `printers:update` | Move printers into/out of a location (`{"moved": n}`) |
 
 Error format is the usual `{"detail": "..."}`; validation failures answer `422 Invalid request`
 (or a field-specific message); unknown ids `404`; database unavailable `503`.
+
+API-key scope mapping follows upstream (`components/bam_auth/permissions.json`): read routes map
+to `can_read_status`; `inventory:update` maps to `can_manage_inventory`; routes whose permission
+is not in the upstream API-key map (`filaments:create/update/delete`, `printers:update`,
+`printers:create/delete`) are admin-only for API keys.
 
 ### Printers
 
 - Fields (subset of upstream `PrinterBase`/`PrinterUpdate`/`PrinterResponse`):
   - required on create: `name` (1..100), `serial_number` (1..50, unique), `ip_address` (1..253),
     `access_code` (1..20)
-  - optional: `model` (≤50), `location` (≤100), `auto_archive=true`,
+  - optional: `model` (≤50), `location` (normalized: trimmed, blank → `null`, ≤100; too long →
+    `422`), `auto_archive=true`,
     `external_camera_url`/`external_camera_type`/`external_camera_snapshot_url` (≤500/20/500),
     `external_camera_enabled=false`, `camera_rotation=0`, `camera_light_auto=false`,
     `plate_detection_enabled=false`, `plate_capacity` (1..999), `plates_remaining` (0..999),
@@ -52,15 +85,15 @@ Error format is the usual `{"detail": "..."}`; validation failures answer `422 I
   `print_hours_offset`, `wear_cost_per_hour`, `dispatch_priority`, `require_plate_clear`.
   `plates_remaining > plate_capacity` → `400 plates_remaining cannot exceed plate_capacity`;
   setting `plate_capacity` on a printer without a remaining count starts full
-  (`plates_remaining = plate_capacity`).
+  (`plates_remaining = plate_capacity`). `location: null` or blank clears the stored location
+  (upstream `normalize_location_name`); other nullable fields treat `null` as unchanged.
 - **Connection test skipped:** upstream `POST /printers` first verifies an MQTT connection to
-  the printer (`printer_manager.test_connection`); Phase 2a has no MQTT/FTPS client yet, so
+  the printer (`printer_manager.test_connection`); Phase 2 has no MQTT/FTPS client yet, so
   creation stores the printer without a connectivity check. `access_code` is returned to JWT
   callers (upstream narrows it to Admin/Operator); API-key callers never receive it.
-- `DELETE` removes the row and its `group_printers` scope rows (no archives/maintenance tables
-  yet).
+- `DELETE` removes the row, its `spool_assignment` rows and its `group_printers` scope rows.
 
-### Locations
+### Inventory locations
 
 - Payload: `name` (required, trimmed, 1..255, unique case-insensitively via `name_key`),
   `identifier` (optional ≤100). Response: `id, name, identifier, spool_count, created_at,
@@ -101,17 +134,151 @@ Error format is the usual `{"detail": "..."}`; validation failures answer `422 I
 - `PATCH` treats `null` as "unchanged" for all fields except `location_id` / `storage_location`
   (where `null` clears); upstream additionally allows clearing other nullable fields via null.
 
-## Not ported yet (Phase 2b+)
+### Spool lifecycle
+
+- `POST /inventory/spools/{id}/archive`: sets `archived_at = CURRENT_TIMESTAMP`, updates
+  `updated_at`, deletes every `spool_assignment` row of the spool (archiving releases its AMS
+  slots), returns the updated `SpoolResponse`. Archived spools stay visible with
+  `?include_archived=true` and are hidden from the default list. Unknown id → `404 Spool not
+  found`. Archiving an already archived spool simply refreshes `archived_at`.
+- `POST /inventory/spools/{id}/restore`: sets `archived_at = NULL`, updates `updated_at`,
+  returns the spool (does not restore previous assignments).
+- `POST /inventory/spools/{id}/reset-consumed-counter`: sets
+  `weight_used_baseline = weight_used` so consumed-weight calculations restart at 0; returns the
+  spool. `weight_used` and `weight_locked` are unchanged.
+
+### Filament catalog
+
+- Upstream router prefix is `/filament-catalog` (not `/filaments`); model table `filaments`.
+- Request fields (`FilamentBase`/`FilamentUpdate`):
+  - required on create: `name` (1..100), `type` (1..50)
+  - optional: `brand` (≤100), `color` (≤50), `color_hex` (`#[0-9A-Fa-f]{6}` exact),
+    `cost_per_kg` (default `25.0`), `spool_weight_g` (default `1000.0`), `currency`
+    (non-empty ≤8, default `USD`), `density`, `print_temp_min`, `print_temp_max`,
+    `bed_temp_min`, `bed_temp_max` (integers).
+  - response: `name, type, brand, color, color_hex, cost_per_kg, spool_weight_g, currency,
+    density, print_temp_min, print_temp_max, bed_temp_min, bed_temp_max, id, created_at,
+    updated_at` (ISO with `T`).
+- Invalid types, empty name/type/currency, wrong-length/non-hex `color_hex`, wrong JSON types →
+  `422 Invalid request`.
+- `PATCH` mirrors `IgnoresNullForRequiredColumns`: `null` is ignored for `name`, `type`,
+  `currency`, `cost_per_kg` and `spool_weight_g`; `null` clears `brand`, `color`, `color_hex`
+  (must still be valid hex when non-null), `density` and the four temperature fields. Absent keys
+  are unchanged.
+- `GET /by-type/{type}` is a case-insensitive substring match on `type`
+  (`instr(lower(type), lower(?)) > 0`), ordered by `name, id`.
+- `POST /seed-defaults` inserts only defaults whose `(name, type)` pair is not present yet and is
+  idempotent; the 9 built-ins are:
+
+  | name | type | brand | cost_per_kg | print °C | bed °C | density |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | Generic PLA | PLA | — | 20.0 | 190–220 | 50–60 | 1.24 |
+  | Generic PETG | PETG | — | 25.0 | 230–250 | 70–80 | 1.27 |
+  | Generic ABS | ABS | — | 22.0 | 230–260 | 90–110 | 1.04 |
+  | Generic TPU | TPU | — | 35.0 | 220–250 | 40–60 | 1.21 |
+  | Generic ASA | ASA | — | 28.0 | 240–260 | 90–110 | 1.07 |
+  | Bambu PLA Basic | PLA | Bambu Lab | 20.0 | 190–220 | 35–55 | 1.24 |
+  | Bambu PLA Matte | PLA | Bambu Lab | 25.0 | 190–220 | 35–55 | 1.24 |
+  | Bambu PETG Basic | PETG | Bambu Lab | 25.0 | 250–270 | 70–80 | 1.27 |
+  | Bambu ABS | ABS | Bambu Lab | 30.0 | 260–280 | 90–100 | 1.04 |
+
+- `POST /calculate-cost?filament_id=<id>&weight_grams=<num>`: returns `filament_id`,
+  `filament_name`, `weight_grams`, `cost = round(weight_grams / 1000 * cost_per_kg, 2)` and
+  `currency`; unknown filament → `404 Filament not found`; missing/non-numeric params or
+  non-finite weight → `422`.
+- `DELETE` returns `200 {"status": "deleted"}`; unknown id → `404 Filament not found`.
+
+### AMS slot assignments
+
+- Table `spool_assignment`: `id, spool_id, printer_id, ams_id, tray_id, fingerprint_color,
+  fingerprint_type, assigned_by_user_id, created_at`, unique `(printer_id, ams_id, tray_id)`.
+- `POST /inventory/assignments`: body `spool_id`, `printer_id` (both > 0), `ams_id`, `tray_id`
+  (integers ≥ 0), optional `move=false`.
+  - Unknown printer → `404 Printer not found`; unknown spool → `404 Spool not found`; archived
+    spool → `400 Cannot assign an archived spool`. Validation errors → `422 Invalid request`.
+  - Without `move`, a spool may be assigned to several slots. Assigning to an occupied slot
+    replaces the occupant (upsert on `(printer_id, ams_id, tray_id)`; the assignment row keeps
+    its `id` and gets the new spool, cleared fingerprints, new `assigned_by_user_id` and fresh
+    `created_at`).
+  - `move=true` first removes every other assignment of that spool, then performs the upsert.
+  - `assigned_by_user_id` is the JWT user id; `null` for API-key callers / auth disabled.
+  - Response is `SpoolAssignmentResponse`: `id, spool_id, printer_id, printer_name, ams_id,
+    tray_id, fingerprint_color, fingerprint_type, created_at, spool, configured,
+    pending_config, printer_offline, ams_label, printer_model`. The nested `spool` is the full
+    `SpoolResponse`.
+  - **No MQTT auto-configure yet:** `configured=false`, `pending_config=false`,
+    `printer_offline=true`, `fingerprint_color=null`, `fingerprint_type=null`,
+    `ams_label=null`; `printer_model` is the printer's `model` (or `null`).
+- `GET /inventory/assignments` lists all assignments (ordered by `id`); `?printer_id=<id>` filters
+  by printer; a non-numeric / non-positive filter → `422 Invalid request`.
+- `DELETE /inventory/assignments/{printer_id}/{ams_id}/{tray_id}` removes the slot assignment
+  (`200 {"status": "deleted"}`) or answers `404 Assignment not found`.
+- Deleting a printer or spool removes its assignments (`PRAGMA foreign_keys=ON` cascades plus
+  explicit deletes). Archiving a spool also releases its slots (see above).
+
+### Printer locations
+
+Styled printer-location groups (#2962): the location name itself stays the free-text
+`printers.location` column; `printer_locations` adds locations without printers and the
+`icon`/`color` presentation.
+
+- `GET /printer-locations`: union of `printer_locations` rows and distinct non-blank values in
+  `printers.location`. Entry: `id` (`null` for a printer-only location), `name`, `icon`,
+  `color`, `printer_count` (printers per exact `location`; blank locations are not listed).
+  Sorted in natural order: digit runs compare numerically, text compares ASCII
+  case-insensitively (`"Drybox 2"` before `"Drybox 10"`).
+- `POST /printer-locations`: `name` required, trimmed, non-empty, ≤100; optional `icon`
+  (`^[a-z0-9-]{1,50}$`) and `color` (`^#[0-9a-fA-F]{6}$`); `null`/blank style values become
+  `null`, invalid patterns or wrong types → `422`. Returns `201` + `PrinterLocationResponse`.
+  - `409 A location with this name already exists` when a row with that exact name exists, or
+    when a different-case variant exists among rows **or** printer-held locations.
+  - Creating a location that printers already use with the exact name (and no row yet) adopts
+    it into a row (so it can carry an icon/colour); `printer_count` reflects those printers.
+- `PATCH /printer-locations`: body `name` (trimmed, non-empty; required — `null`/missing → `422`;
+  deliberately not length-capped so legacy longer stored names can still be renamed/deleted),
+  optional `new_name` (trimmed non-empty ≤100; `null`/absent = no rename), optional `icon` and
+  `color` (absent = keep, `null`/blank = clear, invalid → `422`).
+  - `404 Location not found` when neither a row nor printers carry `name`.
+  - Styling a printer-only location inserts its row (printers stay where they are).
+  - Rename (`new_name != name`): `409` on case-insensitive conflict with another row or
+    printer-held location; updates `printers.location` from old to new for all printers; renames
+    the row (or inserts one for a printer-only location under `new_name`); carries
+    `group_locations` grants along from old to new name (deduplicated); returns the updated
+    location with a recomputed `printer_count`.
+- `POST /printer-locations/delete`: body `names` = list of 1..500 unique trimmed non-empty
+  strings (deduplicated preserving order). Deletes the rows, sets `printers.location = NULL`
+  for printers in those locations, removes `group_locations` grants for them, and returns
+  `{"deleted": n, "printers_ungrouped": m}` where `n` counts existing rows ∪ locations held by
+  printers; unknown names are ignored.
+- `POST /printer-locations/assign`: body `printer_ids` = non-empty list of 1..1000 integers
+  (deduplicated preserving order) and optional `location` (trimmed, blank/`null` → no location,
+  >100 chars or wrong type → `422`).
+  - `409` when `location` would add a case variant of an existing location (a name that already
+    exists exactly is never a conflict).
+  - Missing printer ids → `404 Printer not found: 888, 999` (sorted, deduplicated); nothing is
+    changed on error.
+  - Updates `printers.location`/`updated_at` for every id in one transaction and returns
+    `{"moved": n}` (also counts printers already at the target).
+- **Group-grant protection (#1727, partial):** while auth is enabled, if any of the affected
+  locations (the leaving location(s), a granted target when printers actually move, a granted
+  `new_name` on rename, or any deleted name) is granted to a group via `group_locations`, only
+  an admin JWT may perform the change; other callers get `403 This changes which printers the
+  groups <names> can access through their locations. Only an admin can do that.` Grants follow
+  renames and are removed together with the location.
+
+## Not ported yet (Phase 2c+)
 
 - Printer communication: MQTT status/telemetry, FTPS file/print jobs, `/printers/{id}/status`,
   connect/disconnect, discovery, diagnostics, camera, WLED, plate detection, maintenance.
-- Filament catalog (`/filaments`), inventory color catalog/suppliers/SKU settings, spool
-  assignments/usage-history/K-profiles/filament-presets/export-import, archive/restore/reset
-  endpoints, bulk operations.
-- 3MF archive ingestion/metadata, queue/scheduler, library, projects, notifications,
-  statistics/finance, WebSocket/SSE live updates.
-- Printer/filament scope enforcement for restricted groups and API keys (`printer_ids` on API
-  keys and group scopes are stored but not enforced; `printer_ids` lists still fail with
-  `400 Invalid printers: ...` because of the empty validation helper).
+- **Printer scopes / location-based access are stored but not enforced:** `group_printers`,
+  `group_locations` (and API-key `printer_ids`) are persisted, and only the admin check for
+  grant-changing printer-location writes is implemented; restricted callers still see and may
+  manage all printers/locations otherwise. `printer_ids` lists on groups still fail with
+  `400 Invalid printers: ...` (empty validation helper).
+- Inventory color catalog/suppliers/SKU settings, filament presets, K-profiles, usage history,
+  spool export/import, bulk operations.
+- Queue/scheduler (including rewriting `print_queue.target_location` on location renames),
+  3MF archive ingestion/metadata, library, projects, notifications, statistics/finance,
+  WebSocket/SSE live updates.
 - Email OTP 2FA, password reset, OIDC/LDAP, SMTP, ws/media tokens, long-lived tokens and the
   admin "disable 2FA for user" route (see [AUTH.md](AUTH.md)).

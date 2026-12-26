@@ -95,9 +95,10 @@ Consequences:
   default groups, PBKDF2 password hashes, HS256 JWTs with revocation, TOTP 2FA in `user_totp`)
   and the Phase-1c admin core (`api_keys`, `group_printers`, `group_locations`, permission gate,
   API key/user/group CRUD) in `components/bam_auth/` — contract and deviations in
-  `docs/AUTH.md`. Phase-2a domain tables/code (`printers`, `locations`, `spool`) live in
-  `components/bam_domain/` — see `docs/DOMAIN.md`. Remaining domain models (archives, library,
-  queue, filaments catalog, maintenance, …) and printer connectivity follow in Phase 2b–4.
+  `docs/AUTH.md`. Phase-2 domain tables/code (`printers`, `locations`, `spool`, `filaments`,
+  `spool_assignment`, `printer_locations`; schema v7) live in `components/bam_domain/` — see
+  `docs/DOMAIN.md`. Remaining domain models (archives, library, queue, maintenance, …), printer
+  connectivity and live slot configuration follow in Phase 2c–4.
 - API endpoint inventory: `upstream/routes.json` is generated from upstream route files; each
   endpoint is implemented in `components/api/routes/<module>.cpp` and tracked in the port map.
 - API contract tests should exercise the same endpoints with JSON fixtures captured from the

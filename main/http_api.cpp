@@ -1013,6 +1013,251 @@ esp_err_t spools_delete_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+bool parse_nonneg_id(const std::string &s, int64_t *out) {
+  if (s.empty() || s.size() > 18) return false;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+  }
+  *out = static_cast<int64_t>(strtoll(s.c_str(), nullptr, 10));
+  return true;
+}
+
+bool query_value(httpd_req_t *req, const char *name, std::string &out) {
+  char query[384];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) return false;
+  char value[128];
+  if (httpd_query_key_value(query, name, value, sizeof(value)) != ESP_OK) return false;
+  out = value;
+  return true;
+}
+
+// ---- /api/v1/filament-catalog (Phase 2b) ------------------------------------
+
+esp_err_t filaments_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"filaments:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_filaments_list_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t filaments_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"filaments:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_filaments_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t filaments_seed_defaults_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"filaments:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_filaments_seed_defaults_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t filaments_calculate_cost_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"filaments:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  std::string id_s, weight_s;
+  int64_t filament_id = 0;
+  if (!query_value(req, "filament_id", id_s) || !parse_positive_id(id_s, &filament_id) ||
+      !query_value(req, "weight_grams", weight_s)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  char *end = nullptr;
+  const double weight = strtod(weight_s.c_str(), &end);
+  if (end == weight_s.c_str() || *end != '\0') return send_error_json(req, 422, "Invalid request");
+  int status = 500;
+  cJSON *resp = bam_filaments_calculate_cost_json(filament_id, weight, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t filaments_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/filament-catalog");
+  static const char *const perms[] = {"filaments:read"};
+  esp_err_t send_err = ESP_OK;
+  int status = 500;
+  cJSON *resp = nullptr;
+  if (segs.size() == 2 && segs[0] == "by-type") {
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    const std::string type_name = url_decode(segs[1]);
+    resp = bam_filaments_by_type_json(type_name.c_str(), &status);
+    return send_api_result(req, resp, status, false);
+  }
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  resp = bam_filaments_get_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t filaments_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/filament-catalog");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"filaments:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_filaments_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t filaments_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/filament-catalog");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"filaments:delete"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_filaments_delete_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+// ---- spool lifecycle actions + AMS slot assignments ------------------------
+
+esp_err_t spools_action_post_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/inventory/spools");
+  int64_t id = 0;
+  if (!(segs.size() == 2 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  const std::string &action = segs[1];
+  if (action != "archive" && action != "restore" && action != "reset-consumed-counter") {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"inventory:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = nullptr;
+  if (action == "archive") {
+    resp = bam_spools_archive_json(id, &status);
+  } else if (action == "restore") {
+    resp = bam_spools_restore_json(id, &status);
+  } else {
+    resp = bam_spools_reset_consumed_json(id, &status);
+  }
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t assignments_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"inventory:view_assignments"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  bool has_filter = false;
+  int64_t printer_id = 0;
+  std::string pid_s;
+  if (query_value(req, "printer_id", pid_s)) {
+    if (!parse_positive_id(pid_s, &printer_id)) return send_error_json(req, 422, "Invalid request");
+    has_filter = true;
+  }
+  int status = 500;
+  cJSON *resp = bam_assignments_list_json(has_filter, printer_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t assignments_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"inventory:update"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_assignments_create_json(caller.has_user ? caller.user_id : 0, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t assignments_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/inventory/assignments");
+  int64_t printer_id = 0, ams_id = 0, tray_id = 0;
+  if (!(segs.size() == 3 && parse_positive_id(segs[0], &printer_id) && parse_nonneg_id(segs[1], &ams_id) &&
+        parse_nonneg_id(segs[2], &tray_id))) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"inventory:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_assignments_delete_json(printer_id, ams_id, tray_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+// ---- /api/v1/printer-locations (Phase 2b) ----------------------------------
+
+esp_err_t printer_locations_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printer_locations_list_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t printer_locations_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printer_locations_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t printer_locations_update_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:update"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printer_locations_update_json(&caller, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t printer_locations_delete_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:update"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printer_locations_delete_json(&caller, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t printer_locations_assign_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:update"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_printer_locations_assign_json(&caller, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -1034,7 +1279,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.server_port = BAM_HTTP_PORT;
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 80;
+  cfg.max_uri_handlers = 96;
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
@@ -1086,6 +1331,34 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/inventory/spools/*", HTTP_GET, spools_get_handler);
   register_uri(s_httpd, "/api/v1/inventory/spools/*", HTTP_PATCH, spools_patch_handler);
   register_uri(s_httpd, "/api/v1/inventory/spools/*", HTTP_DELETE, spools_delete_handler);
+  register_uri(s_httpd, "/api/v1/inventory/spools/*", HTTP_POST, spools_action_post_handler);
+
+  // Phase-2b: filament catalog + AMS slot assignments.
+  register_uri(s_httpd, "/api/v1/filament-catalog", HTTP_GET, filaments_list_handler);
+  register_uri(s_httpd, "/api/v1/filament-catalog/", HTTP_GET, filaments_list_handler);
+  register_uri(s_httpd, "/api/v1/filament-catalog", HTTP_POST, filaments_create_handler);
+  register_uri(s_httpd, "/api/v1/filament-catalog/", HTTP_POST, filaments_create_handler);
+  register_uri(s_httpd, "/api/v1/filament-catalog/seed-defaults", HTTP_POST, filaments_seed_defaults_handler);
+  register_uri(s_httpd, "/api/v1/filament-catalog/calculate-cost", HTTP_POST, filaments_calculate_cost_handler);
+  register_uri(s_httpd, "/api/v1/filament-catalog/*", HTTP_GET, filaments_get_handler);
+  register_uri(s_httpd, "/api/v1/filament-catalog/*", HTTP_PATCH, filaments_patch_handler);
+  register_uri(s_httpd, "/api/v1/filament-catalog/*", HTTP_DELETE, filaments_delete_handler);
+  register_uri(s_httpd, "/api/v1/inventory/assignments", HTTP_GET, assignments_list_handler);
+  register_uri(s_httpd, "/api/v1/inventory/assignments/", HTTP_GET, assignments_list_handler);
+  register_uri(s_httpd, "/api/v1/inventory/assignments", HTTP_POST, assignments_create_handler);
+  register_uri(s_httpd, "/api/v1/inventory/assignments/", HTTP_POST, assignments_create_handler);
+  register_uri(s_httpd, "/api/v1/inventory/assignments/*", HTTP_DELETE, assignments_delete_handler);
+
+  // Phase-2b: printer locations (styled groups unioned with printers.location).
+  register_uri(s_httpd, "/api/v1/printer-locations", HTTP_GET, printer_locations_list_handler);
+  register_uri(s_httpd, "/api/v1/printer-locations/", HTTP_GET, printer_locations_list_handler);
+  register_uri(s_httpd, "/api/v1/printer-locations", HTTP_POST, printer_locations_create_handler);
+  register_uri(s_httpd, "/api/v1/printer-locations/", HTTP_POST, printer_locations_create_handler);
+  register_uri(s_httpd, "/api/v1/printer-locations", HTTP_PATCH, printer_locations_update_handler);
+  register_uri(s_httpd, "/api/v1/printer-locations/", HTTP_PATCH, printer_locations_update_handler);
+  register_uri(s_httpd, "/api/v1/printer-locations/delete", HTTP_POST, printer_locations_delete_handler);
+  register_uri(s_httpd, "/api/v1/printer-locations/assign", HTTP_POST, printer_locations_assign_handler);
+
   // Phase-1c admin API: API keys, users, groups (permission-gated).
   register_uri(s_httpd, "/api/v1/api-keys", HTTP_GET, api_keys_list_handler);
   register_uri(s_httpd, "/api/v1/api-keys/", HTTP_GET, api_keys_list_handler);

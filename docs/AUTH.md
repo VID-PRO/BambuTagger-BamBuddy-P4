@@ -335,8 +335,9 @@ loss. To keep JWTs, `password_changed_at` and rate limits consistent:
 - `auth_rate_limit_events` — `username, event_type, occurred_at` (login, password-change and
   `2fa_attempt` buckets)
 
-Phase 2a adds the domain tables (`printers`, `locations`, `spool`) and bumps the schema to v5 —
-see [DOMAIN.md](DOMAIN.md) and `docs/STORAGE.md` (14 tables in total).
+Phase 2b adds the domain tables (`printers`, `locations`, `spool`, `filaments`, `spool_assignment`,
+`printer_locations`) and bumps the schema to v7 - see [DOMAIN.md](DOMAIN.md) and `docs/STORAGE.md`
+(17 tables in total).
 
 Auth state flags (`auth_enabled`, `setup_completed`, `session_max_hours`,
 `local_login_enabled`, `advanced_auth_enabled`) are stored in the existing `settings` table,

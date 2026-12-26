@@ -38,7 +38,7 @@ import struct
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 SIM_WEB = ROOT / "tools" / "sim_web"
@@ -282,8 +282,48 @@ CREATE TABLE IF NOT EXISTS spool (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_spool_location_id ON spool (location_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '5')
-  ON CONFLICT(key) DO UPDATE SET value='5';
+CREATE TABLE IF NOT EXISTS filaments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(100) NOT NULL,
+  type VARCHAR(50) NOT NULL,
+  brand VARCHAR(100),
+  color VARCHAR(50),
+  color_hex VARCHAR(7),
+  cost_per_kg REAL DEFAULT 25.0,
+  spool_weight_g REAL DEFAULT 1000.0,
+  currency VARCHAR(3) DEFAULT 'USD',
+  density REAL,
+  print_temp_min INTEGER,
+  print_temp_max INTEGER,
+  bed_temp_min INTEGER,
+  bed_temp_max INTEGER,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS spool_assignment (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  spool_id INTEGER NOT NULL REFERENCES spool (id) ON DELETE CASCADE,
+  printer_id INTEGER NOT NULL REFERENCES printers (id) ON DELETE CASCADE,
+  ams_id INTEGER NOT NULL,
+  tray_id INTEGER NOT NULL,
+  fingerprint_color VARCHAR(8),
+  fingerprint_type VARCHAR(50),
+  assigned_by_user_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (printer_id, ams_id, tray_id)
+);
+CREATE INDEX IF NOT EXISTS ix_spool_assignment_spool_id ON spool_assignment (spool_id);
+CREATE INDEX IF NOT EXISTS ix_spool_assignment_printer_id ON spool_assignment (printer_id);
+CREATE TABLE IF NOT EXISTS printer_locations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(100) NOT NULL UNIQUE,
+  icon VARCHAR(50),
+  color VARCHAR(7),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '7')
+  ON CONFLICT(key) DO UPDATE SET value='7';
 """
 
 STATE: dict[str, object] = {}
@@ -2670,7 +2710,7 @@ def printers_create(payload: object) -> tuple[int, object]:
             "ip_address": _req_str(payload, "ip_address", 253),
             "access_code": _req_str(payload, "access_code", 20),
             "model": _opt_str(payload, "model", 50),
-            "location": _opt_str(payload, "location", 100),
+            "location": _normalize_location_name(payload.get("location")),
             "auto_archive": _opt_bool(payload, "auto_archive", True),
             "external_camera_url": _opt_str(payload, "external_camera_url", 500),
             "external_camera_type": _opt_str(payload, "external_camera_type", 20),
@@ -2720,10 +2760,13 @@ def printers_update(printer_id: int, payload: object) -> tuple[int, object]:
                 updates["ip_address"] = _req_str(payload, "ip_address", 253)
             if payload.get("access_code") is not None:
                 updates["access_code"] = _req_str(payload, "access_code", 20)
-            for key, max_len in (("model", 50), ("location", 100), ("external_camera_url", 500),
+            for key, max_len in (("model", 50), ("external_camera_url", 500),
                                  ("external_camera_type", 20), ("external_camera_snapshot_url", 500)):
                 if payload.get(key) is not None:
                     updates[key] = _opt_str(payload, key, max_len)
+            if "location" in payload:
+                # normalize_location_name: null or blank clears the location.
+                updates["location"] = _normalize_location_name(payload["location"])
             for key in ("is_active", "auto_archive", "external_camera_enabled", "camera_light_auto",
                         "plate_detection_enabled", "plate_changer_show_count", "require_plate_clear"):
                 if payload.get(key) is not None:
@@ -2771,6 +2814,7 @@ def printers_delete(printer_id: int) -> tuple[int, object]:
         if _load_printer(con, printer_id) is None:
             return 404, {"detail": "Printer not found"}
         con.execute("DELETE FROM group_printers WHERE printer_id = ?", (printer_id,))
+        con.execute("DELETE FROM spool_assignment WHERE printer_id = ?", (printer_id,))
         con.execute("DELETE FROM printers WHERE id = ?", (printer_id,))
         con.commit()
         return 200, {"message": "Printer deleted successfully"}
@@ -3169,11 +3213,694 @@ def spools_delete(spool_id: int) -> tuple[int, object]:
     try:
         if _load_spool(con, spool_id) is None:
             return 404, {"detail": "Spool not found"}
+        con.execute("DELETE FROM spool_assignment WHERE spool_id = ?", (spool_id,))
         con.execute("DELETE FROM spool WHERE id = ?", (spool_id,))
         con.commit()
         return 200, {"status": "deleted"}
     finally:
         con.close()
+
+
+# ---- Phase 2b: filament catalog, spool lifecycle, AMS assignments -----------
+
+_FILAMENT_COLUMNS = (
+    "id, name, type, brand, color, color_hex, cost_per_kg, spool_weight_g, currency, density, print_temp_min, "
+    "print_temp_max, bed_temp_min, bed_temp_max, created_at, updated_at"
+)
+_FILAMENT_DEFAULTS = [
+    {"name": "Generic PLA", "type": "PLA", "cost_per_kg": 20.0, "print_temp_min": 190, "print_temp_max": 220,
+     "bed_temp_min": 50, "bed_temp_max": 60, "density": 1.24},
+    {"name": "Generic PETG", "type": "PETG", "cost_per_kg": 25.0, "print_temp_min": 230, "print_temp_max": 250,
+     "bed_temp_min": 70, "bed_temp_max": 80, "density": 1.27},
+    {"name": "Generic ABS", "type": "ABS", "cost_per_kg": 22.0, "print_temp_min": 230, "print_temp_max": 260,
+     "bed_temp_min": 90, "bed_temp_max": 110, "density": 1.04},
+    {"name": "Generic TPU", "type": "TPU", "cost_per_kg": 35.0, "print_temp_min": 220, "print_temp_max": 250,
+     "bed_temp_min": 40, "bed_temp_max": 60, "density": 1.21},
+    {"name": "Generic ASA", "type": "ASA", "cost_per_kg": 28.0, "print_temp_min": 240, "print_temp_max": 260,
+     "bed_temp_min": 90, "bed_temp_max": 110, "density": 1.07},
+    {"name": "Bambu PLA Basic", "type": "PLA", "brand": "Bambu Lab", "cost_per_kg": 20.0, "print_temp_min": 190,
+     "print_temp_max": 220, "bed_temp_min": 35, "bed_temp_max": 55, "density": 1.24},
+    {"name": "Bambu PLA Matte", "type": "PLA", "brand": "Bambu Lab", "cost_per_kg": 25.0, "print_temp_min": 190,
+     "print_temp_max": 220, "bed_temp_min": 35, "bed_temp_max": 55, "density": 1.24},
+    {"name": "Bambu PETG Basic", "type": "PETG", "brand": "Bambu Lab", "cost_per_kg": 25.0, "print_temp_min": 250,
+     "print_temp_max": 270, "bed_temp_min": 70, "bed_temp_max": 80, "density": 1.27},
+    {"name": "Bambu ABS", "type": "ABS", "brand": "Bambu Lab", "cost_per_kg": 30.0, "print_temp_min": 260,
+     "print_temp_max": 280, "bed_temp_min": 90, "bed_temp_max": 100, "density": 1.04},
+]
+
+
+def _valid_color_hex(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", value) is not None
+
+
+def _load_filament(con: sqlite3.Connection, filament_id: int) -> dict | None:
+    row = con.execute(f"SELECT {_FILAMENT_COLUMNS} FROM filaments WHERE id = ?", (filament_id,)).fetchone()
+    return None if row is None else dict(row)
+
+
+def _filament_response(f: dict) -> dict:
+    return {
+        "name": f["name"], "type": f["type"], "brand": f["brand"], "color": f["color"],
+        "color_hex": f["color_hex"], "cost_per_kg": float(f["cost_per_kg"]),
+        "spool_weight_g": float(f["spool_weight_g"]), "currency": f["currency"], "density": f["density"],
+        "print_temp_min": f["print_temp_min"], "print_temp_max": f["print_temp_max"],
+        "bed_temp_min": f["bed_temp_min"], "bed_temp_max": f["bed_temp_max"], "id": int(f["id"]),
+        "created_at": _iso(f["created_at"]), "updated_at": _iso(f["updated_at"]),
+    }
+
+
+def filaments_list() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute(f"SELECT {_FILAMENT_COLUMNS} FROM filaments ORDER BY type, name, id").fetchall()
+        return 200, [_filament_response(dict(r)) for r in rows]
+    finally:
+        con.close()
+
+
+def filaments_get(filament_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        f = _load_filament(con, filament_id)
+        if f is None:
+            return 404, {"detail": "Filament not found"}
+        return 200, _filament_response(f)
+    finally:
+        con.close()
+
+
+def filaments_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        fields: dict[str, object] = {
+            "name": _req_str(payload, "name", 100),
+            "type": _req_str(payload, "type", 50),
+            "brand": _opt_str(payload, "brand", 100),
+            "color": _opt_str(payload, "color", 50),
+            "color_hex": _opt_str(payload, "color_hex", 7),
+            "cost_per_kg": _opt_num(payload, "cost_per_kg", 25.0),
+            "spool_weight_g": _opt_num(payload, "spool_weight_g", 1000.0),
+            "currency": _opt_str(payload, "currency", 8) if payload.get("currency") is not None else "USD",
+            "density": _opt_num(payload, "density", None),
+            "print_temp_min": _opt_int(payload, "print_temp_min", None),
+            "print_temp_max": _opt_int(payload, "print_temp_max", None),
+            "bed_temp_min": _opt_int(payload, "bed_temp_min", None),
+            "bed_temp_max": _opt_int(payload, "bed_temp_max", None),
+        }
+        if not fields["currency"]:
+            raise _ValidationError(422)
+        if fields["color_hex"] is not None and not _valid_color_hex(fields["color_hex"]):
+            raise _ValidationError(422)
+        con = db_connect()
+        try:
+            cols = list(fields.keys())
+            cur = con.execute(
+                f"INSERT INTO filaments ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                [fields[c] for c in cols],
+            )
+            con.commit()
+            return 200, _filament_response(_load_filament(con, int(cur.lastrowid)))
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def filaments_update(filament_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        existing = _load_filament(con, filament_id)
+        if existing is None:
+            return 404, {"detail": "Filament not found"}
+        try:
+            if not isinstance(payload, dict):
+                raise _ValidationError(422)
+            f = dict(existing)
+            if payload.get("name") is not None:
+                f["name"] = _req_str(payload, "name", 100)
+            if payload.get("type") is not None:
+                f["type"] = _req_str(payload, "type", 50)
+            for key, max_len in (("brand", 100), ("color", 50), ("color_hex", 7)):
+                if key in payload:
+                    if payload[key] is None:
+                        f[key] = None
+                    elif key == "color_hex":
+                        value = _opt_str(payload, key, max_len)
+                        if value is None or not _valid_color_hex(value):
+                            raise _ValidationError(422)
+                        f[key] = value
+                    else:
+                        f[key] = _opt_str(payload, key, max_len)
+            if payload.get("currency") is not None:
+                currency = _opt_str(payload, "currency", 8)
+                if not currency:
+                    raise _ValidationError(422)
+                f["currency"] = currency
+            if payload.get("cost_per_kg") is not None:
+                f["cost_per_kg"] = _opt_num(payload, "cost_per_kg", 25.0)
+            if payload.get("spool_weight_g") is not None:
+                f["spool_weight_g"] = _opt_num(payload, "spool_weight_g", 1000.0)
+            if "density" in payload:
+                f["density"] = None if payload["density"] is None else _opt_num(payload, "density", None)
+            for key in ("print_temp_min", "print_temp_max", "bed_temp_min", "bed_temp_max"):
+                if key in payload:
+                    f[key] = None if payload[key] is None else _opt_int(payload, key, None)
+            cols = [c for c in _FILAMENT_COLUMNS.split(", ") if c not in ("id", "created_at", "updated_at")]
+            con.execute(
+                f"UPDATE filaments SET {', '.join(f'{c} = ?' for c in cols)}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [*[f[c] for c in cols], filament_id],
+            )
+            con.commit()
+            return 200, _filament_response(_load_filament(con, filament_id))
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+    finally:
+        con.close()
+
+
+def filaments_delete(filament_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _load_filament(con, filament_id) is None:
+            return 404, {"detail": "Filament not found"}
+        con.execute("DELETE FROM filaments WHERE id = ?", (filament_id,))
+        con.commit()
+        return 200, {"status": "deleted"}
+    finally:
+        con.close()
+
+
+def filaments_by_type(type_substr: str) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    needle = (type_substr or "").lower()
+    con = db_connect()
+    try:
+        rows = con.execute(f"SELECT {_FILAMENT_COLUMNS} FROM filaments ORDER BY name, id").fetchall()
+        return 200, [_filament_response(dict(r)) for r in rows if needle in (r["type"] or "").lower()]
+    finally:
+        con.close()
+
+
+def filaments_calculate_cost(filament_id: int, weight_grams: float) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not math.isfinite(weight_grams):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        f = _load_filament(con, filament_id)
+        if f is None:
+            return 404, {"detail": "Filament not found"}
+        cost = round((weight_grams / 1000.0) * float(f["cost_per_kg"]) + 0.0, 2)
+        return 200, {"filament_id": int(f["id"]), "filament_name": f["name"], "weight_grams": weight_grams,
+                     "cost": cost, "currency": f["currency"]}
+    finally:
+        con.close()
+
+
+def filaments_seed_defaults() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    created = 0
+    con = db_connect()
+    try:
+        for d in _FILAMENT_DEFAULTS:
+            if con.execute("SELECT 1 FROM filaments WHERE name = ? AND type = ? LIMIT 1", (d["name"], d["type"])).fetchone():
+                continue
+            cols = list(d.keys())
+            con.execute(
+                f"INSERT INTO filaments ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                [d[c] for c in cols],
+            )
+            created += 1
+        con.commit()
+        return 200, {"created": created, "message": f"Created {created} default filaments"}
+    finally:
+        con.close()
+
+
+def spools_archive(spool_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _load_spool(con, spool_id) is None:
+            return 404, {"detail": "Spool not found"}
+        con.execute("UPDATE spool SET archived_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (spool_id,))
+        con.execute("DELETE FROM spool_assignment WHERE spool_id = ?", (spool_id,))
+        con.commit()
+        return 200, _spool_response(_load_spool(con, spool_id))
+    finally:
+        con.close()
+
+
+def spools_restore(spool_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _load_spool(con, spool_id) is None:
+            return 404, {"detail": "Spool not found"}
+        con.execute("UPDATE spool SET archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (spool_id,))
+        con.commit()
+        return 200, _spool_response(_load_spool(con, spool_id))
+    finally:
+        con.close()
+
+
+def spools_reset_consumed(spool_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _load_spool(con, spool_id) is None:
+            return 404, {"detail": "Spool not found"}
+        con.execute(
+            "UPDATE spool SET weight_used_baseline = weight_used, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (spool_id,),
+        )
+        con.commit()
+        return 200, _spool_response(_load_spool(con, spool_id))
+    finally:
+        con.close()
+
+
+_ASSIGNMENT_COLUMNS = "id, spool_id, printer_id, ams_id, tray_id, fingerprint_color, fingerprint_type, created_at"
+
+
+def _assignment_response(con: sqlite3.Connection, row: sqlite3.Row | dict) -> dict:
+    printer = con.execute("SELECT name, model FROM printers WHERE id = ?", (row["printer_id"],)).fetchone()
+    spool = _load_spool(con, int(row["spool_id"]))
+    return {
+        "id": int(row["id"]), "spool_id": int(row["spool_id"]), "printer_id": int(row["printer_id"]),
+        "printer_name": printer["name"] if printer else None,
+        "ams_id": int(row["ams_id"]), "tray_id": int(row["tray_id"]),
+        "fingerprint_color": row["fingerprint_color"], "fingerprint_type": row["fingerprint_type"],
+        "created_at": _iso(row["created_at"]),
+        "spool": _spool_response(spool) if spool else None,
+        "configured": False, "pending_config": False, "printer_offline": True,
+        "ams_label": None, "printer_model": (printer["model"] if printer else None),
+    }
+
+
+def assignments_list(printer_id: int | None = None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        sql = f"SELECT {_ASSIGNMENT_COLUMNS} FROM spool_assignment "
+        params: tuple = ()
+        if printer_id is not None:
+            sql += "WHERE printer_id = ? "
+            params = (printer_id,)
+        sql += "ORDER BY id"
+        rows = con.execute(sql, params).fetchall()
+        return 200, [_assignment_response(con, r) for r in rows]
+    finally:
+        con.close()
+
+
+def assignments_create(assigned_by_user_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        spool_id = _opt_int(payload, "spool_id", None)
+        printer_id = _opt_int(payload, "printer_id", None)
+        ams_id = _opt_int(payload, "ams_id", None)
+        tray_id = _opt_int(payload, "tray_id", None)
+        if spool_id is None or printer_id is None or ams_id is None or tray_id is None:
+            raise _ValidationError(422)
+        if spool_id <= 0 or printer_id <= 0:
+            raise _ValidationError(422)
+        move = _opt_bool(payload, "move", False)
+        con = db_connect()
+        try:
+            if _load_printer(con, printer_id) is None:
+                return 404, {"detail": "Printer not found"}
+            spool = _load_spool(con, spool_id)
+            if spool is None:
+                return 404, {"detail": "Spool not found"}
+            if spool["archived_at"] is not None:
+                return 400, {"detail": "Cannot assign an archived spool"}
+            user_value = assigned_by_user_id if assigned_by_user_id and assigned_by_user_id > 0 else None
+            try:
+                if move:
+                    con.execute("DELETE FROM spool_assignment WHERE spool_id = ?", (spool_id,))
+                con.execute(
+                    "INSERT INTO spool_assignment (spool_id, printer_id, ams_id, tray_id, fingerprint_color, "
+                    "fingerprint_type, assigned_by_user_id, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(printer_id, ams_id, tray_id) DO UPDATE SET spool_id = excluded.spool_id, "
+                    "fingerprint_color = NULL, fingerprint_type = NULL, assigned_by_user_id = excluded.assigned_by_user_id, "
+                    "created_at = CURRENT_TIMESTAMP",
+                    (spool_id, printer_id, ams_id, tray_id, user_value),
+                )
+                con.commit()
+            except sqlite3.Error:
+                con.rollback()
+                return 500, {"detail": "Failed to assign spool"}
+            row = con.execute(
+                f"SELECT {_ASSIGNMENT_COLUMNS} FROM spool_assignment WHERE printer_id = ? AND ams_id = ? AND tray_id = ?",
+                (printer_id, ams_id, tray_id),
+            ).fetchone()
+            return 200, _assignment_response(con, row)
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def assignments_delete(printer_id: int, ams_id: int, tray_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        cur = con.execute(
+            "DELETE FROM spool_assignment WHERE printer_id = ? AND ams_id = ? AND tray_id = ?",
+            (printer_id, ams_id, tray_id),
+        )
+        con.commit()
+        if cur.rowcount == 0:
+            return 404, {"detail": "Assignment not found"}
+        return 200, {"status": "deleted"}
+    finally:
+        con.close()
+
+
+# ---- Phase 2b: printer locations (upstream #2962) ---------------------------
+
+_ICON_RE = re.compile(r"^[a-z0-9-]{1,50}$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_DUPLICATE_LOCATION = "A location with this name already exists"
+
+
+def _normalize_location_name(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _ValidationError(422)
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > 100:
+        raise _ValidationError(422)
+    return value
+
+
+def _existing_location_name(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _ValidationError(422)
+    return value.strip()
+
+
+def _style_field(payload: dict, key: str, pattern: re.Pattern[str]) -> tuple[bool, str | None]:
+    if key not in payload:
+        return False, None
+    value = payload[key]
+    if value is None:
+        return True, None
+    if not isinstance(value, str):
+        raise _ValidationError(422)
+    if not value.strip():
+        return True, None
+    if pattern.fullmatch(value) is None:
+        raise _ValidationError(422)
+    return True, value
+
+
+def _printer_location_counts(con: sqlite3.Connection) -> dict[str, int]:
+    rows = con.execute(
+        "SELECT location, count(*) FROM printers WHERE location IS NOT NULL AND trim(location) <> '' "
+        "GROUP BY location"
+    ).fetchall()
+    return {r[0]: int(r[1]) for r in rows}
+
+
+def _printer_location_name_taken(con: sqlite3.Connection, name: str, ignore: str | None = None) -> bool:
+    key = name.casefold()
+    rows = [r[0] for r in con.execute("SELECT name FROM printer_locations").fetchall()]
+    used = [r[0] for r in con.execute(
+        "SELECT DISTINCT location FROM printers WHERE location IS NOT NULL AND trim(location) <> ''"
+    ).fetchall()]
+    return any(n.casefold() == key and n != ignore for n in (*rows, *used))
+
+
+def _printer_location_conflicts(con: sqlite3.Connection, name: str) -> bool:
+    if con.execute("SELECT 1 FROM printer_locations WHERE name = ?", (name,)).fetchone():
+        return False
+    if name in _printer_location_counts(con):
+        return False
+    return _printer_location_name_taken(con, name)
+
+
+def _natural_sort_key(value: str) -> list[tuple[int, object]]:
+    out: list[tuple[int, object]] = []
+    for chunk in re.split(r"(\d+)", value):
+        if chunk.isdigit():
+            out.append((0, int(chunk)))
+        else:
+            out.append((1, chunk.lower()))
+    return out
+
+
+def _location_grantees(con: sqlite3.Connection, names) -> list[str]:
+    out: set[str] = set()
+    for name in names:
+        for row in con.execute(
+            "SELECT DISTINCT g.name FROM group_locations gl JOIN groups g ON g.id = gl.group_id "
+            "WHERE gl.location = ?", (name,),
+        ).fetchall():
+            out.add(row[0])
+    return sorted(out)
+
+
+def _check_location_access_change(con: sqlite3.Connection, caller: dict, grantees: list[str]):
+    if not grantees or not _setting_bool(con, "auth_enabled", False):
+        return None
+    if caller.get("has_user") and caller.get("is_admin"):
+        return None
+    detail = ("This changes which printers the groups " + ", ".join(grantees)
+              + " can access through their locations. Only an admin can do that.")
+    return 403, {"detail": detail}
+
+
+def printer_locations_list() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        counts = _printer_location_counts(con)
+        rows = con.execute("SELECT * FROM printer_locations ORDER BY id").fetchall()
+        out: dict[str, dict] = {
+            r["name"]: {"id": int(r["id"]), "name": r["name"], "icon": r["icon"], "color": r["color"],
+                        "printer_count": counts.get(r["name"], 0)}
+            for r in rows
+        }
+        for name, count in counts.items():
+            if name not in out:
+                out[name] = {"id": None, "name": name, "icon": None, "color": None, "printer_count": count}
+        return 200, sorted(out.values(), key=lambda loc: _natural_sort_key(loc["name"]))
+    finally:
+        con.close()
+
+
+def printer_locations_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        name = _normalize_location_name(payload.get("name"))
+        if name is None:
+            raise _ValidationError(422)
+        _, icon = _style_field(payload, "icon", _ICON_RE)
+        _, color = _style_field(payload, "color", _HEX_COLOR_RE)
+        con = db_connect()
+        try:
+            if con.execute("SELECT 1 FROM printer_locations WHERE name = ?", (name,)).fetchone() \
+                    or _printer_location_conflicts(con, name):
+                return 409, {"detail": _DUPLICATE_LOCATION}
+            cur = con.execute(
+                "INSERT INTO printer_locations (name, icon, color) VALUES (?, ?, ?)", (name, icon, color),
+            )
+            con.commit()
+            row = con.execute("SELECT * FROM printer_locations WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            return 201, {"id": int(row["id"]), "name": row["name"], "icon": row["icon"], "color": row["color"],
+                         "printer_count": _printer_location_counts(con).get(name, 0)}
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def printer_locations_update(caller: dict, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict) or payload.get("name") is None:
+            raise _ValidationError(422)
+        name = _existing_location_name(payload["name"])
+        new_name = None
+        if payload.get("new_name") is not None:
+            new_name = _normalize_location_name(payload["new_name"])
+            if new_name is None:
+                raise _ValidationError(422)
+        icon_p, icon = _style_field(payload, "icon", _ICON_RE)
+        color_p, color = _style_field(payload, "color", _HEX_COLOR_RE)
+        con = db_connect()
+        try:
+            row = con.execute("SELECT * FROM printer_locations WHERE name = ?", (name,)).fetchone()
+            counts = _printer_location_counts(con)
+            if row is None and name not in counts:
+                return 404, {"detail": "Location not found"}
+            final_name = name
+            if new_name is not None and new_name != name:
+                if _printer_location_name_taken(con, new_name, ignore=name):
+                    return 409, {"detail": _DUPLICATE_LOCATION}
+                err = _check_location_access_change(con, caller, _location_grantees(con, [new_name]))
+                if err is not None:
+                    return err
+                con.execute(
+                    "UPDATE printers SET location = ?, updated_at = CURRENT_TIMESTAMP WHERE location = ?",
+                    (new_name, name),
+                )
+                holders = [r[0] for r in con.execute(
+                    "SELECT group_id FROM group_locations WHERE location = ?", (name,)).fetchall()]
+                if holders:
+                    con.execute("DELETE FROM group_locations WHERE location = ?", (name,))
+                    for gid in holders:
+                        con.execute(
+                            "INSERT OR IGNORE INTO group_locations (group_id, location) VALUES (?, ?)",
+                            (gid, new_name),
+                        )
+                final_name = new_name
+            if row is None:
+                final_icon = icon if icon_p else None
+                final_color = color if color_p else None
+                cur = con.execute(
+                    "INSERT INTO printer_locations (name, icon, color) VALUES (?, ?, ?)",
+                    (final_name, final_icon, final_color),
+                )
+                row_id = int(cur.lastrowid)
+            else:
+                final_icon = icon if icon_p else row["icon"]
+                final_color = color if color_p else row["color"]
+                con.execute(
+                    "UPDATE printer_locations SET name = ?, icon = ?, color = ?, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE id = ?", (final_name, final_icon, final_color, row["id"]),
+                )
+                row_id = int(row["id"])
+            con.commit()
+            return 200, {"id": row_id, "name": final_name, "icon": final_icon, "color": final_color,
+                         "printer_count": _printer_location_counts(con).get(final_name, 0)}
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def printer_locations_delete(caller: dict, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        raw_names = payload.get("names")
+        if not isinstance(raw_names, list) or not (1 <= len(raw_names) <= 500):
+            raise _ValidationError(422)
+        names: list[str] = []
+        for raw in raw_names:
+            name = _existing_location_name(raw)
+            if name not in names:
+                names.append(name)
+        con = db_connect()
+        try:
+            err = _check_location_access_change(con, caller, _location_grantees(con, names))
+            if err is not None:
+                return err
+            counts = _printer_location_counts(con)
+            rows = {r["name"] for r in con.execute("SELECT name FROM printer_locations").fetchall()}
+            deleted = sum(1 for name in names if name in rows or name in counts)
+            ungrouped = 0
+            for name in names:
+                cur = con.execute(
+                    "UPDATE printers SET location = NULL, updated_at = CURRENT_TIMESTAMP WHERE location = ?",
+                    (name,),
+                )
+                ungrouped += cur.rowcount
+                con.execute("DELETE FROM printer_locations WHERE name = ?", (name,))
+                con.execute("DELETE FROM group_locations WHERE location = ?", (name,))
+            con.commit()
+            return 200, {"deleted": deleted, "printers_ungrouped": ungrouped}
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def printer_locations_assign(caller: dict, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        raw_ids = payload.get("printer_ids")
+        if not isinstance(raw_ids, list) or not (1 <= len(raw_ids) <= 1000):
+            raise _ValidationError(422)
+        ids: list[int] = []
+        for raw in raw_ids:
+            if not _is_integer(raw):
+                raise _ValidationError(422)
+            if raw not in ids:
+                ids.append(raw)
+        location = _normalize_location_name(payload.get("location"))
+        con = db_connect()
+        try:
+            if location is not None and _printer_location_conflicts(con, location):
+                return 409, {"detail": _DUPLICATE_LOCATION}
+            rows: dict[int, sqlite3.Row] = {}
+            missing: list[int] = []
+            for pid in ids:
+                row = _load_printer(con, pid)
+                if row is None:
+                    missing.append(pid)
+                else:
+                    rows[pid] = row
+            if missing:
+                return 404, {"detail": "Printer not found: " + ", ".join(str(v) for v in sorted(missing))}
+            leaving = {row["location"] for row in rows.values() if row["location"] != location}
+            if leaving:
+                # A granted target counts too: moving printers into it changes access (#1727).
+                names = [n for n in leaving if n] + ([location] if location else [])
+                err = _check_location_access_change(con, caller, _location_grantees(con, names))
+                if err is not None:
+                    return err
+            moved = 0
+            for pid in ids:
+                cur = con.execute(
+                    "UPDATE printers SET location = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (location, pid),
+                )
+                moved += cur.rowcount
+            con.commit()
+            return 200, {"moved": moved}
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
 
 
 # ---- settings subset (mirrors components/bam_storage/bam_storage.cpp) ------
@@ -3678,9 +4405,16 @@ class Handler(BaseHTTPRequestHandler):
         return (not caller.get("auth_enabled")) or bool(caller.get("is_admin")) or bool(caller.get("via_jwt"))
 
     def _domain_request(self, path: str, method: str, query: str = "") -> bool:
-        printer_prefixes = ("/api/v1/printers", "/api/v1/inventory/locations", "/api/v1/inventory/spools")
+        printer_prefixes = ("/api/v1/printers", "/api/v1/inventory/locations", "/api/v1/inventory/spools",
+                            "/api/v1/filament-catalog", "/api/v1/inventory/assignments",
+                            "/api/v1/printer-locations")
         if not any(path == prefix or path.startswith(prefix + "/") for prefix in printer_prefixes):
             return False
+        if (path == "/api/v1/filament-catalog" or path.startswith("/api/v1/filament-catalog/")
+                or path == "/api/v1/inventory/assignments" or path.startswith("/api/v1/inventory/assignments/")):
+            return self._catalog_request(path, method, query)
+        if path == "/api/v1/printer-locations" or path.startswith("/api/v1/printer-locations/"):
+            return self._printer_locations_request(path, method)
         segs = [s for s in path.split("/") if s]
         if path == "/api/v1/printers" or path.startswith("/api/v1/printers/"):
             rest = segs[3:]
@@ -3803,6 +4537,20 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             self._error(405, "Method Not Allowed")
             return True
+        if (method == "POST" and len(rest) == 2 and rest[0].isdigit()
+                and rest[1] in ("archive", "restore", "reset-consumed-counter")):
+            res = self._authorize(("inventory:update",))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return True
+            action_id = int(rest[0])
+            if rest[1] == "archive":
+                self._result(*spools_archive(action_id))
+            elif rest[1] == "restore":
+                self._result(*spools_restore(action_id))
+            else:
+                self._result(*spools_reset_consumed(action_id))
+            return True
         if len(rest) != 1 or not rest[0].isdigit():
             self._error(404, "Not Found")
             return True
@@ -3827,6 +4575,182 @@ class Handler(BaseHTTPRequestHandler):
             return True
         self._result(*spools_delete(spool_id))
         return True
+
+    def _printer_locations_request(self, path: str, method: str) -> bool:
+        segs = [s for s in path.split("/") if s]
+        rest = segs[3:]
+        if not rest:
+            spec = {"GET": ("printers:read",), "POST": ("printers:update",),
+                    "PATCH": ("printers:update",)}.get(method)
+            if spec is None:
+                self._error(405, "Method Not Allowed")
+                return True
+            res = self._authorize(spec)
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return True
+            if method == "GET":
+                self._result(*printer_locations_list())
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            if method == "POST":
+                self._result(*printer_locations_create(payload))
+            else:
+                self._result(*printer_locations_update(res["caller"], payload))
+            return True
+        if len(rest) == 1 and rest[0] in ("delete", "assign"):
+            if method != "POST":
+                self._error(405, "Method Not Allowed")
+                return True
+            res = self._authorize(("printers:update",))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            if rest[0] == "delete":
+                self._result(*printer_locations_delete(res["caller"], payload))
+            else:
+                self._result(*printer_locations_assign(res["caller"], payload))
+            return True
+        self._error(404, "Not Found")
+        return True
+
+    def _catalog_request(self, path: str, method: str, query: str) -> bool:
+        segs = [s for s in path.split("/") if s]
+        if path == "/api/v1/filament-catalog" or path.startswith("/api/v1/filament-catalog/"):
+            rest = segs[3:]
+            if not rest:
+                if method == "GET":
+                    res = self._authorize(("filaments:read",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    self._result(*filaments_list())
+                    return True
+                if method == "POST":
+                    res = self._authorize(("filaments:create",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    payload, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                    self._result(*filaments_create(payload))
+                    return True
+                self._error(405, "Method Not Allowed")
+                return True
+            if rest == ["seed-defaults"] and method == "POST":
+                res = self._authorize(("filaments:create",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*filaments_seed_defaults())
+                return True
+            if rest == ["calculate-cost"] and method == "POST":
+                res = self._authorize(("filaments:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                params: dict[str, str] = {}
+                for pair in query.split("&"):
+                    key, _, value = pair.partition("=")
+                    params[unquote(key)] = unquote(value)
+                try:
+                    filament_id = int(params["filament_id"])
+                    weight = float(params["weight_grams"])
+                except (KeyError, ValueError):
+                    self._error(422, "Invalid request")
+                    return True
+                if filament_id <= 0:
+                    self._error(422, "Invalid request")
+                    return True
+                self._result(*filaments_calculate_cost(filament_id, weight))
+                return True
+            if len(rest) == 2 and rest[0] == "by-type" and method == "GET":
+                res = self._authorize(("filaments:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*filaments_by_type(unquote(rest[1])))
+                return True
+            if len(rest) == 1 and rest[0].isdigit():
+                filament_id = int(rest[0])
+                spec = {
+                    "GET": ("filaments:read",), "PATCH": ("filaments:update",), "DELETE": ("filaments:delete",),
+                }.get(method)
+                if spec is None:
+                    self._error(405, "Method Not Allowed")
+                    return True
+                res = self._authorize(spec)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                if method == "GET":
+                    self._result(*filaments_get(filament_id))
+                    return True
+                if method == "PATCH":
+                    payload, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                    self._result(*filaments_update(filament_id, payload))
+                    return True
+                self._result(*filaments_delete(filament_id))
+                return True
+            self._error(404, "Not Found")
+            return True
+
+        if path == "/api/v1/inventory/assignments" or path.startswith("/api/v1/inventory/assignments/"):
+            rest = segs[4:]
+            if not rest:
+                if method == "GET":
+                    res = self._authorize(("inventory:view_assignments",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    printer_filter: int | None = None
+                    for pair in query.split("&"):
+                        key, _, value = pair.partition("=")
+                        if key == "printer_id":
+                            if not value.isdigit() or int(value) <= 0:
+                                self._error(422, "Invalid request")
+                                return True
+                            printer_filter = int(value)
+                    self._result(*assignments_list(printer_filter))
+                    return True
+                if method == "POST":
+                    res = self._authorize(("inventory:update",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    payload, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                    caller = res["caller"]
+                    user_id = int(caller["user_id"]) if caller.get("has_user") else 0
+                    self._result(*assignments_create(user_id, payload))
+                    return True
+                self._error(405, "Method Not Allowed")
+                return True
+            if (len(rest) == 3 and rest[0].isdigit() and rest[1].isdigit() and rest[2].isdigit()
+                    and method == "DELETE"):
+                res = self._authorize(("inventory:update",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*assignments_delete(int(rest[0]), int(rest[1]), int(rest[2])))
+                return True
+            self._error(404, "Not Found")
+            return True
+        return False
 
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
@@ -3959,8 +4883,8 @@ def main() -> int:
     print("  POST /api/v1/auth/setup|login|logout|disable, GET /api/v1/auth/me")
     print("  POST /api/v1/auth/2fa/totp/setup|enable|disable|regenerate-backup-codes, /2fa/verify")
     print("  /api/v1/api-keys, /api/v1/users, /api/v1/groups -> Phase-1c admin APIs (permission-gated)")
-    print("  /api/v1/printers, /api/v1/inventory/locations|spools -> Phase-2 domain APIs")
-    print("  GET  /                                -> Phase-1d/2 web UI preview")
+    print("  /api/v1/printers, /api/v1/inventory/locations|spools|assignments, /api/v1/filament-catalog")
+    print("  GET  /                                -> Phase-2b web UI preview")
     print(f"  SD mount: {'disabled (--no-sd)' if args.no_sd else 'simulated mounted at /sdcard/bambuddy'}")
     print("Press Ctrl+C to stop.")
     try:

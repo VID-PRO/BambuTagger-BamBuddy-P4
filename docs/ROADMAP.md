@@ -71,7 +71,7 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
 **Exit criteria:** credentials/auth flow works; settings persist across reboot on SD; SPA
 loads from SD and talks to the ported API; core jobs survive network loss.
 
-## Phase 2 — Printers & core inventory (2a done, 2b open)
+## Phase 2 — Printers & core inventory (2a + 2b done, 2c open)
 
 - [x] **Phase 2a: domain foundation** (`components/bam_domain`, contract in `docs/DOMAIN.md`):
       - printers CRUD (`/api/v1/printers`, `/api/v1/printers/{id}`; subset of upstream fields,
@@ -81,13 +81,28 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       - spool inventory CRUD (`/api/v1/inventory/spools`, `?include_archived=true`), weight
         auto-lock, drying-date semantics, location resolution, validation/defaults
       - schema v5 (`printers`, `locations`, `spool`), simulator + `tests/test_simulator_domain.py`
-- [ ] Printer connectivity (Phase 2b): MQTT status/telemetry client (Bambu local protocol, TLS),
+- [x] **Phase 2b: catalog, lifecycle, assignments & printer locations**
+      (contract in `docs/DOMAIN.md`):
+      - filament catalog `/api/v1/filament-catalog`: CRUD, `seed-defaults` (9 built-ins,
+        idempotent), `calculate-cost`, `by-type/{type}`; `filaments:*` permissions
+      - spool lifecycle: `/inventory/spools/{id}/archive|restore|reset-consumed-counter`
+        (archive releases AMS slots)
+      - AMS assignments: `GET/POST /inventory/assignments`, `DELETE
+        /inventory/assignments/{printer_id}/{ams_id}/{tray_id}`; per-slot upsert, `move=true`,
+        `SpoolAssignmentResponse` shape (`configured=false`/`printer_offline=true` until MQTT)
+      - printer locations `/api/v1/printer-locations`: union with `printers.location`, natural
+        sort, style create/patch, rename cascade to printers and `group_locations` grants,
+        delete ungrouping, assign; grant-changing writes admin-only under auth (#1727 subset)
+      - schema v7 (`filaments`, `spool_assignment`, `printer_locations`; 17 tables), simulator +
+        `tests/test_simulator_catalog.py`, Web-UI preview card updated
+- [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
-      SSDP/ARP/mDNS discovery; printer/filament scope enforcement for groups and API keys.
+      SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
+      fingerprints, AMS labels); printer/filament scope enforcement for groups and API keys.
 - [ ] Print archive upload flow (slicer → server) and core archive metadata; 3MF parser
-      (zip/miniz, XML/JSON metadata); filaments catalog, colors catalog, spool assignments.
+      (zip/miniz, XML/JSON metadata); colors catalog, filament presets, K-profiles, suppliers,
+      spool usage history, queue/scheduler (incl. `target_location` rename rewrite).
 - [ ] WebSocket/SSE live updates used by the upstream frontend (dashboard/printer pages).
-- [ ] AMS trays, spool usage history/K-profiles/suppliers, queue/scheduler integration.
 
 ## Phase 3 — Library, archives, queue, automation
 
@@ -123,13 +138,15 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 
 ## Next immediate steps
 
-1. Flash and verify the Phase-1d/2a firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v5), settings + auth persistence
-   across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs, domain CRUD,
-   SNTP sync and clock-floor restore.
+1. Flash and verify the Phase-2b firmware on the board: SD mount (GPIO45), Ethernet IP101 link
+   (address 1, reset 51), SQLite DB creation on SD (schema v7 / 17 tables), settings + auth
+   persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
+   domain CRUD (printers/spools/filaments/assignments/printer locations), SNTP sync and
+   clock-floor restore.
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
    `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
    printer/spool inventory flow on the device.
-3. Phase 2b: MQTT/FTPS printer connectivity, status/telemetry endpoints, 3MF archive ingestion,
-   WebSocket updates; Phase 1e: email OTP, password reset, ws/media tokens.
+3. Phase 2c: MQTT/FTPS printer connectivity, status/telemetry endpoints, assignment
+   auto-configure, 3MF archive ingestion, queue, WebSocket updates; Phase 1e: email OTP,
+   password reset, ws/media tokens.
 4. Add API conformance fixtures and CI artifact upload for the P4 firmware.
