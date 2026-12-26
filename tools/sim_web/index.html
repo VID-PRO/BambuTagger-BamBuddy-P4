@@ -301,13 +301,14 @@
           <ul class="tree" id="spools-list"><li><span class="path muted">GET /api/v1/inventory/spools</span></li></ul>
         </div>
       </div>
-      <p class="note" id="catalog-summary" style="margin: 12px 0 0;">Filament-Katalog, AMS-Zuweisungen und Drucker-Standorte werden nach dem Login geladen.</p>
+      <p class="note" id="catalog-summary" style="margin: 12px 0 0;">Filament-Katalog, AMS-Zuweisungen, Drucker-Standorte und Wartung werden nach dem Login geladen.</p>
       <p class="note">Phase-2-Teilmenge: Drucker-CRUD (<code>/api/v1/printers</code>, ohne MQTT-Verbindungstest),
         Lagerorte (<code>/api/v1/inventory/locations</code>), Spulen (<code>/api/v1/inventory/spools</code>
         inkl. <code>archive</code>/<code>restore</code>/<code>reset-consumed-counter</code>), Filament-Katalog
         (<code>/api/v1/filament-catalog</code>, <code>seed-defaults</code>, <code>calculate-cost</code>),
-        AMS-Slot-Zuweisungen (<code>/api/v1/inventory/assignments</code>) und Drucker-Standorte
-        (<code>/api/v1/printer-locations</code> inkl. <code>/assign</code>, <code>/delete</code>).
+        AMS-Slot-Zuweisungen (<code>/api/v1/inventory/assignments</code>), Drucker-Standorte
+        (<code>/api/v1/printer-locations</code> inkl. <code>/assign</code>, <code>/delete</code>) und
+        Wartungs-Tracking (<code>/api/v1/maintenance/*</code>).
         Live-Telemetrie (MQTT/FTPS), Archive/3MF, Queue und WebSocket-Updates folgen in Phase 2c.</p>
     </div>
 
@@ -357,7 +358,7 @@
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1d:</strong> TOTP-2FA: Setup/Enable/Disable/Backup-Codes, Login-Challenge mit <code>2fa_challenge</code>-Cookie, <code>/auth/2fa/verify</code>, Replay-Schutz, Schema v4.</span></div>
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2a:</strong> Drucker-CRUD, Lagerorte, Spulen-Inventar (Schema v5, Teilmengen der Upstream-Modelle, Permission-Gate).</span></div>
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2b:</strong> Filament-Katalog (CRUD, <code>seed-defaults</code>, <code>calculate-cost</code>, <code>by-type</code>), Spulen-<code>archive</code>/<code>restore</code>/<code>reset-consumed-counter</code>, AMS-Slot-Zuweisungen (<code>/inventory/assignments</code>), Drucker-Standorte (<code>/printer-locations</code>, Union mit <code>printers.location</code>, natürliche Sortierung, Admin-Schutz bei Gruppen-Freigaben), Schema v7.</span></div>
-        <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 2c:</strong> MQTT/FTPS-Druckeranbindung, 3MF-Archive, Queue, WebSocket-Updates, E-Mail-2FA/Passwort-Reset/OIDC, ESP32-C5 Wi-Fi 6 via ESP-Hosted.</span></div>
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2c (erste Slices):</strong> Realtime-WebSocket <code>/api/v1/ws</code> (Domain-Events, Token-Gate, Revalidierung) und Wartungs-Tracking (<code>/api/v1/maintenance/*</code>, Schema v8, 21 Tabellen).</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 2:</strong> Drucker, MQTT/FTPS, Inventar/Spulen, Archive/3MF, WebSocket-Updates.</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Upstream-Sync:</strong> <code>python scripts/import_upstream.py report --ref main</code> → Änderungen gezielt auf den P4-Port abbilden.</span></div>
       </div>
@@ -424,20 +425,21 @@
       $('printers-list').innerHTML = '<li><span class="path muted">GET /api/v1/printers</span></li>';
       $('locations-list').innerHTML = '<li><span class="path muted">GET /api/v1/inventory/locations</span></li>';
       $('spools-list').innerHTML = '<li><span class="path muted">GET /api/v1/inventory/spools</span></li>';
-      $('catalog-summary').textContent = 'Filament-Katalog, AMS-Zuweisungen und Drucker-Standorte werden nach dem Login geladen.';
+      $('catalog-summary').textContent = 'Filament-Katalog, AMS-Zuweisungen, Drucker-Standorte und Wartung werden nach dem Login geladen.';
       setPill($('domain-pill'), false, 'Login erforderlich');
     }
 
     async function loadDomainData() {
       if (!authToken) return;
       try {
-        const [printers, locations, spools, filaments, assignments, printerLocations] = await Promise.all([
+        const [printers, locations, spools, filaments, assignments, printerLocations, maintenance] = await Promise.all([
           authCall('GET', '/api/v1/printers', undefined, authToken),
           authCall('GET', '/api/v1/inventory/locations', undefined, authToken),
           authCall('GET', '/api/v1/inventory/spools', undefined, authToken),
           authCall('GET', '/api/v1/filament-catalog', undefined, authToken),
           authCall('GET', '/api/v1/inventory/assignments', undefined, authToken),
           authCall('GET', '/api/v1/printer-locations', undefined, authToken),
+          authCall('GET', '/api/v1/maintenance/summary', undefined, authToken),
         ]);
         if (Array.isArray(printers.body)) {
           $('printers-count').textContent = `(${printers.body.length})`;
@@ -473,12 +475,16 @@
           const locText = locs.length
             ? locs.map((l) => `${l.name} (${l.printer_count}${l.icon ? ', ' + l.icon : ''})`).join(' · ')
             : 'keine';
-          $('catalog-summary').textContent = `Filament-Katalog: ${filaments.body.length} Einträge · AMS-Zuweisungen (${list.length}): ${assignText} · Drucker-Standorte (${locs.length}): ${locText}`;
+          const maintText = maintenance.status === 200 && maintenance.body
+            ? `Wartung: ${maintenance.body.total_due} fällig · ${maintenance.body.total_warning} Warnung(en)`
+            : 'Wartung: –';
+          $('catalog-summary').textContent = `Filament-Katalog: ${filaments.body.length} Einträge · AMS-Zuweisungen (${list.length}): ${assignText} · Drucker-Standorte (${locs.length}): ${locText} · ${maintText}`;
         }
         const ok = printers.status === 200 && locations.status === 200 && spools.status === 200
-          && filaments.status === 200 && assignments.status === 200 && printerLocations.status === 200;
-        setPill($('domain-pill'), ok, ok ? 'geladen · Phase 2b'
-          : `HTTP ${printers.status}/${locations.status}/${spools.status}/${filaments.status}/${assignments.status}/${printerLocations.status}`);
+          && filaments.status === 200 && assignments.status === 200 && printerLocations.status === 200
+          && maintenance.status === 200;
+        setPill($('domain-pill'), ok, ok ? 'geladen · Phase 2c'
+          : `HTTP ${printers.status}/${locations.status}/${spools.status}/${filaments.status}/${assignments.status}/${printerLocations.status}/${maintenance.status}`);
       } catch (err) {
         setPill($('domain-pill'), false, 'Fehler');
       }

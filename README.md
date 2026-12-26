@@ -56,7 +56,7 @@ Die Seite ruft `GET /api/health` und `GET /api/v1/auth/status` per `fetch()` ab 
 JSON-Schema wie die Firmware) und zeigt Board, Speicher auf microSD (`/sdcard/bambuddy/...`),
 SQLite-Status, Ethernet/C5-WLAN-Status, den Auth-Status mit Login-Testformular, nach dem Login
 Benutzer, Gruppen, API-Keys sowie Drucker, Lagerorte, Spulen, Filament-Katalog,
-AMS-Zuweisungen und Drucker-Standorte (inkl. „API-Key erstellen“),
+AMS-Zuweisungen, Drucker-Standorte und Wartungsstand (inkl. „API-Key erstellen“),
 die rohe API-Antwort und das geplante SD-Kartenlayout. Die spätere echte Bambuddy-React-SPA
 wird von der SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
 
@@ -71,7 +71,7 @@ wird von der SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
 
 *Vollständige Seite inkl. Demo-Login, Benutzer/Gruppen/API-Keys, Drucker/Lagerorte/Spulen,
 Filament-Katalog/AMS-Zuweisungen, Drucker-Standorten, API-Antwort, SD-Layout und Roadmap
-(1280×2657).*
+(1280×2677).*
 
 Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 
@@ -193,7 +193,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   simulator + `tests/test_simulator_catalog.py`; preview domain card shows filament count,
   assignments and printer locations
 
-### Phase 2c first slice (realtime WebSocket & domain events) — done (details: [docs/REALTIME.md](docs/REALTIME.md))
+### Phase 2c slices: realtime WebSocket & maintenance tracking — done (details: [docs/REALTIME.md](docs/REALTIME.md), [docs/MAINTENANCE.md](docs/MAINTENANCE.md))
 
 - [x] `GET /api/v1/ws?token=<ws-token>` (RFC 6455, ESP-IDF `CONFIG_HTTPD_WS_SUPPORT` +
   `PRE_HANDSHAKE_CB_SUPPORT`): ws-token + `websocket:connect` verified before the handshake
@@ -206,12 +206,18 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Simulator runs a real stdlib RFC 6455 server with token/permission re-validation on every
   broadcast (Close 4401), auth setup/disable closing clients, tests in
   `tests/test_simulator_websocket.py`
+- [x] Maintenance tracking `/api/v1/maintenance/*` (`components/bam_maintenance`, schema v8 /
+  21 tables): types CRUD + 9 default types (`restore-defaults`), printer maintenance
+  overview/status (hours/days/prints/grams intervals, due/warning), item patch/assign/remove,
+  `perform` reset with history + audit log (actor identity), log paging/age-based deletion and
+  entry deletion, summary, print-hours offset (`PATCH /printers/{id}/hours?total_hours=`);
+  simulator mirror + `tests/test_simulator_maintenance.py`, preview shows maintenance due counts
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), media-serving routes behind media tokens,
-  3MF archives, queue (+ toasts), printer/filament scope enforcement including WS event
-  filtering
+  3MF archives, queue (+ toasts), maintenance CSV exports, printer/filament scope enforcement
+  including WS event filtering
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
@@ -291,6 +297,7 @@ components/
     default_groups.json    generated upstream system groups (seeded into `groups`)
     permissions.json       generated upstream permission catalog + API-key scope map
   bam_domain/              Phase-2 domain: printers, locations, spools, filament catalog, assignments, printer locations
+  bam_maintenance/         Phase-2c maintenance: types, per-printer tasks, history, audit log, summary
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
   main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP
@@ -302,6 +309,7 @@ docs/
   AUTH.md                  auth/admin/2FA contract: endpoints, gate, hashing/JWT/TOTP, limits
   DOMAIN.md                Phase-2 contract: printers, locations, spools, filaments, assignments, printer locations, deviations
   REALTIME.md              Phase-2c contract: /api/v1/ws auth gate, messages, domain broadcast events, deviations
+  MAINTENANCE.md           Phase-2c contract: maintenance types/tasks/status, perform/log, summary, deviations
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority
@@ -310,7 +318,7 @@ docs/
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, WS hub, schema v7)
+  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, maintenance, WS hub, schema v8)
   sim_web/index.html       Phase-1d/2 Web-UI preview (auth, admin, domain cards, demo login)
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules
@@ -318,7 +326,8 @@ upstream/inventory.json    generated file/domain inventory
 upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
-tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS contract)
+tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance contract)
+scripts/export_readme_pdf.py  headless README -> BambuTagger-BamBuddy-P4.pdf export (run before pushing)
 .upstream/                 git-ignored blobless upstream git cache
 ```
 

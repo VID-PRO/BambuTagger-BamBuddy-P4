@@ -325,8 +325,58 @@ CREATE TABLE IF NOT EXISTS printer_locations (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '7')
-  ON CONFLICT(key) DO UPDATE SET value='7';
+-- Phase 2c: maintenance tracking, schema_version -> '8'
+CREATE TABLE IF NOT EXISTS maintenance_types (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(100) NOT NULL,
+  description TEXT,
+  default_interval_hours REAL NOT NULL DEFAULT 100.0,
+  interval_type VARCHAR(20) NOT NULL DEFAULT 'hours',
+  icon VARCHAR(50),
+  wiki_url VARCHAR(500),
+  is_system BOOLEAN DEFAULT 0,
+  is_deleted BOOLEAN DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS printer_maintenance (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_id INTEGER NOT NULL REFERENCES printers (id) ON DELETE CASCADE,
+  maintenance_type_id INTEGER NOT NULL REFERENCES maintenance_types (id) ON DELETE CASCADE,
+  custom_interval_hours REAL,
+  custom_interval_type VARCHAR(20),
+  enabled BOOLEAN DEFAULT 1,
+  last_performed_at DATETIME,
+  last_performed_hours REAL DEFAULT 0.0,
+  last_performed_prints INTEGER DEFAULT 0,
+  last_performed_grams REAL DEFAULT 0.0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (printer_id, maintenance_type_id)
+);
+CREATE TABLE IF NOT EXISTS maintenance_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_maintenance_id INTEGER NOT NULL REFERENCES printer_maintenance (id) ON DELETE CASCADE,
+  performed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  hours_at_maintenance REAL DEFAULT 0.0,
+  notes TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_maintenance_history_item ON maintenance_history (printer_maintenance_id);
+CREATE TABLE IF NOT EXISTS maintenance_log_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_id INTEGER REFERENCES printers (id) ON DELETE SET NULL,
+  printer_name VARCHAR(255) NOT NULL,
+  maintenance_type_id INTEGER REFERENCES maintenance_types (id) ON DELETE SET NULL,
+  maintenance_type_name VARCHAR(100) NOT NULL,
+  hours_at_maintenance REAL DEFAULT 0.0,
+  notes TEXT,
+  performed_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  performed_by_username VARCHAR(100),
+  performed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  history_id INTEGER REFERENCES maintenance_history (id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS ix_maintenance_log_printer ON maintenance_log_entries (printer_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '8')
+  ON CONFLICT(key) DO UPDATE SET value='8';
 """
 
 STATE: dict[str, object] = {}
@@ -4475,6 +4525,596 @@ def printer_locations_assign(caller: dict, payload: object) -> tuple[int, object
         return exc.status, {"detail": exc.detail}
 
 
+# ---- Phase 2c: maintenance tracking (mirrors bam_maintenance.cpp) -----------
+
+_MAINT_DEFAULTS = [
+    ("Clean Carbon Rods", "Wipe carbon rods with a dry cloth", 100.0, "Sparkles"),
+    ("Lubricate Steel Rods", "Apply lubricant to steel rods for smooth motion", 50.0, "Droplet"),
+    ("Clean Steel Rods", "Wipe steel rods with a dry cloth", 100.0, "Sparkles"),
+    ("Lubricate Linear Rails", "Apply lubricant to linear rails for smooth motion", 50.0, "Droplet"),
+    ("Clean Linear Rails", "Wipe linear rails with a dry cloth to remove dust and debris", 100.0, "Sparkles"),
+    ("Clean Nozzle/Hotend", "Clean nozzle exterior and perform cold pull if needed", 100.0, "Flame"),
+    ("Check Belt Tension", "Verify and adjust belt tension for X/Y axes", 200.0, "Ruler"),
+    ("Clean Build Plate", "Deep clean build plate with IPA or soap", 25.0, "Square"),
+    ("Check PTFE Tube", "Inspect PTFE tube for wear or discoloration", 500.0, "Cable"),
+]
+_MAINT_INTERVAL_TYPES = ("hours", "days", "prints", "grams")
+_MAINT_NOTES_MAX = 10000
+_MAINT_TYPE_COLUMNS = ("id, name, description, default_interval_hours, interval_type, icon, wiki_url, is_system, "
+                       "is_deleted, created_at")
+_MAINT_ITEM_COLUMNS = ("id, printer_id, maintenance_type_id, custom_interval_hours, custom_interval_type, enabled, "
+                       "last_performed_at, last_performed_hours, last_performed_prints, last_performed_grams, "
+                       "created_at, updated_at")
+_MAINT_LOG_COLUMNS = ("id, printer_id, printer_name, maintenance_type_id, maintenance_type_name, hours_at_maintenance, "
+                      "notes, performed_by_id, performed_by_username, performed_at")
+
+
+def _maint_ensure_defaults(con: sqlite3.Connection) -> None:
+    for name, desc, hours, icon in _MAINT_DEFAULTS:
+        if con.execute("SELECT 1 FROM maintenance_types WHERE is_system = 1 AND name = ? LIMIT 1", (name,)).fetchone():
+            continue
+        con.execute(
+            "INSERT INTO maintenance_types (name, description, default_interval_hours, interval_type, icon, wiki_url, "
+            "is_system, is_deleted) VALUES (?, ?, ?, 'hours', ?, NULL, 1, 0)", (name, desc, hours, icon))
+
+
+def _maint_type_response(row: sqlite3.Row) -> dict:
+    return {
+        "name": row["name"], "description": row["description"],
+        "default_interval_hours": float(row["default_interval_hours"]),
+        "interval_type": row["interval_type"] or "hours", "icon": row["icon"], "wiki_url": row["wiki_url"],
+        "id": int(row["id"]), "is_system": bool(row["is_system"]), "created_at": _iso(row["created_at"]),
+    }
+
+
+def _maint_load_type(con: sqlite3.Connection, type_id: int) -> sqlite3.Row | None:
+    return con.execute(f"SELECT {_MAINT_TYPE_COLUMNS} FROM maintenance_types WHERE id = ?", (type_id,)).fetchone()
+
+
+def _maint_load_item(con: sqlite3.Connection, item_id: int) -> sqlite3.Row | None:
+    return con.execute(f"SELECT {_MAINT_ITEM_COLUMNS} FROM printer_maintenance WHERE id = ?", (item_id,)).fetchone()
+
+
+def _maint_item_response(con: sqlite3.Connection, item: sqlite3.Row) -> dict:
+    t = _maint_load_type(con, int(item["maintenance_type_id"]))
+    return {
+        "id": int(item["id"]), "printer_id": int(item["printer_id"]),
+        "maintenance_type_id": int(item["maintenance_type_id"]),
+        "maintenance_type": _maint_type_response(t) if t is not None else None,
+        "custom_interval_hours": item["custom_interval_hours"], "enabled": bool(item["enabled"]),
+        "last_performed_at": _iso(item["last_performed_at"]),
+        "last_performed_hours": float(item["last_performed_hours"]),
+        "created_at": _iso(item["created_at"]), "updated_at": _iso(item["updated_at"]),
+    }
+
+
+def _maint_load_printer(con: sqlite3.Connection, printer_id: int) -> sqlite3.Row | None:
+    return con.execute(
+        "SELECT id, name, model, runtime_seconds, print_hours_offset, print_count, filament_grams_total, is_active, "
+        "created_at FROM printers WHERE id = ?", (printer_id,)).fetchone()
+
+
+def _maint_total_hours(printer: sqlite3.Row) -> float:
+    return float(printer["runtime_seconds"] or 0) / 3600.0 + float(printer["print_hours_offset"] or 0.0)
+
+
+def _maint_status_values(type_row: sqlite3.Row, item: sqlite3.Row, printer: sqlite3.Row, total_hours: float,
+                         now: int, after_reset: bool) -> dict:
+    custom_hours = item["custom_interval_hours"]
+    interval = float(custom_hours) if custom_hours else float(type_row["default_interval_hours"])
+    interval_type = item["custom_interval_type"] or type_row["interval_type"] or "hours"
+    hours_since = 0.0 if after_reset else total_hours - float(item["last_performed_hours"])
+    sv = {"interval_hours": interval, "interval_type": interval_type, "enabled": bool(item["enabled"]),
+          "hours_since": hours_since, "hours_until": 0.0, "days_since": None, "days_until": None,
+          "count_since": None, "count_until": None, "is_due": False, "is_warning": False,
+          "last_performed_at": item["last_performed_at"]}
+    if after_reset:
+        sv["hours_until"] = interval if interval_type == "hours" else 0.0
+        if interval_type == "days":
+            sv["days_since"], sv["days_until"] = 0.0, interval
+        elif interval_type in ("prints", "grams"):
+            sv["count_since"], sv["count_until"] = 0.0, interval
+        return sv
+    if interval_type in ("prints", "grams"):
+        if interval_type == "prints":
+            sv["count_since"] = float((printer["print_count"] or 0) - (item["last_performed_prints"] or 0))
+        else:
+            sv["count_since"] = float(printer["filament_grams_total"] or 0.0) - float(item["last_performed_grams"] or 0.0)
+        sv["count_until"] = interval - sv["count_since"]
+        sv["is_due"] = sv["count_until"] <= 0
+        sv["is_warning"] = sv["count_until"] <= interval * 0.1 and not sv["is_due"]
+    elif interval_type == "days":
+        if item["last_performed_at"]:
+            performed = _dt_epoch(item["last_performed_at"])
+            sv["days_since"] = ((now - performed) / 86400.0) if performed is not None else interval + 1.0
+        else:
+            sv["days_since"] = interval + 1.0
+        sv["days_until"] = interval - sv["days_since"]
+        sv["is_due"] = sv["days_until"] <= 0
+        sv["is_warning"] = sv["days_until"] <= interval * 0.1 and not sv["is_due"]
+    else:
+        sv["hours_until"] = interval - hours_since
+        sv["is_due"] = sv["hours_until"] <= 0
+        sv["is_warning"] = sv["hours_until"] <= interval * 0.1 and not sv["is_due"]
+    return sv
+
+
+def _maint_status_response(printer: sqlite3.Row, item_id: int, type_row: sqlite3.Row, sv: dict,
+                           total_hours: float) -> dict:
+    return {
+        "id": int(item_id), "printer_id": int(printer["id"]), "printer_name": printer["name"],
+        "printer_model": printer["model"], "maintenance_type_id": int(type_row["id"]),
+        "maintenance_type_name": type_row["name"], "maintenance_type_icon": type_row["icon"],
+        "maintenance_type_wiki_url": type_row["wiki_url"], "enabled": bool(sv["enabled"]),
+        "interval_hours": sv["interval_hours"], "interval_type": sv["interval_type"],
+        "current_hours": total_hours, "hours_since_maintenance": sv["hours_since"],
+        "hours_until_due": sv["hours_until"], "days_since_maintenance": sv["days_since"],
+        "days_until_due": sv["days_until"], "count_since_maintenance": sv["count_since"],
+        "count_until_due": sv["count_until"], "is_due": bool(sv["is_due"]), "is_warning": bool(sv["is_warning"]),
+        "last_performed_at": _iso(sv["last_performed_at"]),
+    }
+
+
+def _maint_get_or_create_item(con: sqlite3.Connection, printer: sqlite3.Row, type_row: sqlite3.Row) -> sqlite3.Row:
+    row = con.execute("SELECT * FROM printer_maintenance WHERE printer_id = ? AND maintenance_type_id = ?",
+                      (printer["id"], type_row["id"])).fetchone()
+    if row is not None:
+        return row
+    con.execute(
+        "INSERT INTO printer_maintenance (printer_id, maintenance_type_id, enabled, last_performed_hours, "
+        "last_performed_prints, last_performed_grams) VALUES (?, ?, 1, 0.0, ?, ?)",
+        (printer["id"], type_row["id"], printer["print_count"] or 0, printer["filament_grams_total"] or 0.0))
+    return con.execute("SELECT * FROM printer_maintenance WHERE printer_id = ? AND maintenance_type_id = ?",
+                       (printer["id"], type_row["id"])).fetchone()
+
+
+def _maint_overview(con: sqlite3.Connection, printer: sqlite3.Row) -> dict:
+    _maint_ensure_defaults(con)
+    total = _maint_total_hours(printer)
+    now = _now()
+    types = con.execute("SELECT * FROM maintenance_types WHERE is_deleted = 0 ORDER BY id").fetchall()
+    existing = {int(r["maintenance_type_id"]): r for r in con.execute(
+        "SELECT * FROM printer_maintenance WHERE printer_id = ?", (printer["id"],)).fetchall()}
+    items, due_count, warning_count = [], 0, 0
+    for type_row in types:
+        item = existing.get(int(type_row["id"]))
+        if item is None:
+            if not type_row["is_system"]:
+                continue
+            item = _maint_get_or_create_item(con, printer, type_row)
+        sv = _maint_status_values(type_row, item, printer, total, now, False)
+        if item["enabled"]:
+            if sv["is_due"]:
+                due_count += 1
+            elif sv["is_warning"]:
+                warning_count += 1
+        items.append(_maint_status_response(printer, int(item["id"]), type_row, sv, total))
+    con.commit()
+    return {"printer_id": int(printer["id"]), "printer_name": printer["name"], "printer_model": printer["model"],
+            "total_print_hours": total, "maintenance_items": items, "due_count": due_count,
+            "warning_count": warning_count}
+
+
+def _maint_active_printers(con: sqlite3.Connection) -> list[sqlite3.Row]:
+    ids = [int(r["id"]) for r in con.execute("SELECT id FROM printers WHERE is_active = 1 ORDER BY id").fetchall()]
+    return [p for p in (_maint_load_printer(con, i) for i in ids) if p is not None]
+
+
+def maintenance_types_list() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        _maint_ensure_defaults(con)
+        con.commit()
+        rows = con.execute("SELECT * FROM maintenance_types WHERE is_deleted = 0 "
+                           "ORDER BY is_system DESC, name").fetchall()
+        return 200, [_maint_type_response(r) for r in rows]
+    finally:
+        con.close()
+
+
+def maintenance_types_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if not isinstance(payload, dict):
+            raise _ValidationError(422)
+        name = _req_str(payload, "name", 100)
+        description = _opt_str(payload, "description", 100000)
+        hours = _opt_num(payload, "default_interval_hours", 100.0)
+        if hours < 1.0:
+            raise _ValidationError(422)
+        interval_type = payload.get("interval_type", "hours")
+        if interval_type is None:
+            interval_type = "hours"
+        if not isinstance(interval_type, str) or interval_type not in _MAINT_INTERVAL_TYPES:
+            raise _ValidationError(422)
+        icon = _opt_str(payload, "icon", 200)
+        wiki_url = _opt_str(payload, "wiki_url", 500)
+        con = db_connect()
+        try:
+            cur = con.execute(
+                "INSERT INTO maintenance_types (name, description, default_interval_hours, interval_type, icon, "
+                "wiki_url, is_system, is_deleted) VALUES (?, ?, ?, ?, ?, ?, 0, 0)",
+                (name, description, hours, interval_type, icon, wiki_url))
+            con.commit()
+            return 200, _maint_type_response(_maint_load_type(con, int(cur.lastrowid)))
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def maintenance_types_update(type_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _maint_load_type(con, type_id)
+        if row is None:
+            return 404, {"detail": "Maintenance type not found"}
+        try:
+            if not isinstance(payload, dict):
+                raise _ValidationError(422)
+            data = dict(row)
+            if payload.get("name") is not None:
+                data["name"] = _req_str(payload, "name", 100)
+            if "description" in payload:
+                desc = payload["description"]
+                if desc is not None and not isinstance(desc, str):
+                    raise _ValidationError(422)
+                if desc is not None and len(desc) > 100000:
+                    raise _ValidationError(422)
+                data["description"] = desc
+            if payload.get("default_interval_hours") is not None:
+                hours = _opt_num(payload, "default_interval_hours", None)
+                if hours is None or hours < 1.0:
+                    raise _ValidationError(422)
+                data["default_interval_hours"] = hours
+            if payload.get("interval_type") is not None:
+                it = payload["interval_type"]
+                if not isinstance(it, str) or it not in _MAINT_INTERVAL_TYPES:
+                    raise _ValidationError(422)
+                data["interval_type"] = it
+            for key in ("icon", "wiki_url"):
+                if key in payload:
+                    val = payload[key]
+                    if val is not None and not isinstance(val, str):
+                        raise _ValidationError(422)
+                    if val is not None and len(val) > (200 if key == "icon" else 500):
+                        raise _ValidationError(422)
+                    data[key] = val
+            if row["is_system"] and (data["name"] != row["name"] or data["description"] != row["description"]):
+                return 400, {"detail": "The name and description of a default maintenance type can't be changed"}
+            con.execute(
+                "UPDATE maintenance_types SET name = ?, description = ?, default_interval_hours = ?, interval_type = ?, "
+                "icon = ?, wiki_url = ? WHERE id = ?",
+                (data["name"], data["description"], data["default_interval_hours"], data["interval_type"],
+                 data["icon"], data["wiki_url"], type_id))
+            con.commit()
+            return 200, _maint_type_response(_maint_load_type(con, type_id))
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+    finally:
+        con.close()
+
+
+def maintenance_types_delete(type_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _maint_load_type(con, type_id)
+        if row is None:
+            return 404, {"detail": "Maintenance type not found"}
+        if row["is_system"]:
+            con.execute("UPDATE maintenance_types SET is_deleted = 1 WHERE id = ?", (type_id,))
+        else:
+            con.execute("DELETE FROM maintenance_types WHERE id = ?", (type_id,))
+        con.commit()
+        return 200, {"status": "deleted"}
+    finally:
+        con.close()
+
+
+def maintenance_restore_defaults() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        _maint_ensure_defaults(con)
+        cur = con.execute("UPDATE maintenance_types SET is_deleted = 0 WHERE is_system = 1 AND is_deleted = 1")
+        con.commit()
+        return 200, {"restored": cur.rowcount}
+    finally:
+        con.close()
+
+
+def maintenance_printer_overview(printer_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        printer = _maint_load_printer(con, printer_id)
+        if printer is None:
+            return 404, {"detail": "Printer not found"}
+        return 200, _maint_overview(con, printer)
+    finally:
+        con.close()
+
+
+def maintenance_overview() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        _maint_ensure_defaults(con)
+        con.commit()
+        return 200, [_maint_overview(con, p) for p in _maint_active_printers(con)]
+    finally:
+        con.close()
+
+
+def maintenance_item_update(item_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        item = _maint_load_item(con, item_id)
+        if item is None:
+            return 404, {"detail": "Maintenance item not found"}
+        try:
+            if not isinstance(payload, dict):
+                raise _ValidationError(422)
+            data = dict(item)
+            if "custom_interval_hours" in payload:
+                val = payload["custom_interval_hours"]
+                if val is not None:
+                    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                        raise _ValidationError(422)
+                    data["custom_interval_hours"] = float(val)
+                else:
+                    data["custom_interval_hours"] = None
+            if "custom_interval_type" in payload:
+                val = payload["custom_interval_type"]
+                if val is not None and (not isinstance(val, str) or val not in _MAINT_INTERVAL_TYPES):
+                    raise _ValidationError(422)
+                data["custom_interval_type"] = val
+            if payload.get("enabled") is not None:
+                data["enabled"] = _opt_bool(payload, "enabled", None)
+            con.execute(
+                "UPDATE printer_maintenance SET custom_interval_hours = ?, custom_interval_type = ?, enabled = ?, "
+                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (data["custom_interval_hours"], data["custom_interval_type"], 1 if data["enabled"] else 0, item_id))
+            con.commit()
+            return 200, _maint_item_response(con, _maint_load_item(con, item_id))
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+    finally:
+        con.close()
+
+
+def maintenance_assign(printer_id: int, type_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        printer = _maint_load_printer(con, printer_id)
+        if printer is None:
+            return 404, {"detail": "Printer not found"}
+        if _maint_load_type(con, type_id) is None:
+            return 404, {"detail": "Maintenance type not found"}
+        if con.execute("SELECT 1 FROM printer_maintenance WHERE printer_id = ? AND maintenance_type_id = ?",
+                       (printer_id, type_id)).fetchone():
+            return 400, {"detail": "Maintenance type already assigned to this printer"}
+        cur = con.execute(
+            "INSERT INTO printer_maintenance (printer_id, maintenance_type_id, enabled, last_performed_hours, "
+            "last_performed_prints, last_performed_grams) VALUES (?, ?, 1, 0.0, ?, ?)",
+            (printer_id, type_id, printer["print_count"] or 0, printer["filament_grams_total"] or 0.0))
+        con.commit()
+        return 200, _maint_item_response(con, _maint_load_item(con, int(cur.lastrowid)))
+    finally:
+        con.close()
+
+
+def maintenance_item_remove(item_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        item = _maint_load_item(con, item_id)
+        if item is None:
+            return 404, {"detail": "Maintenance item not found"}
+        type_row = _maint_load_type(con, int(item["maintenance_type_id"]))
+        if type_row is not None and type_row["is_system"]:
+            return 400, {"detail": "Cannot remove system maintenance types"}
+        con.execute("DELETE FROM printer_maintenance WHERE id = ?", (item_id,))
+        con.commit()
+        return 200, {"status": "removed"}
+    finally:
+        con.close()
+
+
+def maintenance_item_perform(item_id: int, payload: object, caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        if payload is not None and not isinstance(payload, dict):
+            raise _ValidationError(422)
+        notes = None
+        if isinstance(payload, dict) and payload.get("notes") is not None:
+            if not isinstance(payload.get("notes"), str):
+                raise _ValidationError(422)
+            notes = payload["notes"].strip()
+            if len(notes) > _MAINT_NOTES_MAX:
+                raise _ValidationError(422)
+            notes = notes or None
+        con = db_connect()
+        try:
+            item = _maint_load_item(con, item_id)
+            if item is None:
+                return 404, {"detail": "Maintenance item not found"}
+            type_row = _maint_load_type(con, int(item["maintenance_type_id"]))
+            printer = _maint_load_printer(con, int(item["printer_id"]))
+            if type_row is None or printer is None:
+                return 500, {"detail": "Printer or maintenance type missing"}
+            current_hours = _maint_total_hours(printer)
+            now = _now()
+            now_s = _utc_from_epoch(now)
+            cur = con.execute(
+                "INSERT INTO maintenance_history (printer_maintenance_id, performed_at, hours_at_maintenance, notes) "
+                "VALUES (?, ?, ?, ?)", (item_id, now_s, current_hours, notes))
+            history_id = int(cur.lastrowid)
+            actor_id = actor_name = None
+            if caller and caller.get("auth_enabled"):
+                if caller.get("has_user"):
+                    actor_id, actor_name = int(caller["user_id"]), caller["username"]
+                elif caller.get("via_api_key") and caller.get("username"):
+                    name = caller["username"]
+                    if name.startswith("api-key:"):
+                        name = name[8:]
+                    actor_name = ("API key: " + name)[:100]
+            con.execute(
+                "INSERT INTO maintenance_log_entries (printer_id, printer_name, maintenance_type_id, "
+                "maintenance_type_name, hours_at_maintenance, notes, performed_by_id, performed_by_username, "
+                "performed_at, history_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (printer["id"], printer["name"], type_row["id"], type_row["name"], current_hours, notes,
+                 actor_id, actor_name, now_s, history_id))
+            con.execute(
+                "UPDATE printer_maintenance SET last_performed_at = ?, last_performed_hours = ?, "
+                "last_performed_prints = ?, last_performed_grams = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (now_s, current_hours, printer["print_count"] or 0, printer["filament_grams_total"] or 0.0, item_id))
+            con.commit()
+            item = _maint_load_item(con, item_id)
+            sv = _maint_status_values(type_row, item, printer, current_hours, now, True)
+            return 200, _maint_status_response(printer, item_id, type_row, sv, current_hours)
+        finally:
+            con.close()
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+
+
+def maintenance_item_history(item_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _maint_load_item(con, item_id) is None:
+            return 200, []
+        rows = con.execute(
+            "SELECT id, printer_maintenance_id, performed_at, hours_at_maintenance, notes FROM maintenance_history "
+            "WHERE printer_maintenance_id = ? ORDER BY performed_at DESC", (item_id,)).fetchall()
+        return 200, [{"id": int(r["id"]), "printer_maintenance_id": int(r["printer_maintenance_id"]),
+                      "performed_at": _iso(r["performed_at"]),
+                      "hours_at_maintenance": float(r["hours_at_maintenance"]), "notes": r["notes"]} for r in rows]
+    finally:
+        con.close()
+
+
+def maintenance_printer_log(printer_id: int, limit: int = 50, offset: int = 0) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if limit < 1 or limit > 500 or offset < 0:
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        if _maint_load_printer(con, printer_id) is None:
+            return 404, {"detail": "Printer not found"}
+        total = int(con.execute("SELECT count(*) FROM maintenance_log_entries WHERE printer_id = ?",
+                                (printer_id,)).fetchone()[0])
+        rows = con.execute(
+            f"SELECT {_MAINT_LOG_COLUMNS} FROM maintenance_log_entries WHERE printer_id = ? "
+            "ORDER BY performed_at DESC, id DESC LIMIT ? OFFSET ?", (printer_id, limit, offset)).fetchall()
+        return 200, {"items": [dict(r) | {"performed_at": _iso(r["performed_at"])} for r in rows], "total": total}
+    finally:
+        con.close()
+
+
+def maintenance_log_delete_older(older_than_days: int, printer_id: int | None = None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if older_than_days < 1 or older_than_days > 36500:
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        cutoff = _utc_from_epoch(_now() - older_than_days * 86400)
+        if printer_id is not None:
+            if _maint_load_printer(con, printer_id) is None:
+                return 404, {"detail": "Printer not found"}
+            where, params = "printer_id = ? AND performed_at < ?", (printer_id, cutoff)
+        else:
+            where, params = "performed_at < ?", (cutoff,)
+        history_ids = [int(r[0]) for r in con.execute(
+            f"SELECT history_id FROM maintenance_log_entries WHERE {where} AND history_id IS NOT NULL", params).fetchall()]
+        for hid in history_ids:
+            con.execute("DELETE FROM maintenance_history WHERE id = ?", (hid,))
+        cur = con.execute(f"DELETE FROM maintenance_log_entries WHERE {where}", params)
+        con.commit()
+        return 200, {"deleted": cur.rowcount}
+    finally:
+        con.close()
+
+
+def maintenance_log_delete_entry(entry_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT history_id FROM maintenance_log_entries WHERE id = ?", (entry_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Maintenance log entry not found"}
+        if row["history_id"] is not None:
+            con.execute("DELETE FROM maintenance_history WHERE id = ?", (row["history_id"],))
+        con.execute("DELETE FROM maintenance_log_entries WHERE id = ?", (entry_id,))
+        con.commit()
+        return 200, {"status": "deleted", "id": entry_id}
+    finally:
+        con.close()
+
+
+def maintenance_summary() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        _maint_ensure_defaults(con)
+        con.commit()
+        total_due = total_warning = 0
+        issues = []
+        for printer in _maint_active_printers(con):
+            ov = _maint_overview(con, printer)
+            total_due += ov["due_count"]
+            total_warning += ov["warning_count"]
+            if ov["due_count"] or ov["warning_count"]:
+                issues.append({"printer_id": ov["printer_id"], "printer_name": ov["printer_name"],
+                               "due_count": ov["due_count"], "warning_count": ov["warning_count"]})
+        return 200, {"total_due": total_due, "total_warning": total_warning, "printers_with_issues": issues}
+    finally:
+        con.close()
+
+
+def maintenance_printer_set_hours(printer_id: int, total_hours: float) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not math.isfinite(total_hours):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        printer = _maint_load_printer(con, printer_id)
+        if printer is None:
+            return 404, {"detail": "Printer not found"}
+        runtime_hours = float(printer["runtime_seconds"] or 0) / 3600.0
+        offset = max(0.0, total_hours - runtime_hours)
+        con.execute("UPDATE printers SET print_hours_offset = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (offset, printer_id))
+        con.commit()
+        return 200, {"printer_id": printer_id, "total_hours": total_hours, "runtime_hours": runtime_hours,
+                     "offset_hours": offset}
+    finally:
+        con.close()
+
+
 # ---- settings subset (mirrors components/bam_storage/bam_storage.cpp) ------
 
 
@@ -5516,6 +6156,156 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _maintenance_request(self, path: str, method: str, query: str = "") -> bool:
+        if not (path == "/api/v1/maintenance" or path.startswith("/api/v1/maintenance/")):
+            return False
+        segs = [s for s in path.split("/") if s][3:]
+        params: dict[str, str] = {}
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key:
+                params[unquote(key)] = unquote(value)
+
+        def pos(value: str | None) -> int | None:
+            return int(value) if value is not None and value.isdigit() and int(value) > 0 else None
+
+        def gate(perm: str):
+            res = self._authorize((perm,))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return None
+            return res
+
+        def read_optional_json():
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0:
+                return {}, None
+            return self._read_json()
+
+        if method == "GET":
+            if segs == ["types"]:
+                if gate("maintenance:read") is None: return True
+                self._result(*maintenance_types_list())
+                return True
+            if segs == ["overview"]:
+                if gate("maintenance:read") is None: return True
+                self._result(*maintenance_overview())
+                return True
+            if segs == ["summary"]:
+                if gate("maintenance:read") is None: return True
+                self._result(*maintenance_summary())
+                return True
+            if len(segs) == 2 and segs[0] == "printers" and pos(segs[1]) is not None:
+                if gate("maintenance:read") is None: return True
+                self._result(*maintenance_printer_overview(pos(segs[1])))
+                return True
+            if len(segs) == 3 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "log":
+                if gate("maintenance:read") is None: return True
+                try:
+                    limit = int(params.get("limit", "50"))
+                    offset = int(params.get("offset", "0"))
+                except ValueError:
+                    self._error(422, "Invalid request"); return True
+                if limit < 1 or limit > 500 or offset < 0:
+                    self._error(422, "Invalid request"); return True
+                self._result(*maintenance_printer_log(pos(segs[1]), limit, offset))
+                return True
+            if len(segs) == 3 and segs[0] == "items" and pos(segs[1]) is not None and segs[2] == "history":
+                if gate("maintenance:read") is None: return True
+                self._result(*maintenance_item_history(pos(segs[1])))
+                return True
+            self._error(404, "Not Found"); return True
+
+        if method == "POST":
+            if segs == ["types", "restore-defaults"]:
+                if gate("maintenance:delete") is None: return True
+                self._result(*maintenance_restore_defaults())
+                return True
+            if segs == ["types"]:
+                if gate("maintenance:create") is None: return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err); return True
+                self._result(*maintenance_types_create(payload))
+                return True
+            if len(segs) == 4 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "assign" \
+                    and pos(segs[3]) is not None:
+                if gate("maintenance:create") is None: return True
+                self._result(*maintenance_assign(pos(segs[1]), pos(segs[3])))
+                return True
+            if len(segs) == 3 and segs[0] == "items" and pos(segs[1]) is not None and segs[2] == "perform":
+                res = gate("maintenance:update")
+                if res is None: return True
+                payload, err = read_optional_json()
+                if err:
+                    self._error(400, err); return True
+                self._result(*maintenance_item_perform(pos(segs[1]), payload, res["caller"]))
+                return True
+            self._error(404, "Not Found"); return True
+
+        if method == "PATCH":
+            if len(segs) == 2 and segs[0] == "types" and pos(segs[1]) is not None:
+                if gate("maintenance:update") is None: return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err); return True
+                self._result(*maintenance_types_update(pos(segs[1]), payload))
+                return True
+            if len(segs) == 2 and segs[0] == "items" and pos(segs[1]) is not None:
+                if gate("maintenance:update") is None: return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err); return True
+                self._result(*maintenance_item_update(pos(segs[1]), payload))
+                return True
+            if len(segs) == 3 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "hours":
+                if gate("maintenance:update") is None: return True
+                try:
+                    total_hours = float(params["total_hours"])
+                except (KeyError, ValueError):
+                    self._error(422, "Invalid request"); return True
+                if not math.isfinite(total_hours):
+                    self._error(422, "Invalid request"); return True
+                self._result(*maintenance_printer_set_hours(pos(segs[1]), total_hours))
+                return True
+            self._error(404, "Not Found"); return True
+
+        if method == "DELETE":
+            if len(segs) == 2 and segs[0] == "types" and pos(segs[1]) is not None:
+                if gate("maintenance:delete") is None: return True
+                self._result(*maintenance_types_delete(pos(segs[1])))
+                return True
+            if len(segs) == 2 and segs[0] == "items" and pos(segs[1]) is not None:
+                if gate("maintenance:delete") is None: return True
+                self._result(*maintenance_item_remove(pos(segs[1])))
+                return True
+            if segs == ["log"] or (len(segs) == 2 and segs[0] == "log" and pos(segs[1]) is not None):
+                if gate("maintenance:delete") is None: return True
+                if len(segs) == 2:
+                    self._result(*maintenance_log_delete_entry(pos(segs[1])))
+                    return True
+                try:
+                    days = int(params["older_than_days"])
+                except (KeyError, ValueError):
+                    self._error(422, "Invalid request"); return True
+                self._result(*maintenance_log_delete_older(days))
+                return True
+            if len(segs) == 3 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "log":
+                if gate("maintenance:delete") is None: return True
+                try:
+                    days = int(params["older_than_days"])
+                except (KeyError, ValueError):
+                    self._error(422, "Invalid request"); return True
+                self._result(*maintenance_log_delete_older(days, pos(segs[1])))
+                return True
+            self._error(404, "Not Found"); return True
+
+        self._error(405, "Method Not Allowed")
+        return True
+
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
@@ -5613,6 +6403,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._admin_request(path, "GET"):
             return
+        if self._maintenance_request(path, "GET", urlparse(self.path).query):
+            return
         if self._domain_request(path, "GET", urlparse(self.path).query):
             return
         if path in ("/", "/index.html"):
@@ -5662,6 +6454,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._admin_request(path, method):
             return
+        if self._maintenance_request(path, method, urlparse(self.path).query):
+            return
         if self._domain_request(path, method, urlparse(self.path).query):
             return
         self._error(404, "Not Found")
@@ -5676,6 +6470,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if self._admin_request(parsed.path, "DELETE"):
             return
+        if self._maintenance_request(parsed.path, "DELETE", parsed.query):
+            return
         if self._domain_request(parsed.path, "DELETE", parsed.query):
             return
         self._error(404, "Not Found")
@@ -5685,6 +6481,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._auth_endpoint(parsed.path):
             return
         if self._admin_request(parsed.path, "POST"):
+            return
+        if self._maintenance_request(parsed.path, "POST", parsed.query):
             return
         if self._domain_request(parsed.path, "POST", parsed.query):
             return

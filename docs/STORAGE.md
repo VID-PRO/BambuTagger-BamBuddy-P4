@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v7, 17 tables, upstream-compatible; see
+Schema created on first open (schema v8, 21 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -169,6 +169,38 @@ CREATE TABLE IF NOT EXISTS printer_locations (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL UNIQUE,
   icon VARCHAR(50), color VARCHAR(7),
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Phase 2c: maintenance tracking, schema_version -> '8'
+CREATE TABLE IF NOT EXISTS maintenance_types (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL, description TEXT,
+  default_interval_hours REAL NOT NULL DEFAULT 100.0, interval_type VARCHAR(20) NOT NULL DEFAULT 'hours',
+  icon VARCHAR(50), wiki_url VARCHAR(500), is_system BOOLEAN DEFAULT 0, is_deleted BOOLEAN DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS printer_maintenance (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_id INTEGER NOT NULL REFERENCES printers (id) ON DELETE CASCADE,
+  maintenance_type_id INTEGER NOT NULL REFERENCES maintenance_types (id) ON DELETE CASCADE,
+  custom_interval_hours REAL, custom_interval_type VARCHAR(20), enabled BOOLEAN DEFAULT 1,
+  last_performed_at DATETIME, last_performed_hours REAL DEFAULT 0.0,
+  last_performed_prints INTEGER DEFAULT 0, last_performed_grams REAL DEFAULT 0.0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (printer_id, maintenance_type_id)
+);
+CREATE TABLE IF NOT EXISTS maintenance_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_maintenance_id INTEGER NOT NULL REFERENCES printer_maintenance (id) ON DELETE CASCADE,
+  performed_at DATETIME DEFAULT CURRENT_TIMESTAMP, hours_at_maintenance REAL DEFAULT 0.0, notes TEXT
+);
+CREATE TABLE IF NOT EXISTS maintenance_log_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_id INTEGER REFERENCES printers (id) ON DELETE SET NULL, printer_name VARCHAR(255) NOT NULL,
+  maintenance_type_id INTEGER REFERENCES maintenance_types (id) ON DELETE SET NULL,
+  maintenance_type_name VARCHAR(100) NOT NULL, hours_at_maintenance REAL DEFAULT 0.0, notes TEXT,
+  performed_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, performed_by_username VARCHAR(100),
+  performed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  history_id INTEGER REFERENCES maintenance_history (id) ON DELETE SET NULL
 );
 ```
 

@@ -80,7 +80,7 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
 **Exit criteria:** credentials/auth flow works; settings persist across reboot on SD; SPA
 loads from SD and talks to the ported API; core jobs survive network loss.
 
-## Phase 2 — Printers & core inventory (2a + 2b + realtime WS done, 2c rest open)
+## Phase 2 — Printers & core inventory (2a + 2b + WS + maintenance done, 2c rest open)
 
 - [x] **Phase 2a: domain foundation** (`components/bam_domain`, contract in `docs/DOMAIN.md`):
       - printers CRUD (`/api/v1/printers`, `/api/v1/printers/{id}`; subset of upstream fields,
@@ -115,6 +115,16 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       - simulator implements a real stdlib RFC 6455 server with per-broadcast token/permission
         re-validation; `tests/test_simulator_websocket.py`; no initial `printer_status` frames
         and no printer-scope filtering yet
+- [x] **Phase 2c second slice: maintenance tracking** (`components/bam_maintenance`, contract in
+      `docs/MAINTENANCE.md`):
+      - types CRUD with 9 seeded default types (`restore-defaults`, system name/description
+        protection, soft delete), printer maintenance overview/status (hours/days/prints/grams
+        intervals, 10 % warning window, due/warning counts, auto-created system rows), item
+        patch/assign/remove, `perform` resets with history + audit log (actor identity), log
+        paging/age cleanup/entry delete, summary, print-hours offset
+      - schema v8 (`maintenance_types`, `printer_maintenance`, `maintenance_history`,
+        `maintenance_log_entries`; 21 tables), simulator + `tests/test_simulator_maintenance.py`,
+        preview maintenance line; CSV exports / H3C model types deferred
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
@@ -161,8 +171,8 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 
 ## Next immediate steps
 
-1. Flash and verify the Phase-2b firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v7 / 17 tables), settings + auth
+1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
+   (address 1, reset 51), SQLite DB creation on SD (schema v8 / 21 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), SNTP sync and
    clock-floor restore.

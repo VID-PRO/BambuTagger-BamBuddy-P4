@@ -15,6 +15,7 @@
 #include "bam_auth.h"
 #include "bam_auth_internal.h"
 #include "bam_domain.h"
+#include "bam_maintenance.h"
 #include "bam_storage.h"
 #include "board_config.h"
 #include "cJSON.h"
@@ -1281,6 +1282,254 @@ esp_err_t printer_locations_assign_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- /api/v1/maintenance (Phase 2c) ----------------------------------------
+
+bool parse_double_query(httpd_req_t *req, const char *name, double *out) {
+  std::string value;
+  if (!query_value(req, name, value) || value.empty()) return false;
+  char *end = nullptr;
+  const double v = strtod(value.c_str(), &end);
+  if (end == value.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+  *out = v;
+  return true;
+}
+
+esp_err_t maintenance_types_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"maintenance:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_types_list_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_types_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"maintenance:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_types_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_types_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance/types");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"maintenance:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_types_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_types_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance/types");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"maintenance:delete"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_types_delete_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_restore_defaults_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"maintenance:delete"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_types_restore_defaults_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_overview_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"maintenance:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_overview_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_summary_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"maintenance:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_summary_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_printers_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance");
+  int64_t printer_id = 0;
+  if (segs.size() < 2 || segs[0] != "printers" || !parse_positive_id(segs[1], &printer_id)) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"maintenance:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = nullptr;
+  if (segs.size() == 2) {
+    resp = bam_maintenance_printer_overview_json(printer_id, &status);
+  } else if (segs.size() == 3 && segs[2] == "log") {
+    int limit = 50, offset = 0;
+    std::string v;
+    if (query_value(req, "limit", v)) {
+      char *end = nullptr;
+      const long parsed = strtol(v.c_str(), &end, 10);
+      if (end == v.c_str() || *end != '\0' || parsed < 1 || parsed > 500) {
+        return send_error_json(req, 422, "Invalid request");
+      }
+      limit = static_cast<int>(parsed);
+    }
+    if (query_value(req, "offset", v)) {
+      char *end = nullptr;
+      const long parsed = strtol(v.c_str(), &end, 10);
+      if (end == v.c_str() || *end != '\0' || parsed < 0) return send_error_json(req, 422, "Invalid request");
+      offset = static_cast<int>(parsed);
+    }
+    resp = bam_maintenance_printer_log_json(printer_id, limit, offset, &status);
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_printers_post_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance");
+  int64_t printer_id = 0, type_id = 0;
+  if (!(segs.size() == 4 && segs[0] == "printers" && parse_positive_id(segs[1], &printer_id) &&
+        segs[2] == "assign" && parse_positive_id(segs[3], &type_id))) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"maintenance:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_assign_json(printer_id, type_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_printers_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance");
+  int64_t printer_id = 0;
+  if (!(segs.size() == 3 && segs[0] == "printers" && parse_positive_id(segs[1], &printer_id) &&
+        segs[2] == "hours")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"maintenance:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  double total_hours = 0.0;
+  if (!parse_double_query(req, "total_hours", &total_hours)) return send_error_json(req, 422, "Invalid request");
+  int status = 500;
+  cJSON *resp = bam_maintenance_printer_hours_set_json(printer_id, total_hours, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_items_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance");
+  int64_t item_id = 0;
+  if (!(segs.size() == 3 && segs[0] == "items" && parse_positive_id(segs[1], &item_id) && segs[2] == "history")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"maintenance:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_item_history_json(item_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_items_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance");
+  int64_t item_id = 0;
+  if (!(segs.size() == 2 && segs[0] == "items" && parse_positive_id(segs[1], &item_id))) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"maintenance:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_item_update_json(item_id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_items_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance");
+  int64_t item_id = 0;
+  if (!(segs.size() == 2 && segs[0] == "items" && parse_positive_id(segs[1], &item_id))) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"maintenance:delete"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_maintenance_item_remove_json(item_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_items_post_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance");
+  int64_t item_id = 0;
+  if (!(segs.size() == 3 && segs[0] == "items" && parse_positive_id(segs[1], &item_id) && segs[2] == "perform")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"maintenance:update"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (req->content_len > 0) {
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+  }
+  int status = 500;
+  cJSON *resp = bam_maintenance_item_perform_json(item_id, doc, &caller, &status);
+  if (doc != nullptr) cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t maintenance_log_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/maintenance");
+  int64_t printer_id = 0, entry_id = 0;
+  const bool printer_cleanup = segs.size() == 4 && segs[0] == "printers" && parse_positive_id(segs[1], &printer_id) &&
+                               segs[2] == "log";
+  const bool entry_delete = segs.size() == 2 && segs[0] == "log" && parse_positive_id(segs[1], &entry_id);
+  const bool all_cleanup = segs.size() == 1 && segs[0] == "log";
+  if (!printer_cleanup && !entry_delete && !all_cleanup) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"maintenance:delete"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  if (entry_delete) {
+    cJSON *resp = bam_maintenance_log_delete_entry_json(entry_id, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  std::string days_s;
+  if (!query_value(req, "older_than_days", days_s)) return send_error_json(req, 422, "Invalid request");
+  char *end = nullptr;
+  const long days = strtol(days_s.c_str(), &end, 10);
+  if (end == days_s.c_str() || *end != '\0' || days < 1 || days > 36500) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  cJSON *resp = bam_maintenance_log_delete_older_json(printer_cleanup, printer_id, static_cast<int>(days), &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -1406,6 +1655,28 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/printer-locations/", HTTP_PATCH, printer_locations_update_handler);
   register_uri(s_httpd, "/api/v1/printer-locations/delete", HTTP_POST, printer_locations_delete_handler);
   register_uri(s_httpd, "/api/v1/printer-locations/assign", HTTP_POST, printer_locations_assign_handler);
+
+  // Phase-2c: maintenance tracking (/api/v1/maintenance/*).
+  register_uri(s_httpd, "/api/v1/maintenance/types", HTTP_GET, maintenance_types_list_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/types/", HTTP_GET, maintenance_types_list_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/types", HTTP_POST, maintenance_types_create_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/types/", HTTP_POST, maintenance_types_create_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/types/restore-defaults", HTTP_POST,
+               maintenance_restore_defaults_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/types/*", HTTP_PATCH, maintenance_types_patch_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/types/*", HTTP_DELETE, maintenance_types_delete_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/overview", HTTP_GET, maintenance_overview_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/summary", HTTP_GET, maintenance_summary_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/printers/*", HTTP_GET, maintenance_printers_get_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/printers/*", HTTP_POST, maintenance_printers_post_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/printers/*", HTTP_PATCH, maintenance_printers_patch_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/printers/*", HTTP_DELETE, maintenance_log_delete_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/items/*", HTTP_GET, maintenance_items_get_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/items/*", HTTP_PATCH, maintenance_items_patch_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/items/*", HTTP_DELETE, maintenance_items_delete_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/items/*", HTTP_POST, maintenance_items_post_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/log", HTTP_DELETE, maintenance_log_delete_handler);
+  register_uri(s_httpd, "/api/v1/maintenance/log/*", HTTP_DELETE, maintenance_log_delete_handler);
 
   // Phase-1c admin API: API keys, users, groups (permission-gated).
   register_uri(s_httpd, "/api/v1/api-keys", HTTP_GET, api_keys_list_handler);

@@ -16,6 +16,7 @@
 
 #include "bam_auth.h"
 #include "bam_domain.h"
+#include "bam_maintenance.h"
 #include "bam_storage.h"
 #include "board_config.h"
 #include "http_api.h"
@@ -255,6 +256,8 @@ extern "C" void app_main(void) {
       ESP_LOGW(TAG, "Auth core unavailable (login/setup disabled)");
     } else if (bam_domain_init() != ESP_OK) {
       ESP_LOGW(TAG, "Domain tables unavailable (printers/inventory disabled)");
+    } else if (bam_maintenance_init() != ESP_OK) {
+      ESP_LOGW(TAG, "Maintenance tables unavailable (maintenance tracking disabled)");
     }
   } else {
     ESP_LOGW(TAG, "Continuing without SD card; storage-dependent features are unavailable");
