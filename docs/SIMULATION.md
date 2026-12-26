@@ -1,8 +1,8 @@
 # Web-UI simulation on the host
 
-The Phase-0 firmware exposes only a minimal HTTP interface (`GET /` and `GET /api/health` on port
-8000). To try the HTTP/Web-UI access without a flashed ESP32-P4-NANO-WIFI6-DB, a host simulator is
-included in `tools/`.
+The Phase-1 firmware exposes `GET /api/health`, `GET/PUT/PATCH /api/v1/settings`,
+`GET /api/v1/auth/status` and static SPA hosting on port 8000. To try the HTTP/Web-UI access
+without a flashed ESP32-P4-NANO-WIFI6-DB, a host simulator is included in `tools/`.
 
 ## Start
 
@@ -46,9 +46,10 @@ Invoke-RestMethod http://127.0.0.1:8080/api/v1/settings -Method Patch `
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health` JSON values (IP, uptime, SD mounted state) | `main/main.cpp` on ESP32-P4 (NVS, SDMMC mount, EMAC/IP101, HTTP server) |
-| Phase-0 preview page | Later: upstream React SPA built with `npm run build` and served from `/sdcard/bambuddy/static` |
-| SD layout list (demo data) | SQLite VFS + data directories on microSD (Phase 1, see `STORAGE.md`) |
+| `/api/health`, `/api/v1/settings`, `/api/v1/auth/status` values | `main/http_api.cpp` + `components/bam_storage` on ESP32-P4 |
+| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
+| Phase-1 preview page | Later: upstream React SPA built with `npm run build` and served from `/sdcard/bambuddy/static` |
+| SD layout list (demo data) | Data directories created on microSD at boot |
 
 The simulator intentionally does **not** fake the full Bambuddy REST API; it verifies the access
 path, health contract and storage/network presentation while the native port grows.

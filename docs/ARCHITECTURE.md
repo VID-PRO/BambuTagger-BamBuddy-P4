@@ -75,7 +75,7 @@ Consequences:
   configurable.
 - **Wi-Fi 6 / BT LE** (secondary): ESP32-C5-MINI-1U connected over 4-bit SDIO with ESP-Hosted
   (pins in `docs/HARDWARE.md`). ESP32-P4 has no built-in radio. ESP-Hosted integration adds the
-  C5 Wi-Fi STA/AP interface on top of the same `esp_netif`/lwIP stack; not enabled in Phase 0.
+  C5 Wi-Fi STA/AP interface on top of the same `esp_netif`/lwIP stack; not enabled yet (Phase 1).
 - HTTP: ESP-IDF `esp_http_server`/`httpd` (or an async server component) on port **8000**
   (upstream default), static SPA from SD, `/api/v1/*` REST, SSE/WebSocket for live updates.
 - TLS: mbedTLS (ESP-IDF) for printer MQTT/FTPS, GitHub/cloud APIs, email etc.; certificate

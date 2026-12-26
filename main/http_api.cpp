@@ -253,7 +253,7 @@ ausgeliefert (History-Fallback auf <code>index.html</code>).</p>
 }
 
 esp_err_t static_fallback_handler(httpd_req_t *req) {
-  std::string uri(req->uri ? req->uri : "/");
+  std::string uri(req->uri);
   const size_t q = uri.find('?');
   if (q != std::string::npos) uri.resize(q);
   uri = url_decode(uri);

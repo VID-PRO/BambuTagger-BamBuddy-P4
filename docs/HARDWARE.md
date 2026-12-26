@@ -83,7 +83,7 @@ Ethernet + core server are up. ESP32-P4 has no built-in radio.
   (and the Waveshare wiki linked from the product page).
 - Chip revisions: Waveshare examples document revision-specific defaults; if `idf.py flash`
   reports a chip-revision mismatch, build with the matching revision config instead of forcing.
-- The project avoids the Waveshare `esp_board_manager` dependency in Phase 0; pins are explicit
+- The project currently avoids the Waveshare `esp_board_manager` dependency; pins are explicit
   in `main/board_config.h` so the build works with a plain ESP-IDF installation.
 - Onboard RGB/status LEDs: the NANO-WIFI6-DB exposes only a power LED by default; user GPIO
   headers remain available for future status LEDs / peripherals.

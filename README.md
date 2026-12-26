@@ -41,8 +41,8 @@ and configuration). Only a small boot/recovery NVS partition stays in flash. Det
 
 ### Web-UI-Simulation (Host, ohne ESP32-P4)
 
-Der Phase-0-Server lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau, Health-API und
-SD-/Netzwerk-Status:
+Der aktuelle Server (Phase 1) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
+Health-API, SQLite-Status und Settings-Teilmenge:
 
 ```powershell
 python tools/simulate_p4.py
@@ -185,7 +185,7 @@ docs/
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
   simulate_p4.py           stdlib host simulator (same /api/health contract)
-  sim_web/index.html       Phase-0 Web-UI preview
+  sim_web/index.html       Phase-1 Web-UI preview (logo, health, SQLite/settings)
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules
 upstream/inventory.json    generated file/domain inventory

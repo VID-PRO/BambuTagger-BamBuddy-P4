@@ -78,8 +78,10 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 
 ## Next immediate steps
 
-1. Compile-check and flash the Phase 0 skeleton on the board; verify SD mount (GPIO45) and
-   Ethernet IP101 link (address 1, reset 51).
-2. Add the upstream C++ frontend/static file server from SD + route registration skeleton.
-3. Integrate SQLite on SD (custom VFS) and start with settings/auth/models from the inventory.
-4. Add CI workflow (ESP-IDF build + Python import tooling tests + upstream check report).
+1. Flash and verify the Phase-1 firmware on the board: SD mount (GPIO45), Ethernet IP101 link
+   (address 1, reset 51), SQLite DB creation on SD, settings PUT/PATCH persistence across reboot.
+2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
+   `/sdcard/bambuddy/static/` and verify serving/fallback on the device.
+3. Implement auth core (first-run setup, login/session or JWT, API keys, permissions) and secret
+   encryption, then port further `/api/v1/*` routes/models from `upstream/routes.json`.
+4. Add API conformance fixtures/host tests and CI artifact upload for the P4 firmware.
