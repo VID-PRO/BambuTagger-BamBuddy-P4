@@ -33,8 +33,10 @@ import json
 import math
 import re
 import secrets
+import socket
 import sqlite3
 import struct
+import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -800,6 +802,7 @@ def auth_setup(payload: object) -> tuple[int, dict]:
             except sqlite3.Error:
                 pass
             return 500, {"detail": "Setup failed"}
+        ws_close_all(4401)  # auth state may have changed: reconnect with fresh credentials
         return 200, {"auth_enabled": want_auth, "admin_created": admin_created}
     finally:
         con.close()
@@ -946,6 +949,7 @@ def auth_disable(authorization: str | None) -> tuple[int, dict, bool]:
         con.commit()
     finally:
         con.close()
+    ws_close_all(4401)
     return 200, {"message": "Authentication disabled successfully", "auth_enabled": False}, False
 
 
@@ -3331,6 +3335,9 @@ def printers_update(printer_id: int, payload: object) -> tuple[int, object]:
                     [*updates.values(), printer_id],
                 )
                 con.commit()
+                if "plate_capacity" in updates or "plates_remaining" in updates:
+                    fresh = _load_printer(con, printer_id)
+                    ws_broadcast_printer_plates_changed(printer_id, fresh["plates_remaining"], fresh["plate_capacity"])
             return 200, _printer_response(_load_printer(con, printer_id), True)
         except _ValidationError as exc:
             return exc.status, {"detail": exc.detail}
@@ -3404,6 +3411,7 @@ def locations_create(payload: object) -> tuple[int, object]:
             )
             con.commit()
             row = con.execute("SELECT * FROM locations WHERE id = ?", (cur.lastrowid,)).fetchone()
+            ws_broadcast_inventory_changed()
             return 201, _location_response(con, row)
         finally:
             con.close()
@@ -3449,6 +3457,7 @@ def locations_update(location_id: int, payload: object) -> tuple[int, object]:
                 )
             con.commit()
             fresh = con.execute("SELECT * FROM locations WHERE id = ?", (location_id,)).fetchone()
+            ws_broadcast_inventory_changed()
             return 200, _location_response(con, fresh)
         except _ValidationError as exc:
             return exc.status, {"detail": exc.detail}
@@ -3470,6 +3479,7 @@ def locations_delete(location_id: int) -> tuple[int, object]:
             return 409, {"detail": "Location has spools assigned and cannot be deleted"}
         con.execute("DELETE FROM locations WHERE id = ?", (location_id,))
         con.commit()
+        ws_broadcast_inventory_changed()
         return 200, {"status": "deleted"}
     finally:
         con.close()
@@ -3693,6 +3703,7 @@ def spools_create(payload: object) -> tuple[int, object]:
                 [values[c] for c in columns],
             )
             con.commit()
+            ws_broadcast_inventory_changed()
             return 200, _spool_response(_load_spool(con, int(cur.lastrowid)))
         finally:
             con.close()
@@ -3731,6 +3742,7 @@ def spools_update(spool_id: int, payload: object) -> tuple[int, object]:
                 [*[values[c] for c in _SPOOL_WRITE_COLUMNS], spool_id],
             )
             con.commit()
+            ws_broadcast_inventory_changed()
             return 200, _spool_response(_load_spool(con, spool_id))
         except _ValidationError as exc:
             return exc.status, {"detail": exc.detail}
@@ -3745,9 +3757,15 @@ def spools_delete(spool_id: int) -> tuple[int, object]:
     try:
         if _load_spool(con, spool_id) is None:
             return 404, {"detail": "Spool not found"}
+        freed = [(int(r["printer_id"]), int(r["ams_id"]), int(r["tray_id"])) for r in con.execute(
+            "SELECT printer_id, ams_id, tray_id FROM spool_assignment WHERE spool_id = ? ORDER BY id", (spool_id,),
+        ).fetchall()]
         con.execute("DELETE FROM spool_assignment WHERE spool_id = ?", (spool_id,))
         con.execute("DELETE FROM spool WHERE id = ?", (spool_id,))
         con.commit()
+        ws_broadcast_inventory_changed()
+        for printer_id, ams_id, tray_id in freed:
+            ws_broadcast_spool_assignment_changed(printer_id, ams_id, tray_id)
         return 200, {"status": "deleted"}
     finally:
         con.close()
@@ -3990,9 +4008,15 @@ def spools_archive(spool_id: int) -> tuple[int, object]:
     try:
         if _load_spool(con, spool_id) is None:
             return 404, {"detail": "Spool not found"}
+        freed = [(int(r["printer_id"]), int(r["ams_id"]), int(r["tray_id"])) for r in con.execute(
+            "SELECT printer_id, ams_id, tray_id FROM spool_assignment WHERE spool_id = ? ORDER BY id", (spool_id,),
+        ).fetchall()]
         con.execute("UPDATE spool SET archived_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (spool_id,))
         con.execute("DELETE FROM spool_assignment WHERE spool_id = ?", (spool_id,))
         con.commit()
+        ws_broadcast_inventory_changed()
+        for printer_id, ams_id, tray_id in freed:
+            ws_broadcast_spool_assignment_changed(printer_id, ams_id, tray_id)
         return 200, _spool_response(_load_spool(con, spool_id))
     finally:
         con.close()
@@ -4007,6 +4031,7 @@ def spools_restore(spool_id: int) -> tuple[int, object]:
             return 404, {"detail": "Spool not found"}
         con.execute("UPDATE spool SET archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (spool_id,))
         con.commit()
+        ws_broadcast_inventory_changed()
         return 200, _spool_response(_load_spool(con, spool_id))
     finally:
         con.close()
@@ -4024,6 +4049,7 @@ def spools_reset_consumed(spool_id: int) -> tuple[int, object]:
             (spool_id,),
         )
         con.commit()
+        ws_broadcast_inventory_changed()
         return 200, _spool_response(_load_spool(con, spool_id))
     finally:
         con.close()
@@ -4089,8 +4115,14 @@ def assignments_create(assigned_by_user_id: int, payload: object) -> tuple[int, 
             if spool["archived_at"] is not None:
                 return 400, {"detail": "Cannot assign an archived spool"}
             user_value = assigned_by_user_id if assigned_by_user_id and assigned_by_user_id > 0 else None
+            vacated: list[tuple[int, int, int]] = []
             try:
                 if move:
+                    vacated = [(int(r["printer_id"]), int(r["ams_id"]), int(r["tray_id"])) for r in con.execute(
+                        "SELECT printer_id, ams_id, tray_id FROM spool_assignment WHERE spool_id = ? ORDER BY id",
+                        (spool_id,),
+                    ).fetchall() if (int(r["printer_id"]), int(r["ams_id"]), int(r["tray_id"]))
+                        != (printer_id, ams_id, tray_id)]
                     con.execute("DELETE FROM spool_assignment WHERE spool_id = ?", (spool_id,))
                 con.execute(
                     "INSERT INTO spool_assignment (spool_id, printer_id, ams_id, tray_id, fingerprint_color, "
@@ -4104,6 +4136,9 @@ def assignments_create(assigned_by_user_id: int, payload: object) -> tuple[int, 
             except sqlite3.Error:
                 con.rollback()
                 return 500, {"detail": "Failed to assign spool"}
+            for v_printer, v_ams, v_tray in vacated:
+                ws_broadcast_spool_assignment_changed(v_printer, v_ams, v_tray)
+            ws_broadcast_spool_assignment_changed(printer_id, ams_id, tray_id)
             row = con.execute(
                 f"SELECT {_ASSIGNMENT_COLUMNS} FROM spool_assignment WHERE printer_id = ? AND ams_id = ? AND tray_id = ?",
                 (printer_id, ams_id, tray_id),
@@ -4127,6 +4162,7 @@ def assignments_delete(printer_id: int, ams_id: int, tray_id: int) -> tuple[int,
         con.commit()
         if cur.rowcount == 0:
             return 404, {"detail": "Assignment not found"}
+        ws_broadcast_spool_assignment_changed(printer_id, ams_id, tray_id)
         return 200, {"status": "deleted"}
     finally:
         con.close()
@@ -4270,6 +4306,7 @@ def printer_locations_create(payload: object) -> tuple[int, object]:
             )
             con.commit()
             row = con.execute("SELECT * FROM printer_locations WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            ws_broadcast_printer_locations_changed()
             return 201, {"id": int(row["id"]), "name": row["name"], "icon": row["icon"], "color": row["color"],
                          "printer_count": _printer_location_counts(con).get(name, 0)}
         finally:
@@ -4336,6 +4373,7 @@ def printer_locations_update(caller: dict, payload: object) -> tuple[int, object
                 )
                 row_id = int(row["id"])
             con.commit()
+            ws_broadcast_printer_locations_changed()
             return 200, {"id": row_id, "name": final_name, "icon": final_icon, "color": final_color,
                          "printer_count": _printer_location_counts(con).get(final_name, 0)}
         finally:
@@ -4376,6 +4414,7 @@ def printer_locations_delete(caller: dict, payload: object) -> tuple[int, object
                 con.execute("DELETE FROM printer_locations WHERE name = ?", (name,))
                 con.execute("DELETE FROM group_locations WHERE location = ?", (name,))
             con.commit()
+            ws_broadcast_printer_locations_changed()
             return 200, {"deleted": deleted, "printers_ungrouped": ungrouped}
         finally:
             con.close()
@@ -4428,6 +4467,7 @@ def printer_locations_assign(caller: dict, payload: object) -> tuple[int, object
                 )
                 moved += cur.rowcount
             con.commit()
+            ws_broadcast_printer_locations_changed()
             return 200, {"moved": moved}
         finally:
             con.close()
@@ -4615,6 +4655,190 @@ def health_payload() -> dict[str, object]:
         },
         "uptime_ms": int((time.time() - started) * 1000),
     }
+
+
+# ---- Phase-2c realtime WebSocket hub: GET /api/v1/ws?token=<ws-token> ------
+
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_MAX_INCOMING = 2048
+WS_MAX_CLIENTS = 8
+
+
+class _WsClient:
+    def __init__(self, sock: socket.socket, token: str) -> None:
+        self.sock = sock
+        self.token = token
+        self.lock = threading.Lock()
+        self.alive = True
+
+
+def _ws_encode_frame(opcode: int, payload: bytes) -> bytes:
+    header = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n <= 125:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header += struct.pack(">H", n)
+    else:
+        header.append(127)
+        header += struct.pack(">Q", n)
+    return bytes(header) + payload
+
+
+def _ws_read_exact(rfile, n: int):
+    data = b""
+    while len(data) < n:
+        chunk = rfile.read(n - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
+
+
+def _ws_read_frame(rfile) -> tuple[int, bytes] | None:
+    header = _ws_read_exact(rfile, 2)
+    if header is None:
+        return None
+    opcode = header[0] & 0x0F
+    masked = (header[1] & 0x80) != 0
+    length = header[1] & 0x7F
+    if length == 126:
+        ext = _ws_read_exact(rfile, 2)
+        if ext is None:
+            return None
+        length = struct.unpack(">H", ext)[0]
+    elif length == 127:
+        ext = _ws_read_exact(rfile, 8)
+        if ext is None:
+            return None
+        length = struct.unpack(">Q", ext)[0]
+    if length > WS_MAX_INCOMING + 64:
+        return None
+    mask_key = _ws_read_exact(rfile, 4) if masked else b""
+    if masked and mask_key is None:
+        return None
+    payload = _ws_read_exact(rfile, length) if length else b""
+    if payload is None:
+        return None
+    if masked:
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+class _WsHub:
+    """Broadcasts JSON text frames to authorized /api/v1/ws clients (upstream ws_manager)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: list[_WsClient] = []
+
+    def add(self, client: _WsClient) -> bool:
+        with self._lock:
+            self._clients = [c for c in self._clients if c.alive]
+            if len(self._clients) >= WS_MAX_CLIENTS:
+                return False
+            self._clients.append(client)
+            return True
+
+    def remove(self, client: _WsClient) -> None:
+        with self._lock:
+            if client in self._clients:
+                self._clients.remove(client)
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._clients)
+
+    def _still_allowed(self, client: _WsClient) -> bool:
+        # Mirrors upstream scope/token refresh checks: auth state, token validity
+        # (expiry, outlived session, API-key prefix) and websocket:connect.
+        con = db_connect()
+        try:
+            if not _is_auth_enabled(con):
+                return True
+            if not client.token:
+                return False
+            principal = verify_websocket_token_principal(client.token)
+            if principal is None:
+                return False
+            return principal_holds(con, principal[0], principal[1], WS_PERMISSION)
+        finally:
+            con.close()
+
+    def send(self, client: _WsClient, opcode: int, payload: bytes) -> bool:
+        with client.lock:
+            if not client.alive:
+                return False
+            try:
+                client.sock.sendall(_ws_encode_frame(opcode, payload))
+                return True
+            except OSError:
+                client.alive = False
+                return False
+
+    def drop(self, client: _WsClient, code: int | None = 4401) -> None:
+        if code is not None:
+            self.send(client, 0x8, struct.pack(">H", code))
+        client.alive = False
+        self.remove(client)
+        try:
+            client.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            client.sock.close()
+        except OSError:
+            pass
+
+    def broadcast(self, message: dict) -> None:
+        with self._lock:
+            clients = list(self._clients)
+        if not clients:
+            return
+        payload = json.dumps(message, separators=(",", ":")).encode("utf-8")
+        for client in clients:
+            if not client.alive:
+                self.remove(client)
+                continue
+            if not self._still_allowed(client):
+                self.drop(client, 4401)
+                continue
+            if not self.send(client, 0x1, payload):
+                self.drop(client, None)
+
+
+ws_hub = _WsHub()
+
+
+def ws_close_all(code: int = 4401) -> None:
+    with ws_hub._lock:
+        clients = list(ws_hub._clients)
+    for client in clients:
+        ws_hub.drop(client, code)
+
+
+def ws_broadcast(message: dict) -> None:
+    ws_hub.broadcast(message)
+
+
+def ws_broadcast_inventory_changed() -> None:
+    ws_broadcast({"type": "inventory_changed"})
+
+
+def ws_broadcast_spool_assignment_changed(printer_id: int, ams_id: int, tray_id: int) -> None:
+    ws_broadcast({"type": "spool_assignment_changed", "printer_id": int(printer_id), "ams_id": int(ams_id),
+                  "tray_id": int(tray_id)})
+
+
+def ws_broadcast_printer_locations_changed() -> None:
+    ws_broadcast({"type": "printer_locations_changed"})
+
+
+def ws_broadcast_printer_plates_changed(printer_id: int, plates_remaining: int | None,
+                                        plate_capacity: int | None) -> None:
+    ws_broadcast({"type": "printer_plates_changed", "printer_id": int(printer_id),
+                  "data": {"plates_remaining": plates_remaining, "plate_capacity": plate_capacity}})
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -5295,8 +5519,86 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
+    def _handle_websocket(self) -> None:
+        parsed = urlparse(self.path)
+        upgrade = (self.headers.get("Upgrade") or "").lower()
+        key = self.headers.get("Sec-WebSocket-Key")
+        if upgrade != "websocket" or not key:
+            self._error(400, "Expected WebSocket upgrade")
+            return
+        token = ""
+        for pair in parsed.query.split("&"):
+            k, _, v = pair.partition("=")
+            if unquote(k) == "token":
+                token = unquote(v)
+                break
+        con = db_connect()
+        try:
+            auth_required = _is_auth_enabled(con)
+            if auth_required:
+                principal = verify_websocket_token_principal(token) if token else None
+                if principal is None or not principal_holds(con, principal[0], principal[1], WS_PERMISSION):
+                    self._error(403, "Forbidden")
+                    return
+        finally:
+            con.close()
+        accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()).decode("ascii")
+        self.close_connection = True
+        try:
+            self.wfile.write((
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode("ascii"))
+            self.wfile.flush()
+        except OSError:
+            return
+        client = _WsClient(self.connection, token if auth_required else "")
+        if not ws_hub.add(client):
+            ws_hub.send(client, 0x8, struct.pack(">H", 1013))
+            return
+        rfile = self.rfile
+        try:
+            while client.alive:
+                frame = _ws_read_frame(rfile)
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == 0x1:  # text (JSON)
+                    try:
+                        doc = json.loads(payload.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        ws_hub.send(client, 0x8, struct.pack(">H", 1003))
+                        break
+                    if isinstance(doc, dict) and doc.get("type") == "ping":
+                        ws_hub.send(client, 0x1, b'{"type":"pong"}')
+                    # "get_status" / unknown types are accepted without a reply (no live printer state yet).
+                elif opcode == 0x8:  # close
+                    code = payload[:2] if len(payload) >= 2 else struct.pack(">H", 1000)
+                    ws_hub.send(client, 0x8, code)
+                    break
+                elif opcode == 0x9:  # ping -> pong
+                    ws_hub.send(client, 0xA, payload)
+                elif opcode == 0xA:  # pong
+                    pass
+                else:  # binary / continuation frames are unsupported
+                    ws_hub.send(client, 0x8, struct.pack(">H", 1003))
+                    break
+        except OSError:
+            pass
+        finally:
+            client.alive = False
+            ws_hub.remove(client)
+            try:
+                self.connection.close()
+            except OSError:
+                pass
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if path == "/api/v1/ws":
+            self._handle_websocket()
+            return
         if path == "/api/health":
             self._json(200, health_payload())
             return
@@ -5416,7 +5718,7 @@ def main() -> int:
         _load_or_create_jwt_secret()
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"BambuTagger-BamBuddy-P4 simulation (Phase 1d/2) listening on http://{args.host}:{args.port}")
+    print(f"BambuTagger-BamBuddy-P4 simulation (Phase 2c) listening on http://{args.host}:{args.port}")
     print("  GET  /api/health                      -> simulated P4 health JSON (incl. database)")
     print("  GET/PUT/PATCH /api/v1/settings        -> SQLite-backed settings subset (.sim/bambuddy.db)")
     print("  GET  /api/v1/auth/status              -> auth state (setup_completed/auth_enabled)")
@@ -5424,6 +5726,7 @@ def main() -> int:
     print("  POST /api/v1/auth/2fa/totp/setup|enable|disable|regenerate-backup-codes, /2fa/verify")
     print("  /api/v1/api-keys, /api/v1/users, /api/v1/groups -> Phase-1c admin APIs (permission-gated)")
     print("  /api/v1/printers, /api/v1/inventory/locations|spools|assignments, /api/v1/filament-catalog")
+    print("  GET  /api/v1/ws?token=<ws-token>       -> realtime WebSocket (domain broadcasts, ping/pong)")
     print("  GET  /                                -> Phase-2b web UI preview")
     print(f"  SD mount: {'disabled (--no-sd)' if args.no_sd else 'simulated mounted at /sdcard/bambuddy'}")
     print("Press Ctrl+C to stop.")

@@ -17,6 +17,13 @@ extern "C" {
 
 esp_err_t bam_domain_init(void);
 
+// Phase 2c realtime events: optional application sink called after successful
+// domain mutations (outside DB locks) with JSON text identical to upstream
+// ws_manager broadcasts (`inventory_changed`, `spool_assignment_changed`,
+// `printer_locations_changed`, `printer_plates_changed`). Pass NULL to disable.
+typedef void (*bam_domain_event_cb_t)(const char *json_message);
+void bam_domain_set_event_callback(bam_domain_event_cb_t callback);
+
 // /api/v1/printers (gated by printers:*). `include_secrets` adds access_code.
 cJSON *bam_printers_list_json(bool include_secrets, int *status);
 cJSON *bam_printers_get_json(int64_t printer_id, bool include_secrets, int *status);

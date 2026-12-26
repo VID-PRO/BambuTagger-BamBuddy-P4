@@ -232,4 +232,10 @@ bool bam_auth_ws_principal_may_connect(const char *username, int64_t api_key_id)
   return load_user_by_username_locked(username, user) && user.is_active && user.has_permission(kWsPermission);
 }
 
+bool bam_auth_auth_enabled(void) {
+  if (!s_initialized) return true;  // fail closed
+  DbLock lock;
+  return is_auth_enabled_locked();
+}
+
 }  // extern "C"

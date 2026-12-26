@@ -80,7 +80,7 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
 **Exit criteria:** credentials/auth flow works; settings persist across reboot on SD; SPA
 loads from SD and talks to the ported API; core jobs survive network loss.
 
-## Phase 2 — Printers & core inventory (2a + 2b done, 2c open)
+## Phase 2 — Printers & core inventory (2a + 2b + realtime WS done, 2c rest open)
 
 - [x] **Phase 2a: domain foundation** (`components/bam_domain`, contract in `docs/DOMAIN.md`):
       - printers CRUD (`/api/v1/printers`, `/api/v1/printers/{id}`; subset of upstream fields,
@@ -104,6 +104,17 @@ loads from SD and talks to the ported API; core jobs survive network loss.
         delete ungrouping, assign; grant-changing writes admin-only under auth (#1727 subset)
       - schema v7 (`filaments`, `spool_assignment`, `printer_locations`; 17 tables), simulator +
         `tests/test_simulator_catalog.py`, Web-UI preview card updated
+- [x] **Phase 2c first slice: realtime WebSocket `/api/v1/ws`** (contract in `docs/REALTIME.md`):
+      - `CONFIG_HTTPD_WS_SUPPORT` + `PRE_HANDSHAKE_CB_SUPPORT`; `main/ws_hub.{h,cpp}` verifies
+        the ws token and `websocket:connect` before the handshake, re-checks after upgrade,
+        caps clients at 8, answers JSON ping/pong, validates JSON input, accepts `get_status`
+        without a reply until MQTT telemetry exists, closes revoked sessions with 4401
+      - domain event hook `bam_domain_set_event_callback` (after commits, outside DB locks):
+        `inventory_changed`, `spool_assignment_changed` (target/vacated/freed slots),
+        `printer_locations_changed`, `printer_plates_changed`; filament catalog stays silent
+      - simulator implements a real stdlib RFC 6455 server with per-broadcast token/permission
+        re-validation; `tests/test_simulator_websocket.py`; no initial `printer_status` frames
+        and no printer-scope filtering yet
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
@@ -158,7 +169,8 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
    `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
    printer/spool inventory flow on the device.
-3. Phase 2c: MQTT/FTPS printer connectivity, status/telemetry endpoints, assignment
-   auto-configure, 3MF archive ingestion, queue, `/api/v1/ws` + media routes using the
-   Phase-1e token helpers; Phase 1e rest: email OTP, password reset.
+3. Phase 2c rest: MQTT/FTPS printer connectivity, status/telemetry endpoints, assignment
+   auto-configure, 3MF archive ingestion, queue, `/api/v1/ws` live printer status/scope
+   filtering + media routes using the Phase-1e token helpers; Phase 1e rest: email OTP,
+   password reset.
 4. Add API conformance fixtures and CI artifact upload for the P4 firmware.

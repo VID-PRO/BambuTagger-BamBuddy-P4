@@ -77,6 +77,8 @@ bool bam_auth_verify_ws_token(const char *token, char *username_out, size_t user
 bool bam_auth_verify_media_token(const char *token, char *username_out, size_t username_len);
 // Whether a verified WS token's principal still holds websocket:connect.
 bool bam_auth_ws_principal_may_connect(const char *username, int64_t api_key_id);
+// Whether auth is enabled; fail-closed (true) when auth storage is not ready.
+bool bam_auth_auth_enabled(void);
 
 // ---- Phase-1c permission gate (mirrors upstream RequireAdminIfAuthEnabled /
 // RequirePermissionIfAuthEnabled / RequireAnyPermissionIfAuthEnabled) -------

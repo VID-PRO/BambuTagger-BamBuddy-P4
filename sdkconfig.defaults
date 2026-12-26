@@ -28,6 +28,11 @@ CONFIG_FATFS_VFS_FSTAT_BLKSIZE=4096
 # More sockets are needed later for HTTP/WebSocket + printer MQTT/FTPS
 CONFIG_LWIP_MAX_SOCKETS=24
 
+# Realtime WebSocket endpoint /api/v1/ws (Phase 2c): ws-token is verified in
+# the pre-handshake callback before the HTTP upgrade is answered.
+CONFIG_HTTPD_WS_SUPPORT=y
+CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT=y
+
 # SQLite (managed component chunlinboss/esp_sqlite3): FULL profile gives WAL
 # compile support + FTS5/RTREE/JSON for future archive search. The runtime
 # opens the SD database with rollback journal + FULL sync (see bam_storage).

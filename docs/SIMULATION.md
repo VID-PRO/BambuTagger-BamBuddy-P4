@@ -7,7 +7,8 @@ core (`/api/v1/auth/status|setup|login|me|logout|disable`), opaque token minters
 the permission-gated admin API (`/api/v1/api-keys`, `/api/v1/users`, `/api/v1/groups`), the
 Phase-2 domain API (`/api/v1/printers`, `/api/v1/inventory/locations`,
 `/api/v1/inventory/spools`, `/api/v1/filament-catalog`, `/api/v1/inventory/assignments`,
-`/api/v1/printer-locations`) and static SPA hosting on port 8000. To try the HTTP/Web-UI access
+`/api/v1/printer-locations`), the realtime WebSocket `GET /api/v1/ws?token=<ws-token>` and
+static SPA hosting on port 8000. To try the HTTP/Web-UI access
 without a flashed ESP32-P4-NANO-WIFI6-DB, a host simulator is included in `tools/`.
 
 ## Start
@@ -57,7 +58,16 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   ws tokens are bound to the key id/prefix, JWT tokens are dated to the JWT `iat` second and
   expire when the session does (password change). The simulator also mirrors the verification
   helpers `verify_websocket_token_principal` / `verify_media_token` / `principal_may_connect`
-  used by the Phase-2c WS/media routes (no `/api/v1/ws` route yet).
+  used by the `/api/v1/ws` endpoint below).
+- **WebSocket `/api/v1/ws?token=<ws-token>`** (Phase 2c-first-slice, details
+  [REALTIME.md](REALTIME.md)): RFC 6455 upgrade; with auth enabled the handshake validates the
+  ws token and `websocket:connect` (HTTP 403 on refusal, firmware closes before upgrade),
+  auth-off accepts anonymous clients. Messages: `{"type":"ping"}` → `{"type":"pong"}`;
+  `get_status` is accepted silently (no live MQTT state). Broadcasts mirror upstream:
+  `inventory_changed`, `spool_assignment_changed` (target/vacated/freed slots),
+  `printer_locations_changed`, `printer_plates_changed`; clients are re-validated on each
+  broadcast and dropped with Close 4401 when token/permission/key dies; auth
+  setup/disable closes clients.
 - `GET/POST /api/v1/api-keys`, `GET/PATCH/DELETE /api/v1/api-keys/{id}`; `GET/POST
   /api/v1/users`, `GET /users/slim`, `GET/PATCH/DELETE /users/{id}`, `POST
   /users/me/change-password`; `GET /groups/permissions`, `GET/POST /groups`,
@@ -151,6 +161,9 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_tokens.py` — ws/media token minting (auth off, JWT, API key), 60-minute
   expiry/reuse/type isolation, permission gates, API-key prefix binding, outlived sessions,
   password-change token drops and `principal_may_connect` rechecks
+- `tests/test_simulator_websocket.py` — real `/api/v1/ws` server + stdlib RFC 6455 client:
+  token/permission handshake gate, ping/pong, every domain broadcast payload/order, fan-out,
+  re-validation/expiry/revocation closes and auth-toggle closure
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
@@ -164,7 +177,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` on ESP32-P4 |
+| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `main/ws_hub.cpp` on ESP32-P4 |
 | Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v7) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
@@ -176,9 +189,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 The simulator intentionally does **not** fake the full Bambuddy REST API; it verifies the access
 path, health contract, storage/auth/2FA/admin/domain APIs and network presentation while the
 native port grows. Email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived
-camera-stream tokens, `/api/v1/ws` and the media-serving routes (the ws/media token minters and
-verification helpers already exist), MQTT/FTPS, 3MF archives, queue and WebSocket updates are
-not implemented yet (see [AUTH.md](AUTH.md) and [DOMAIN.md](DOMAIN.md)).
+camera-stream tokens, the media-serving routes (ws/media token minters and verification helpers
+exist), MQTT/FTPS live printer telemetry, 3MF archives, queue toasts and printer-scope event
+filtering are not implemented yet (see [AUTH.md](AUTH.md), [DOMAIN.md](DOMAIN.md) and
+[REALTIME.md](REALTIME.md)).
 
 ## Screenshots
 

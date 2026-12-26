@@ -98,8 +98,10 @@ Consequences:
   API key/user/group CRUD) in `components/bam_auth/` — contract and deviations in
   `docs/AUTH.md`. Phase-2 domain tables/code (`printers`, `locations`, `spool`, `filaments`,
   `spool_assignment`, `printer_locations`; schema v7) live in `components/bam_domain/` — see
-  `docs/DOMAIN.md`. Remaining domain models (archives, library, queue, maintenance, …), printer
-  connectivity and live slot configuration follow in Phase 2c–4.
+  `docs/DOMAIN.md` (domain event hook for realtime broadcasts: `docs/REALTIME.md`). Remaining
+  domain models (archives, library, queue, maintenance, …), printer connectivity as MQTT/FTPS
+  client and live slot configuration follow in Phase 2c–4; the realtime WebSocket hub lives in
+  `main/ws_hub.{h,cpp}`.
 - API endpoint inventory: `upstream/routes.json` is generated from upstream route files; each
   endpoint is implemented in `components/api/routes/<module>.cpp` and tracked in the port map.
 - API contract tests should exercise the same endpoints with JSON fixtures captured from the

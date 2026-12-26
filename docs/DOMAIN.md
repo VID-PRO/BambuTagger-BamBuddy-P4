@@ -266,6 +266,11 @@ Styled printer-location groups (#2962): the location name itself stays the free-
   groups <names> can access through their locations. Only an admin can do that.` Grants follow
   renames and are removed together with the location.
 
+- The firmware and simulator emit realtime domain events through the `bam_domain` hook when
+  wired to `/api/v1/ws` (see [REALTIME.md](REALTIME.md)): `inventory_changed`,
+  `spool_assignment_changed` (target/vacated/freed slots), `printer_locations_changed` and
+  `printer_plates_changed`. Filament catalog writes intentionally emit nothing (like upstream).
+
 ## Not ported yet (Phase 2c+)
 
 - Printer communication: MQTT status/telemetry, FTPS file/print jobs, `/printers/{id}/status`,

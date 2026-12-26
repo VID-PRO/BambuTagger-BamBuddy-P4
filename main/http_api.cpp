@@ -21,6 +21,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "lwip/sockets.h"
+#include "ws_hub.h"
 
 namespace {
 
@@ -291,6 +292,7 @@ esp_err_t auth_setup_post_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_auth_setup_json(doc, &status);
   cJSON_Delete(doc);
+  if (status == 200) bam_ws_close_all(4401);  // auth turned on: anonymous sockets must go
   return send_auth_result(req, resp, status, false);
 }
 
@@ -412,6 +414,7 @@ esp_err_t auth_disable_post_handler(httpd_req_t *req) {
   bool www_auth = false;
   const std::string authorization = get_header(req, "Authorization");
   cJSON *resp = bam_auth_disable_json(authorization.c_str(), &status, &www_auth);
+  if (status == 200) bam_ws_close_all(4401);  // auth state changed: make clients reconnect
   return send_auth_result(req, resp, status, www_auth);
 }
 
@@ -1289,6 +1292,23 @@ esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
   return err;
 }
 
+esp_err_t register_ws_uri(httpd_handle_t h, const char *uri, esp_err_t (*handler)(httpd_req_t *),
+                          esp_err_t (*pre_handshake)(httpd_req_t *)) {
+  httpd_uri_t u = {};
+  u.uri = uri;
+  u.method = HTTP_GET;
+  u.handler = handler;
+  u.is_websocket = true;
+#ifdef CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT
+  u.ws_pre_handshake_cb = pre_handshake;
+#else
+  (void)pre_handshake;
+#endif
+  const esp_err_t err = httpd_register_uri_handler(h, &u);
+  if (err != ESP_OK) ESP_LOGE(TAG, "register %s failed: %s", uri, esp_err_to_name(err));
+  return err;
+}
+
 }  // namespace
 
 extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
@@ -1300,11 +1320,14 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
   cfg.max_uri_handlers = 96;
+  cfg.max_open_sockets = 10;  // HTTP + up to 8 realtime /api/v1/ws clients
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
     return err;
   }
+  bam_ws_hub_init(s_httpd);
+  bam_domain_set_event_callback(bam_ws_broadcast_json);
 
   register_uri(s_httpd, "/api/health", HTTP_GET, health_get_handler);
   register_uri(s_httpd, "/api/v1/settings", HTTP_GET, settings_get_handler);
@@ -1322,6 +1345,8 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   // Phase-1e: opaque ws/media tokens (verified by the Phase-2c WS/media routes).
   register_uri(s_httpd, "/api/v1/auth/ws-token", HTTP_POST, auth_ws_token_post_handler);
   register_uri(s_httpd, "/api/v1/auth/media-token", HTTP_POST, auth_media_token_post_handler);
+  // Phase-2c realtime WebSocket: /api/v1/ws?token=<ws-token> (see ws_hub.h).
+  register_ws_uri(s_httpd, "/api/v1/ws", bam_ws_handler, bam_ws_pre_handshake);
   // Phase-1d TOTP 2FA.
   register_uri(s_httpd, "/api/v1/auth/2fa/status", HTTP_GET, auth_2fa_status_get_handler);
   register_uri(s_httpd, "/api/v1/auth/2fa/totp/setup", HTTP_POST, auth_2fa_totp_setup_post_handler);

@@ -1123,6 +1123,35 @@ cJSON *assignment_to_json_locked(const AssignmentRow &a) {
   return o;
 }
 
+struct FreedSlot {
+  int64_t printer_id = 0;
+  int64_t ams_id = 0;
+  int64_t tray_id = 0;
+};
+
+std::vector<FreedSlot> load_slots_for_spool_locked(int64_t spool_id, int64_t except_printer_id,
+                                                   int64_t except_ams_id, int64_t except_tray_id) {
+  std::vector<FreedSlot> slots;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return slots;
+  sqlite3_stmt *st = nullptr;
+  const char *sql = "SELECT printer_id, ams_id, tray_id FROM spool_assignment WHERE spool_id = ?1 ORDER BY id;";
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return slots;
+  sqlite3_bind_int64(st, 1, spool_id);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    FreedSlot slot;
+    slot.printer_id = sqlite3_column_int64(st, 0);
+    slot.ams_id = sqlite3_column_int64(st, 1);
+    slot.tray_id = sqlite3_column_int64(st, 2);
+    if (slot.printer_id == except_printer_id && slot.ams_id == except_ams_id && slot.tray_id == except_tray_id) {
+      continue;
+    }
+    slots.push_back(slot);
+  }
+  sqlite3_finalize(st);
+  return slots;
+}
+
 void delete_assignments_for_spool_locked(int64_t spool_id) {
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return;
@@ -1349,9 +1378,76 @@ cJSON *printer_location_to_json(const PrinterLocationEntry &e) {
   return o;
 }
 
+bam_domain_event_cb_t s_event_cb = nullptr;
+
+// Takes ownership of `obj`.
+void emit_event_json(cJSON *obj) {
+  if (obj == nullptr) return;
+  if (s_event_cb != nullptr) {
+    char *text = cJSON_PrintUnformatted(obj);
+    if (text != nullptr) {
+      s_event_cb(text);
+      cJSON_free(text);
+    }
+  }
+  cJSON_Delete(obj);
+}
+
+void emit_inventory_changed() {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return;
+  cJSON_AddStringToObject(o, "type", "inventory_changed");
+  emit_event_json(o);
+}
+
+void emit_spool_assignment_changed(int64_t printer_id, int64_t ams_id, int64_t tray_id) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return;
+  cJSON_AddStringToObject(o, "type", "spool_assignment_changed");
+  cJSON_AddNumberToObject(o, "printer_id", static_cast<double>(printer_id));
+  cJSON_AddNumberToObject(o, "ams_id", static_cast<double>(ams_id));
+  cJSON_AddNumberToObject(o, "tray_id", static_cast<double>(tray_id));
+  emit_event_json(o);
+}
+
+void emit_printer_locations_changed() {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return;
+  cJSON_AddStringToObject(o, "type", "printer_locations_changed");
+  emit_event_json(o);
+}
+
+void emit_printer_plates_changed(int64_t printer_id, bool has_remaining, int64_t remaining, bool has_capacity,
+                                 int64_t capacity) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return;
+  cJSON_AddStringToObject(o, "type", "printer_plates_changed");
+  cJSON_AddNumberToObject(o, "printer_id", static_cast<double>(printer_id));
+  cJSON *data = cJSON_AddObjectToObject(o, "data");
+  if (data != nullptr) {
+    if (has_remaining) {
+      cJSON_AddNumberToObject(data, "plates_remaining", static_cast<double>(remaining));
+    } else {
+      cJSON_AddNullToObject(data, "plates_remaining");
+    }
+    if (has_capacity) {
+      cJSON_AddNumberToObject(data, "plate_capacity", static_cast<double>(capacity));
+    } else {
+      cJSON_AddNullToObject(data, "plate_capacity");
+    }
+  }
+  emit_event_json(o);
+}
+
+void emit_freed_slots(const std::vector<FreedSlot> &freed) {
+  for (const auto &slot : freed) emit_spool_assignment_changed(slot.printer_id, slot.ams_id, slot.tray_id);
+}
+
 }  // namespace
 
 extern "C" {
+
+void bam_domain_set_event_callback(bam_domain_event_cb_t callback) { s_event_cb = callback; }
 
 esp_err_t bam_domain_init(void) {
   if (bam_storage_db() == nullptr) return ESP_ERR_INVALID_STATE;
@@ -1730,6 +1826,10 @@ cJSON *bam_printers_update_json(int64_t printer_id, const cJSON *body, int *stat
     DbLock lock;
     if (!write_printer_locked(p, false, nullptr)) return status_error(500, "Failed to update printer", status);
   }
+  if (capacity_p || remaining_p) {
+    emit_printer_plates_changed(printer_id, p.has_plates_remaining, p.plates_remaining, p.has_plate_capacity,
+                                p.plate_capacity);
+  }
   return bam_printers_get_json(printer_id, true, status);
 }
 
@@ -1848,6 +1948,7 @@ cJSON *bam_locations_create_json(const cJSON *body, int *status) {
     if (!load_location_by_id_locked(new_id, created)) return status_error(500, "Failed to create location", status);
     created.spool_count = 0;
   }
+  emit_inventory_changed();
   cJSON *obj = location_to_json(created);
   if (obj != nullptr && status != nullptr) *status = 201;
   return obj;
@@ -1917,6 +2018,7 @@ cJSON *bam_locations_update_json(int64_t location_id, const cJSON *body, int *st
     if (!load_location_by_id_locked(location_id, loc)) return status_error(500, "Failed to update location", status);
     loc.spool_count = count_spools_at_location_locked(loc.id);
   }
+  emit_inventory_changed();
   cJSON *obj = location_to_json(loc);
   if (obj != nullptr && status != nullptr) *status = 200;
   return obj;
@@ -1943,6 +2045,7 @@ cJSON *bam_locations_delete_json(int64_t location_id, int *status) {
     sqlite3_finalize(st);
     if (!ok) return status_error(500, "Failed to delete location", status);
   }
+  emit_inventory_changed();
   cJSON *obj = cJSON_CreateObject();
   if (obj != nullptr) cJSON_AddStringToObject(obj, "status", "deleted");
   if (status != nullptr) *status = 200;
@@ -2084,6 +2187,7 @@ cJSON *bam_spools_create_json(const cJSON *body, int *status) {
     if (!write_spool_locked(s, true, &new_id)) return status_error(500, "Failed to create spool", status);
   }
   ESP_LOGI(kDomainTag, "Created spool id=%lld material=%s", static_cast<long long>(new_id), s.material.c_str());
+  emit_inventory_changed();
   return bam_spools_get_json(new_id, status);
 }
 
@@ -2183,18 +2287,21 @@ cJSON *bam_spools_update_json(int64_t spool_id, const cJSON *body, int *status) 
     }
     if (!write_spool_locked(s, false, nullptr)) return status_error(500, "Failed to update spool", status);
   }
+  emit_inventory_changed();
   return bam_spools_get_json(spool_id, status);
 }
 
 cJSON *bam_spools_delete_json(int64_t spool_id, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  std::vector<FreedSlot> freed;
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
     SpoolRow s;
     if (!load_spool_by_id_locked(spool_id, s)) return status_error(404, "Spool not found", status);
+    freed = load_slots_for_spool_locked(spool_id, 0, 0, 0);
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, "DELETE FROM spool WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK) {
       return status_error(500, "Failed to delete spool", status);
@@ -2206,6 +2313,8 @@ cJSON *bam_spools_delete_json(int64_t spool_id, int *status) {
     if (!ok) return status_error(500, "Failed to delete spool", status);
   }
   ESP_LOGI(kDomainTag, "Deleted spool id=%lld", static_cast<long long>(spool_id));
+  emit_inventory_changed();
+  emit_freed_slots(freed);
   cJSON *obj = cJSON_CreateObject();
   if (obj != nullptr) cJSON_AddStringToObject(obj, "status", "deleted");
   if (status != nullptr) *status = 200;
@@ -2549,6 +2658,7 @@ cJSON *bam_filaments_seed_defaults_json(int *status) {
 cJSON *bam_spools_archive_json(int64_t spool_id, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  std::vector<FreedSlot> freed;
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
@@ -2566,8 +2676,11 @@ cJSON *bam_spools_archive_json(int64_t spool_id, int *status) {
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     if (!ok) return status_error(500, "Failed to archive spool", status);
+    freed = load_slots_for_spool_locked(spool_id, 0, 0, 0);
     delete_assignments_for_spool_locked(spool_id);  // archiving releases its AMS slots
   }
+  emit_inventory_changed();
+  emit_freed_slots(freed);
   return bam_spools_get_json(spool_id, status);
 }
 
@@ -2591,6 +2704,7 @@ cJSON *bam_spools_restore_json(int64_t spool_id, int *status) {
     sqlite3_finalize(st);
     if (!ok) return status_error(500, "Failed to restore spool", status);
   }
+  emit_inventory_changed();
   return bam_spools_get_json(spool_id, status);
 }
 
@@ -2615,6 +2729,7 @@ cJSON *bam_spools_reset_consumed_json(int64_t spool_id, int *status) {
     sqlite3_finalize(st);
     if (!ok) return status_error(500, "Failed to reset consumed counter", status);
   }
+  emit_inventory_changed();
   return bam_spools_get_json(spool_id, status);
 }
 
@@ -2663,6 +2778,7 @@ cJSON *bam_assignments_create_json(int64_t assigned_by_user_id, const cJSON *bod
   }
 
   cJSON *result = nullptr;
+  std::vector<FreedSlot> vacated;
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
@@ -2676,6 +2792,7 @@ cJSON *bam_assignments_create_json(int64_t assigned_by_user_id, const cJSON *bod
     bool ok = true;
     sqlite3_stmt *st = nullptr;
     if (move) {
+      vacated = load_slots_for_spool_locked(spool_id, printer_id, ams_id, tray_id);
       if (sqlite3_prepare_v2(db, "DELETE FROM spool_assignment WHERE spool_id = ?1;", -1, &st, nullptr) != SQLITE_OK) {
         ok = false;
       } else {
@@ -2733,6 +2850,8 @@ cJSON *bam_assignments_create_json(int64_t assigned_by_user_id, const cJSON *bod
       return status_error(500, "Failed to assign spool", status);
     }
   }
+  emit_freed_slots(vacated);
+  emit_spool_assignment_changed(printer_id, ams_id, tray_id);
   if (status != nullptr) *status = 200;
   return result;
 }
@@ -2756,6 +2875,7 @@ cJSON *bam_assignments_delete_json(int64_t printer_id, int64_t ams_id, int64_t t
     sqlite3_finalize(st);
     if (sqlite3_changes(db) == 0) return status_error(404, "Assignment not found", status);
   }
+  emit_spool_assignment_changed(printer_id, ams_id, tray_id);
   cJSON *obj = cJSON_CreateObject();
   if (obj != nullptr) cJSON_AddStringToObject(obj, "status", "deleted");
   if (status != nullptr) *status = 200;
@@ -2863,6 +2983,7 @@ cJSON *bam_printer_locations_create_json(const cJSON *body, int *status) {
     const auto it = counts.find(name);
     entry.printer_count = it != counts.end() ? it->second : 0;
   }
+  emit_printer_locations_changed();
   cJSON *obj = printer_location_to_json(entry);
   if (obj != nullptr && status != nullptr) *status = 201;
   return obj;
@@ -3030,6 +3151,7 @@ cJSON *bam_printer_locations_update_json(const bam_auth_caller_t *caller, const 
     const auto it = counts.find(final_name);
     entry.printer_count = it != counts.end() ? it->second : 0;
   }
+  emit_printer_locations_changed();
   cJSON *obj = printer_location_to_json(entry);
   if (obj != nullptr && status != nullptr) *status = 200;
   return obj;
@@ -3101,6 +3223,7 @@ cJSON *bam_printer_locations_delete_json(const bam_auth_caller_t *caller, const 
       return status_error(500, "Failed to delete location", status);
     }
   }
+  emit_printer_locations_changed();
   cJSON *obj = cJSON_CreateObject();
   if (obj != nullptr) {
     cJSON_AddNumberToObject(obj, "deleted", deleted);
@@ -3205,6 +3328,7 @@ cJSON *bam_printer_locations_assign_json(const bam_auth_caller_t *caller, const 
       return status_error(500, "Failed to assign location", status);
     }
   }
+  emit_printer_locations_changed();
   cJSON *obj = cJSON_CreateObject();
   if (obj != nullptr) cJSON_AddNumberToObject(obj, "moved", moved);
   if (obj != nullptr && status != nullptr) *status = 200;

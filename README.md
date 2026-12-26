@@ -192,11 +192,26 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Schema v7 (`filaments`, `spool_assignment`, `printer_locations`; 17 tables total);
   simulator + `tests/test_simulator_catalog.py`; preview domain card shows filament count,
   assignments and printer locations
+
+### Phase 2c first slice (realtime WebSocket & domain events) — done (details: [docs/REALTIME.md](docs/REALTIME.md))
+
+- [x] `GET /api/v1/ws?token=<ws-token>` (RFC 6455, ESP-IDF `CONFIG_HTTPD_WS_SUPPORT` +
+  `PRE_HANDSHAKE_CB_SUPPORT`): ws-token + `websocket:connect` verified before the handshake
+  (auth off accepts anonymous), post-upgrade re-check, max 8 clients, ping/pong JSON,
+  `get_status` accepted silently until MQTT telemetry exists, invalid JSON closes the socket
+- [x] Domain event hook `bam_domain_set_event_callback` (after commits, outside DB locks):
+  `inventory_changed`, `spool_assignment_changed` (target, vacated slots on move, freed slots
+  on archive/delete), `printer_locations_changed`, `printer_plates_changed`; filament catalog
+  writes stay silent like upstream
+- [x] Simulator runs a real stdlib RFC 6455 server with token/permission re-validation on every
+  broadcast (Close 4401), auth setup/disable closing clients, tests in
+  `tests/test_simulator_websocket.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
-- [ ] Phase 2c: MQTT/FTPS printer connectivity, status/telemetry endpoints, 3MF archives,
-  queue, WebSocket updates (`/api/v1/ws` + media routes using the Phase-1e token helpers),
-  printer/filament scope enforcement
+- [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
+  `get_status` replies, assignment auto-configure), media-serving routes behind media tokens,
+  3MF archives, queue (+ toasts), printer/filament scope enforcement including WS event
+  filtering
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
@@ -280,11 +295,13 @@ main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
   main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP
   http_api.h/.cpp          /api/* routes (health, settings, auth, 2fa, admin, domain) + SPA
+  ws_hub.h/.cpp            Phase-2c realtime WebSocket hub (/api/v1/ws, token gate, broadcasts)
   idf_component.yml        managed dependency chunlinboss/esp_sqlite3 ^0.3.3
 docs/
   ARCHITECTURE.md          native port architecture + upstream mapping
   AUTH.md                  auth/admin/2FA contract: endpoints, gate, hashing/JWT/TOTP, limits
   DOMAIN.md                Phase-2 contract: printers, locations, spools, filaments, assignments, printer locations, deviations
+  REALTIME.md              Phase-2c contract: /api/v1/ws auth gate, messages, domain broadcast events, deviations
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority
@@ -293,7 +310,7 @@ docs/
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, schema v7)
+  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, WS hub, schema v7)
   sim_web/index.html       Phase-1d/2 Web-UI preview (auth, admin, domain cards, demo login)
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules
@@ -301,7 +318,7 @@ upstream/inventory.json    generated file/domain inventory
 upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
-tests/                     unittest suite (import tooling + simulator auth/2FA/admin/domain contract)
+tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS contract)
 .upstream/                 git-ignored blobless upstream git cache
 ```
 
