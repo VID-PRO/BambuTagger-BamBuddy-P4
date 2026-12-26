@@ -527,8 +527,26 @@ CREATE TABLE IF NOT EXISTS library_files (
 );
 CREATE INDEX IF NOT EXISTS ix_library_files_deleted_at ON library_files (deleted_at);
 CREATE INDEX IF NOT EXISTS ix_library_files_file_hash ON library_files (file_hash);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '12')
-  ON CONFLICT(key) DO UPDATE SET value='12';
+-- Phase 2c: library folders, schema_version -> '13'
+CREATE TABLE IF NOT EXISTS library_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(255) NOT NULL,
+  parent_id INTEGER REFERENCES library_folders (id) ON DELETE CASCADE,
+  project_id INTEGER,
+  archive_id INTEGER,
+  is_external BOOLEAN NOT NULL DEFAULT 0,
+  external_readonly BOOLEAN NOT NULL DEFAULT 0,
+  external_show_hidden BOOLEAN NOT NULL DEFAULT 0,
+  external_path VARCHAR(500),
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  shared BOOLEAN NOT NULL DEFAULT 0,
+  fs_modified_at DATETIME,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_library_folders_parent_id ON library_folders (parent_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '13')
+  ON CONFLICT(key) DO UPDATE SET value='13';
 """
 
 STATE: dict[str, object] = {}
@@ -5933,7 +5951,7 @@ def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, o
     }
 
 
-# ---- Phase 2c: library files core (mirrors components/bam_library) ---------
+# ---- Phase 2c: library core (mirrors components/bam_library) ---------------
 
 _LIB_COLUMNS = (
     "f.id, f.folder_id, f.project_id, f.is_external, f.filename, f.file_path, f.file_type, f.file_size, "
@@ -5946,6 +5964,8 @@ _LIB_INVALID_ZIP = (
 )
 _LIB_RESERVED = {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
                  "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
+_FOLDER_COLUMNS = ("id, name, parent_id, project_id, archive_id, is_external, shared, created_by_id, "
+                   "created_at, updated_at")
 
 
 def _lib_valid_filename(name: object) -> tuple[bool, str]:
@@ -5986,10 +6006,28 @@ def _lib_metadata(meta: dict) -> dict | None:
     return out or None
 
 
+# actor: auth_enabled, has_user, user_id, read_all, update_all, update_own, delete_all, delete_own, clear_plate
+def _lib_uid(actor: dict | None) -> int:
+    if not actor or not actor.get("auth_enabled") or not actor.get("has_user"):
+        return 0
+    uid = int(actor.get("user_id") or 0)
+    return uid if uid > 0 else 0
+
+
+def _lib_sees_all(actor: dict | None) -> bool:
+    return actor is None or not actor.get("auth_enabled") or bool(actor.get("read_all"))
+
+
+def _lib_actor_owns(actor: dict | None, creator: object) -> bool:
+    uid = _lib_uid(actor)
+    return uid > 0 and creator is not None and creator == uid
+
+
 def _lib_row(con: sqlite3.Connection, file_id: int) -> sqlite3.Row | None:
     return con.execute(
-        f"SELECT {_LIB_COLUMNS}, u.username AS u_username FROM library_files f "
-        "LEFT JOIN users u ON u.id = f.created_by_id WHERE f.id = ? AND f.deleted_at IS NULL",
+        f"SELECT {_LIB_COLUMNS}, u.username AS u_username, fo.name AS folder_name FROM library_files f "
+        "LEFT JOIN users u ON u.id = f.created_by_id LEFT JOIN library_folders fo ON fo.id = f.folder_id "
+        "WHERE f.id = ? AND f.deleted_at IS NULL",
         (file_id,)).fetchone()
 
 
@@ -6006,13 +6044,15 @@ def _lib_parse_meta(row: sqlite3.Row) -> dict | None:
 
 def _lib_meta_summary(meta: dict | None) -> dict:
     meta = meta or {}
+
+    def num(key: str):
+        v = meta.get(key)
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
     return {
         "print_name": meta.get("print_name") if isinstance(meta.get("print_name"), str) else None,
-        "print_time_seconds": meta.get("print_time_seconds") if isinstance(meta.get("print_time_seconds"), (int, float))
-        and not isinstance(meta.get("print_time_seconds"), bool) else None,
-        "filament_used_grams": meta.get("filament_used_grams")
-        if isinstance(meta.get("filament_used_grams"), (int, float))
-        and not isinstance(meta.get("filament_used_grams"), bool) else None,
+        "print_time_seconds": num("print_time_seconds"),
+        "filament_used_grams": num("filament_used_grams"),
         "sliced_for_model": meta.get("sliced_for_model")
         if isinstance(meta.get("sliced_for_model"), str) else None,
     }
@@ -6034,7 +6074,7 @@ def _lib_to_json_full(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
     out = {
         "id": int(row["id"]),
         "folder_id": int(row["folder_id"]) if row["folder_id"] is not None else None,
-        "folder_name": None,
+        "folder_name": row["folder_name"] if row["folder_id"] is not None else None,
         "project_id": int(row["project_id"]) if row["project_id"] is not None else None,
         "project_name": None,
         "is_external": bool(row["is_external"]),
@@ -6089,7 +6129,8 @@ def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
     out.update({
         "tags": [], "variant_group_id": None, "variant_count": 0, "variant_group_name": None,
         "variant_position": None, "variant_group_editable": None, "variant_elsewhere": False,
-        "folder_name": None, "external_url": row["external_url"], "clears_plate": bool(row["clears_plate"]),
+        "folder_name": row["folder_name"] if row["folder_id"] is not None else None,
+        "external_url": row["external_url"], "clears_plate": bool(row["clears_plate"]),
         "has_notes": bool(row["notes"]), "photo_count": 0,
     })
     return out
@@ -6101,8 +6142,9 @@ def library_files_list(has_folder: bool, folder_id: int | None, include_root: bo
         return 503, {"detail": STORAGE_NOT_READY}
     if internal_only and external_only:
         return 400, {"detail": "internal_only and external_only are mutually exclusive"}
-    sql = (f"SELECT {_LIB_COLUMNS}, u.username AS u_username FROM library_files f "
-           "LEFT JOIN users u ON u.id = f.created_by_id WHERE f.deleted_at IS NULL")
+    sql = (f"SELECT {_LIB_COLUMNS}, u.username AS u_username, fo.name AS folder_name FROM library_files f "
+           "LEFT JOIN users u ON u.id = f.created_by_id LEFT JOIN library_folders fo ON fo.id = f.folder_id "
+           "WHERE f.deleted_at IS NULL")
     args: list[object] = []
     if has_folder:
         sql += " AND f.folder_id = ?"
@@ -6138,8 +6180,435 @@ def library_file_get(file_id: int) -> tuple[int, object]:
         con.close()
 
 
-def library_file_create(content: bytes, filename: str, clears_plate: bool, auth_enabled: bool,
-                        can_clear_plate: bool, created_by_id: int | None) -> tuple[int, object]:
+def _folder_row(con: sqlite3.Connection, folder_id: int) -> sqlite3.Row | None:
+    return con.execute(f"SELECT {_FOLDER_COLUMNS} FROM library_folders WHERE id = ?", (folder_id,)).fetchone()
+
+
+def _all_folders(con: sqlite3.Connection) -> list[sqlite3.Row]:
+    return con.execute(f"SELECT {_FOLDER_COLUMNS} FROM library_folders ORDER BY name, id").fetchall()
+
+
+def _folder_visibility(con: sqlite3.Connection, actor: dict | None) -> set[int] | None:
+    """None when every folder is visible; otherwise the read_own visible id set."""
+    if _lib_sees_all(actor):
+        return None
+    uid = _lib_uid(actor)
+    if uid <= 0:
+        return set()
+    rows = _all_folders(con)
+    by_id = {int(f["id"]): f for f in rows}
+    reachable: set[int] = set()
+    for f in rows:
+        if (f["created_by_id"] is not None and f["created_by_id"] == uid) or f["shared"]:
+            reachable.add(int(f["id"]))
+            continue
+        hit = con.execute(
+            "SELECT 1 FROM library_files WHERE folder_id = ? AND deleted_at IS NULL AND created_by_id = ? LIMIT 1",
+            (f["id"], uid)).fetchone()
+        if hit is not None:
+            reachable.add(int(f["id"]))
+    visible = set(reachable)
+    for fid in reachable:
+        cur = by_id[fid]["parent_id"]
+        guard = 0
+        while cur is not None and cur in by_id and guard < 1000:
+            visible.add(int(cur))
+            cur = by_id[cur]["parent_id"]
+            guard += 1
+    return visible
+
+
+def _folder_is_visible(con: sqlite3.Connection, folder_id: int, actor: dict | None) -> bool:
+    vis = _folder_visibility(con, actor)
+    return vis is None or folder_id in vis
+
+
+def _folder_can_write(folder: sqlite3.Row | dict, actor: dict | None) -> bool:
+    return _lib_sees_all(actor) or _lib_actor_owns(actor, folder["created_by_id"]) or bool(folder["shared"])
+
+
+def _folder_can_rename(folder: sqlite3.Row | dict, actor: dict | None) -> bool:
+    if actor is None or not actor.get("auth_enabled") or actor.get("update_all"):
+        return True
+    return bool(actor.get("update_own")) and _lib_actor_owns(actor, folder["created_by_id"])
+
+
+def _writable_check(con: sqlite3.Connection, folder_id: int, actor: dict | None) -> tuple[int, dict] | None:
+    """(404 Folder not found) / (403 ...) response or None when writable."""
+    if not _folder_is_visible(con, folder_id, actor):
+        return 404, {"detail": "Folder not found"}
+    folder = _folder_row(con, folder_id)
+    if folder is None:
+        return 404, {"detail": "Folder not found"}
+    if not _folder_can_write(folder, actor):
+        return 403, {"detail": "You can only add to your own folders and folders shared with everyone"}
+    return None
+
+
+def _archive_link(con: sqlite3.Connection, archive_id: int | None, actor: dict | None) -> tuple[int | None, str | None]:
+    if not archive_id:
+        return None, None
+    row = con.execute("SELECT print_name, filename, created_by_id, deleted_at FROM print_archives WHERE id = ?",
+                      (archive_id,)).fetchone()
+    if row is None or row["deleted_at"] is not None:
+        return None, None
+    if not _lib_sees_all(actor) and not _lib_actor_owns(actor, row["created_by_id"]):
+        return None, None
+    return int(archive_id), (row["print_name"] or row["filename"] or "")
+
+
+def _folder_delete_blocker(con: sqlite3.Connection, folder: sqlite3.Row, actor: dict | None) -> str | None:
+    if actor is None or not actor.get("auth_enabled") or actor.get("delete_all"):
+        return None
+    if not actor.get("delete_own"):
+        return "Deleting folders requires library:delete_own or library:delete_all"
+    if folder["is_external"]:
+        return "External folders can only be deleted by users with library:delete_all"
+    if folder["project_id"] is not None or folder["archive_id"] is not None:
+        return "Folders linked to a project or archive can only be deleted by users with library:delete_all"
+    rows = _all_folders(con)
+    by_id = {int(f["id"]): f for f in rows}
+    children: dict[int, list[int]] = {}
+    for f in rows:
+        if f["parent_id"] is not None:
+            children.setdefault(int(f["parent_id"]), []).append(int(f["id"]))
+    fid = int(folder["id"])
+    if folder["created_by_id"] is None:
+        if children.get(fid):
+            return "Only empty folders can be deleted without library:delete_all"
+        if con.execute("SELECT 1 FROM library_files WHERE folder_id = ? LIMIT 1", (fid,)).fetchone() is not None:
+            return "Only empty folders can be deleted without library:delete_all (the folder may contain trashed files)"
+        return None
+    if not _lib_actor_owns(actor, folder["created_by_id"]):
+        return "Only the folder's owner can delete it without library:delete_all"
+    uid = _lib_uid(actor)
+    subtree: list[int] = []
+    stack = [fid]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        subtree.append(cur)
+        stack.extend(children.get(cur, []))
+    for cur in subtree:
+        if cur != fid:
+            sub = by_id.get(cur)
+            if sub is None:
+                continue
+            if not _lib_actor_owns(actor, sub["created_by_id"]):
+                return "The folder contains folders of other users; deleting it requires library:delete_all"
+            if sub["is_external"] or sub["project_id"] is not None or sub["archive_id"] is not None:
+                return "The folder contains external or linked folders; deleting it requires library:delete_all"
+        foreign = con.execute(
+            "SELECT 1 FROM library_files WHERE folder_id = ? AND (created_by_id IS NULL OR created_by_id <> ?) LIMIT 1",
+            (cur, uid)).fetchone()
+        if foreign is not None:
+            return ("The folder contains files of other users (the folder may contain trashed files); "
+                    "deleting it requires library:delete_all")
+    return None
+
+
+def _folder_file_stats(con: sqlite3.Connection, folder_id: int, owner_filter: int) -> tuple[int, str | None]:
+    if owner_filter > 0:
+        row = con.execute(
+            "SELECT COUNT(*), MAX(updated_at) FROM library_files WHERE folder_id = ? AND deleted_at IS NULL "
+            "AND created_by_id = ?", (folder_id, owner_filter)).fetchone()
+    else:
+        row = con.execute(
+            "SELECT COUNT(*), MAX(updated_at) FROM library_files WHERE folder_id = ? AND deleted_at IS NULL",
+            (folder_id,)).fetchone()
+    return int(row[0] or 0), (row[1] if row[1] is not None else None)
+
+
+def _folder_common_json(con: sqlite3.Connection, folder: sqlite3.Row, actor: dict | None,
+                        latest_override: str | None = None) -> dict:
+    owner_filter = 0 if _lib_sees_all(actor) else _lib_uid(actor)
+    file_count, latest_file = _folder_file_stats(con, int(folder["id"]), owner_filter)
+    latest = folder["updated_at"]
+    if latest_file is not None and latest_file > latest:
+        latest = latest_file
+    if latest_override is not None:
+        latest = latest_override
+    link_id, link_name = _archive_link(con, folder["archive_id"], actor)
+    return {
+        "id": int(folder["id"]),
+        "name": folder["name"],
+        "parent_id": int(folder["parent_id"]) if folder["parent_id"] is not None else None,
+        "project_id": int(folder["project_id"]) if folder["project_id"] is not None else None,
+        "archive_id": link_id,
+        "project_name": None,
+        "archive_name": link_name,
+        "is_external": bool(folder["is_external"]),
+        "external_path": None,
+        "external_readonly": False,
+        "file_count": file_count,
+        "latest_activity_at": _iso(latest) if latest else None,
+        "created_by_id": int(folder["created_by_id"]) if folder["created_by_id"] is not None else None,
+        "shared": bool(folder["shared"]),
+        "can_write": _folder_can_write(folder, actor),
+        "can_rename": _folder_can_rename(folder, actor),
+        "can_delete": _folder_delete_blocker(con, folder, actor) is None,
+    }
+
+
+def _folder_response(con: sqlite3.Connection, folder: sqlite3.Row, actor: dict | None) -> dict:
+    out = _folder_common_json(con, folder, actor)
+    out["external_show_hidden"] = False
+    out["created_at"] = _iso(folder["created_at"])
+    out["updated_at"] = _iso(folder["updated_at"])
+    return out
+
+
+def library_folders_tree(actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        visible = _folder_visibility(con, actor)
+        rows = [f for f in _all_folders(con) if visible is None or int(f["id"]) in visible]
+        owner_filter = 0 if _lib_sees_all(actor) else _lib_uid(actor)
+        nodes: dict[int, dict] = {}
+        order: list[int] = []
+        for f in rows:
+            fid = int(f["id"])
+            file_count, latest_file = _folder_file_stats(con, fid, owner_filter)
+            latest = f["updated_at"]
+            if latest_file is not None and latest_file > latest:
+                latest = latest_file
+            nodes[fid] = {"row": f, "children": [], "latest": latest, "file_count": file_count}
+            order.append(fid)
+        roots: list[int] = []
+        for fid in order:
+            parent = nodes[fid]["row"]["parent_id"]
+            if parent is None:
+                roots.append(fid)
+            elif int(parent) in nodes:
+                nodes[int(parent)]["children"].append(fid)
+
+        def bubble(fid: int) -> str:
+            latest = nodes[fid]["latest"]
+            for child in nodes[fid]["children"]:
+                child_latest = bubble(child)
+                if child_latest > latest:
+                    latest = child_latest
+            nodes[fid]["latest"] = latest
+            return latest
+
+        for root in roots:
+            bubble(root)
+
+        def build(fid: int) -> dict:
+            node = nodes[fid]
+            row = node["row"]
+            out = _folder_common_json(con, row, actor, latest_override=node["latest"])
+            out["file_count"] = node["file_count"]
+            out["children"] = [build(c) for c in node["children"]]
+            return out
+
+        return 200, [build(r) for r in roots]
+    finally:
+        con.close()
+
+
+def library_folder_get(folder_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        folder = _folder_row(con, folder_id)
+        if folder is None or not _folder_is_visible(con, folder_id, actor):
+            return 404, {"detail": "Folder not found"}
+        return 200, _folder_response(con, folder, actor)
+    finally:
+        con.close()
+
+
+def library_folder_create(payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    name = payload.get("name")
+    if not isinstance(name, str) or not name or len(name) > 255:
+        return 422, {"detail": "Invalid request"}
+    vals: dict[str, int | None] = {}
+    for key in ("parent_id", "project_id", "archive_id"):
+        good, val = _q_opt_int(payload, key)
+        if not good:
+            return 422, {"detail": "Invalid request"}
+        vals[key] = val
+    con = db_connect()
+    try:
+        parent_id = vals["parent_id"]
+        if parent_id is not None:
+            check = _writable_check(con, parent_id, actor)
+            if check is not None:
+                return check
+        if vals["project_id"] is not None:
+            return 404, {"detail": "Project not found"}
+        archive_id = None
+        if vals["archive_id"] is not None:
+            link_id, _name = _archive_link(con, vals["archive_id"], actor)
+            if not link_id:
+                return 404, {"detail": "Archive not found"}
+            archive_id = link_id
+        uid = _lib_uid(actor)
+        shared = 1 if uid == 0 else 0
+        cur = con.execute(
+            "INSERT INTO library_folders (name, parent_id, archive_id, created_by_id, shared) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (name, parent_id, archive_id, uid or None, shared))
+        con.commit()
+        folder = _folder_row(con, int(cur.lastrowid))
+        return 200, _folder_response(con, folder, actor)
+    finally:
+        con.close()
+
+
+def library_folder_update(folder_id: int, payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        folder = _folder_row(con, folder_id)
+        if folder is None:
+            return 404, {"detail": "Folder not found"}
+        can_modify_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("update_all"))
+        if not can_modify_all:
+            if not _folder_is_visible(con, folder_id, actor):
+                return 404, {"detail": "Folder not found"}
+            if not _folder_can_rename(folder, actor):
+                return 403, {"detail": "Only the folder's owner can change it"}
+            if payload.get("project_id") is not None or payload.get("archive_id") is not None:
+                return 403, {"detail": "Linking folders requires library:update_all"}
+            if payload.get("shared") is not None:
+                return 403, {"detail": "Sharing folders requires library:update_all"}
+            parent_val = payload.get("parent_id")
+            if parent_val is not None:
+                if not _q_is_int(parent_val):
+                    return 422, {"detail": "Invalid request"}
+                if int(parent_val) > 0:
+                    check = _writable_check(con, int(parent_val), actor)
+                    if check is not None:
+                        return check
+        data = dict(folder)
+        if "name" in payload and payload["name"] is not None:
+            value = payload["name"]
+            if not isinstance(value, str) or not value or len(value) > 255:
+                return 422, {"detail": "Invalid request"}
+            data["name"] = value
+        if "shared" in payload and payload["shared"] is not None:
+            if not isinstance(payload["shared"], bool):
+                return 422, {"detail": "Invalid request"}
+            data["shared"] = 1 if payload["shared"] else 0
+        if "parent_id" in payload and payload["parent_id"] is not None:
+            if not _q_is_int(payload["parent_id"]):
+                return 422, {"detail": "Invalid request"}
+            v = int(payload["parent_id"])
+            if v == folder_id:
+                return 400, {"detail": "Folder cannot be its own parent"}
+            if v > 0:
+                if _folder_row(con, v) is None:
+                    return 404, {"detail": "Parent folder not found"}
+                cur = v
+                guard = 0
+                while cur is not None and guard < 1000:
+                    if cur == folder_id:
+                        return 400, {"detail": "Cannot move folder into its own subtree"}
+                    cf = _folder_row(con, cur)
+                    cur = cf["parent_id"] if cf is not None else None
+                    guard += 1
+                data["parent_id"] = v
+            else:
+                data["parent_id"] = None
+        if "project_id" in payload and payload["project_id"] is not None:
+            if not _q_is_int(payload["project_id"]):
+                return 422, {"detail": "Invalid request"}
+            if int(payload["project_id"]) != 0:
+                return 404, {"detail": "Project not found"}
+        if "archive_id" in payload and payload["archive_id"] is not None:
+            if not _q_is_int(payload["archive_id"]):
+                return 422, {"detail": "Invalid request"}
+            v = int(payload["archive_id"])
+            if v == 0:
+                data["archive_id"] = None
+            else:
+                link_id, _name = _archive_link(con, v, actor)
+                if not link_id:
+                    return 404, {"detail": "Archive not found"}
+                data["archive_id"] = v
+        con.execute(
+            "UPDATE library_folders SET name = ?, parent_id = ?, archive_id = ?, shared = ?, "
+            "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (data["name"], data["parent_id"], data["archive_id"], data["shared"], folder_id))
+        con.commit()
+        folder = _folder_row(con, folder_id)
+        if folder is None:
+            return 404, {"detail": "Folder not found"}
+        return 200, _folder_response(con, folder, actor)
+    finally:
+        con.close()
+
+
+def library_folder_delete(folder_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        folder = _folder_row(con, folder_id)
+        if folder is None:
+            return 404, {"detail": "Folder not found"}
+        can_modify_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("delete_all"))
+        if not can_modify_all:
+            if not _folder_is_visible(con, folder_id, actor):
+                return 404, {"detail": "Folder not found"}
+            blocker = _folder_delete_blocker(con, folder, actor)
+            if blocker:
+                return 403, {"detail": blocker}
+        rows = _all_folders(con)
+        children: dict[int, list[int]] = {}
+        for f in rows:
+            if f["parent_id"] is not None:
+                children.setdefault(int(f["parent_id"]), []).append(int(f["id"]))
+        folder_ids: list[int] = []
+        stack = [folder_id]
+        while stack:
+            cur = stack.pop()
+            if cur in folder_ids:
+                continue
+            folder_ids.append(cur)
+            stack.extend(children.get(cur, []))
+        doomed = []
+        for fid in folder_ids:
+            doomed.extend(con.execute(
+                "SELECT id, file_path, thumbnail_path FROM library_files WHERE folder_id = ?", (fid,)).fetchall())
+        for d in doomed:
+            for rel in (d["file_path"], d["thumbnail_path"]):
+                if rel:
+                    try:
+                        (SIM_DATA / rel).unlink()
+                    except OSError:
+                        pass
+            con.execute(
+                "UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP, "
+                "library_file_id = NULL WHERE library_file_id = ? AND status = 'pending'", (d["id"],))
+            con.execute("UPDATE print_queue SET library_file_id = NULL WHERE library_file_id = ?", (d["id"],))
+        for fid in folder_ids:
+            con.execute("DELETE FROM library_files WHERE folder_id = ?", (fid,))
+        for fid in folder_ids:
+            con.execute("DELETE FROM library_folders WHERE id = ?", (fid,))
+        con.commit()
+        return 200, {"status": "success", "message": "Folder deleted"}
+    finally:
+        con.close()
+
+
+def library_file_create(content: bytes, filename: str, clears_plate: bool, folder_id: int | None,
+                        actor: dict | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     base = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
@@ -6153,7 +6622,7 @@ def library_file_create(content: bytes, filename: str, clears_plate: bool, auth_
     meta = _archive_parse_3mf(content)
     if meta is None:
         return 400, {"detail": _LIB_INVALID_ZIP}
-    if clears_plate and auth_enabled and not can_clear_plate:
+    if clears_plate and actor and actor.get("auth_enabled") and not actor.get("clear_plate"):
         return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
     metadata = _lib_metadata(meta)
     meta_text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) if metadata else None
@@ -6170,16 +6639,20 @@ def library_file_create(content: bytes, filename: str, clears_plate: bool, auth_
             (storage / rel_thumb).write_bytes(thumb)
         file_hash = hashlib.sha256(content).hexdigest()
         con = db_connect()
+        if folder_id:
+            check = _writable_check(con, folder_id, actor)
+            if check is not None:
+                return check
         dup = con.execute(
             "SELECT id FROM library_files WHERE file_hash = ? AND deleted_at IS NULL ORDER BY id LIMIT 1",
             (file_hash,)).fetchone()
         duplicate_of = int(dup["id"]) if dup is not None else None
         cur = con.execute(
-            "INSERT INTO library_files (filename, file_path, file_type, file_size, file_hash, thumbnail_path, "
-            "file_metadata, print_count, notes, clears_plate, created_by_id) "
-            "VALUES (?, ?, '3mf', ?, ?, ?, ?, 0, NULL, ?, ?)",
-            (base, rel_file, len(content), file_hash, rel_thumb, meta_text, 1 if clears_plate else 0,
-             created_by_id if created_by_id else None))
+            "INSERT INTO library_files (folder_id, filename, file_path, file_type, file_size, file_hash, "
+            "thumbnail_path, file_metadata, print_count, notes, clears_plate, created_by_id) "
+            "VALUES (?, ?, ?, '3mf', ?, ?, ?, ?, 0, NULL, ?, ?)",
+            (folder_id or None, base, rel_file, len(content), file_hash, rel_thumb, meta_text,
+             1 if clears_plate else 0, _lib_uid(actor) or None))
         con.commit()
         new_id = int(cur.lastrowid)
         row = _lib_row(con, new_id)
@@ -6195,8 +6668,7 @@ def library_file_create(content: bytes, filename: str, clears_plate: bool, auth_
             con.close()
 
 
-def library_file_update(file_id: int, payload: object, owner_user_id: int | None, can_modify_all: bool,
-                        auth_enabled: bool, can_clear_plate: bool) -> tuple[int, object]:
+def library_file_update(file_id: int, payload: object, actor: dict | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if not isinstance(payload, dict):
@@ -6206,8 +6678,8 @@ def library_file_update(file_id: int, payload: object, owner_user_id: int | None
         row = _lib_row(con, file_id)
         if row is None:
             return 404, {"detail": "File not found"}
-        if not can_modify_all and not (owner_user_id and row["created_by_id"] is not None
-                                       and row["created_by_id"] == owner_user_id):
+        can_modify_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("update_all"))
+        if not can_modify_all and not _lib_actor_owns(actor, row["created_by_id"]):
             return 403, {"detail": "You can only update your own files"}
         data = dict(row)
         if "filename" in payload and payload["filename"] is not None:
@@ -6221,8 +6693,14 @@ def library_file_update(file_id: int, payload: object, owner_user_id: int | None
         if "folder_id" in payload and payload["folder_id"] is not None:
             if not _q_is_int(payload["folder_id"]):
                 return 422, {"detail": "Invalid request"}
-            if int(payload["folder_id"]) != 0:
-                return 404, {"detail": "Folder not found"}
+            v = int(payload["folder_id"])
+            if v <= 0:
+                data["folder_id"] = None
+            else:
+                check = _writable_check(con, v, actor)
+                if check is not None:
+                    return check
+                data["folder_id"] = v
         if "project_id" in payload and payload["project_id"] is not None:
             if not _q_is_int(payload["project_id"]):
                 return 422, {"detail": "Invalid request"}
@@ -6245,13 +6723,14 @@ def library_file_update(file_id: int, payload: object, owner_user_id: int | None
             if not isinstance(payload["clears_plate"], bool):
                 return 422, {"detail": "Invalid request"}
             value = payload["clears_plate"]
-            if value and not row["clears_plate"] and auth_enabled and not can_clear_plate:
+            if value and not row["clears_plate"] and actor and actor.get("auth_enabled") \
+                    and not actor.get("clear_plate"):
                 return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
             data["clears_plate"] = 1 if value else 0
         con.execute(
-            "UPDATE library_files SET filename = ?, notes = ?, external_url = ?, clears_plate = ?, "
+            "UPDATE library_files SET folder_id = ?, filename = ?, notes = ?, external_url = ?, clears_plate = ?, "
             "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-            (data["filename"], data["notes"], data["external_url"], data["clears_plate"], file_id))
+            (data["folder_id"], data["filename"], data["notes"], data["external_url"], data["clears_plate"], file_id))
         con.commit()
         row = _lib_row(con, file_id)
         if row is None:
@@ -6261,7 +6740,7 @@ def library_file_update(file_id: int, payload: object, owner_user_id: int | None
         con.close()
 
 
-def library_file_delete(file_id: int, owner_user_id: int | None, can_modify_all: bool) -> tuple[int, object]:
+def library_file_delete(file_id: int, actor: dict | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -6269,8 +6748,8 @@ def library_file_delete(file_id: int, owner_user_id: int | None, can_modify_all:
         row = _lib_row(con, file_id)
         if row is None:
             return 404, {"detail": "File not found"}
-        if not can_modify_all and not (owner_user_id and row["created_by_id"] is not None
-                                       and row["created_by_id"] == owner_user_id):
+        can_modify_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("delete_all"))
+        if not can_modify_all and not _lib_actor_owns(actor, row["created_by_id"]):
             return 403, {"detail": "You can only delete your own files"}
         con.execute("UPDATE library_files SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
                     "WHERE id = ?", (file_id,))
@@ -8884,7 +9363,113 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _library_folders_request(self, path: str, method: str, query: str = "") -> bool:
+        segs: list[str] = [s for s in path.split("/") if s][4:] if path.startswith("/api/v1/library/folders/") else []
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def ownership(all_perm: str, own_perm: str):
+            first = self._authorize((all_perm,))
+            if first["allowed"]:
+                return first["caller"], True
+            if first["status"] != 403:
+                gate_failure(first)
+                return None
+            second = self._authorize((own_perm,))
+            if second["allowed"]:
+                return second["caller"], False
+            if second["status"] != 403:
+                gate_failure(second)
+                return None
+            self._error(403, f"Missing permission: {own_perm} or {all_perm}")
+            return None
+
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        def build_actor(caller: dict) -> dict:
+            return {
+                "auth_enabled": bool(caller.get("auth_enabled")),
+                "has_user": bool(caller.get("has_user")),
+                "user_id": int(caller.get("user_id") or 0),
+                "read_all": caller_can("library:read_all"),
+                "update_all": caller_can("library:update_all"),
+                "update_own": caller_can("library:update_own"),
+                "delete_all": caller_can("library:delete_all"),
+                "delete_own": caller_can("library:delete_own"),
+                "clear_plate": caller_can("printers:clear_plate"),
+            }
+
+        def read_json_body():
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return None
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return None
+            return payload
+
+        if method == "GET":
+            if not segs:
+                access = ownership("library:read_all", "library:read_own")
+                if access is None:
+                    return True
+                caller, _read_all = access
+                self._result(*library_folders_tree(build_actor(caller)))
+                return True
+            if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
+                access = ownership("library:read_all", "library:read_own")
+                if access is None:
+                    return True
+                caller, _read_all = access
+                self._result(*library_folder_get(int(segs[0]), build_actor(caller)))
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "POST":
+            if segs:
+                self._error(404, "Not Found")
+                return True
+            res = self._authorize(("library:upload",))
+            if not res["allowed"]:
+                gate_failure(res)
+                return True
+            payload = read_json_body()
+            if payload is None:
+                return True
+            self._result(*library_folder_create(payload, build_actor(res["caller"])))
+            return True
+        if method == "PUT":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            access = ownership("library:update_all", "library:update_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            payload = read_json_body()
+            if payload is None:
+                return True
+            self._result(*library_folder_update(int(segs[0]), payload, build_actor(caller)))
+            return True
+        if method == "DELETE":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            access = ownership("library:delete_all", "library:delete_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            self._result(*library_folder_delete(int(segs[0]), build_actor(caller)))
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def _library_request(self, path: str, method: str, query: str = "") -> bool:
+        if path == "/api/v1/library/folders" or path.startswith("/api/v1/library/folders/"):
+            return self._library_folders_request(path, method, query)
         if not (path == "/api/v1/library/files" or path.startswith("/api/v1/library/files/")):
             return False
         segs: list[str] = [s for s in path.split("/") if s][4:] if path.startswith("/api/v1/library/files/") else []
@@ -8924,6 +9509,22 @@ class Handler(BaseHTTPRequestHandler):
             self._error(403, f"Missing permission: {own_perm} or {all_perm}")
             return None
 
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        def build_actor(caller: dict) -> dict:
+            return {
+                "auth_enabled": bool(caller.get("auth_enabled")),
+                "has_user": bool(caller.get("has_user")),
+                "user_id": int(caller.get("user_id") or 0),
+                "read_all": caller_can("library:read_all"),
+                "update_all": caller_can("library:update_all"),
+                "update_own": caller_can("library:update_own"),
+                "delete_all": caller_can("library:delete_all"),
+                "delete_own": caller_can("library:delete_own"),
+                "clear_plate": caller_can("printers:clear_plate"),
+            }
+
         def caller_uid(caller: dict) -> int | None:
             if caller.get("has_user") and int(caller.get("user_id") or 0) > 0:
                 return int(caller["user_id"])
@@ -8938,9 +9539,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(404, "File not found")
                 return None
             return body
-
-        def caller_can(perm: str) -> bool:
-            return bool(self._authorize((perm,))["allowed"])
 
         def send_binary(data: bytes, content_type: str, headers: dict[str, str]) -> None:
             self.send_response(200)
@@ -9063,13 +9661,13 @@ class Handler(BaseHTTPRequestHandler):
                 gate_failure(res)
                 return True
             caller = res["caller"]
+            folder_id = None
             if "folder_id" in params:
                 raw = params["folder_id"]
                 if not (raw.isdigit() and int(raw) > 0):
                     self._error(422, "Invalid request")
                     return True
-                self._error(404, "Folder not found")
-                return True
+                folder_id = int(raw)
             clears_plate = parse_bool("clears_plate", False)
             if clears_plate is None:
                 self._error(422, "Invalid request")
@@ -9100,10 +9698,8 @@ class Handler(BaseHTTPRequestHandler):
             if upload is None or upload[0] is None or upload[1] is None:
                 self._error(400, "Invalid request body")
                 return True
-            auth_on = bool(caller.get("auth_enabled"))
-            can_clear = (not auth_on) or caller_can("printers:clear_plate")
-            self._result(*library_file_create(upload[1], upload[0], bool(clears_plate), auth_on, can_clear,
-                                              caller_uid(caller)))
+            self._result(*library_file_create(upload[1], upload[0], bool(clears_plate), folder_id,
+                                              build_actor(caller)))
             return True
         if method == "PUT":
             if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
@@ -9113,7 +9709,7 @@ class Handler(BaseHTTPRequestHandler):
             access = ownership("library:update_all", "library:update_own")
             if access is None:
                 return True
-            caller, read_all = access
+            caller, _read_all = access
             payload, err = self._read_json()
             if err:
                 self._error(400, err)
@@ -9121,9 +9717,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 self._error(422, "Invalid request")
                 return True
-            auth_on = bool(caller.get("auth_enabled"))
-            can_clear = (not auth_on) or caller_can("printers:clear_plate")
-            self._result(*library_file_update(file_id, payload, caller_uid(caller), read_all, auth_on, can_clear))
+            self._result(*library_file_update(file_id, payload, build_actor(caller)))
             return True
         if method == "DELETE":
             if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
@@ -9133,8 +9727,8 @@ class Handler(BaseHTTPRequestHandler):
             access = ownership("library:delete_all", "library:delete_own")
             if access is None:
                 return True
-            caller, read_all = access
-            self._result(*library_file_delete(file_id, caller_uid(caller), read_all))
+            caller, _read_all = access
+            self._result(*library_file_delete(file_id, build_actor(caller)))
             return True
         self._error(404, "Not Found")
         return True

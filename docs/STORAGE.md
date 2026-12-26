@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v12, 26 tables, upstream-compatible; see
+Schema created on first open (schema v13, 27 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -257,10 +257,22 @@ CREATE TABLE IF NOT EXISTS library_files (
 );
 CREATE INDEX IF NOT EXISTS ix_library_files_deleted_at ON library_files (deleted_at);
 CREATE INDEX IF NOT EXISTS ix_library_files_file_hash ON library_files (file_hash);
+
+-- Phase 2c: library folders, schema_version -> '13'
+CREATE TABLE IF NOT EXISTS library_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL,
+  parent_id INTEGER REFERENCES library_folders (id) ON DELETE CASCADE, project_id INTEGER, archive_id INTEGER,
+  is_external BOOLEAN NOT NULL DEFAULT 0, external_readonly BOOLEAN NOT NULL DEFAULT 0,
+  external_show_hidden BOOLEAN NOT NULL DEFAULT 0, external_path VARCHAR(500),
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, shared BOOLEAN NOT NULL DEFAULT 0,
+  fs_modified_at DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_library_folders_parent_id ON library_folders (parent_id);
 ```
 
-The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch/
-library-folder relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `filaments` rows
+The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch
+relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `filaments` rows
 are standalone (no filament-preset links yet); `spool_assignment` holds one spool per
 `(printer_id, ams_id, tray_id)` slot; `printer_locations` only adds styled entries for the
 free-text `printers.location` values (ungrouped printers keep `location = NULL`). `secret` in

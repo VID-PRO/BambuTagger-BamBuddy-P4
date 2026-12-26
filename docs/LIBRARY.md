@@ -2,8 +2,9 @@
 
 Subset of upstream `models/library.py` + `schemas/library.py` + `api/routes/library.py`: managed
 3MF uploads with metadata/thumbnail extraction, list/get/update/soft-delete, download,
-thumbnail, plus queue sources (`library_file_id`). Schema **v12** adds `library_files`
-(26 tables total). Firmware: `components/bam_library/bam_library.cpp` (reuses
+thumbnail, managed folders (tree, CRUD, ownership/shared access) and queue sources
+(`library_file_id`). Schema **v13** adds `library_files` (v12) and `library_folders` (v13)
+(27 tables total). Firmware: `components/bam_library/bam_library.cpp` (reuses
 `bam_threemf.cpp` from `components/bam_archives`) + routes in `main/http_api.cpp`; uploaded
 files live under `/sdcard/bambuddy/library/library_<16 hex>.3mf` (+ `.png` thumbnail).
 Simulator mirror + `tests/test_simulator_library.py`.
@@ -12,8 +13,8 @@ Simulator mirror + `tests/test_simulator_library.py`.
 
 | Method | Path | Permission | Notes |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/library/files` (and `/`) | `library:read_all` or `library:read_own` | Own-only callers see rows with `created_by_id ==` their user id. Ordered `created_at DESC, id DESC`. `?folder_id=` int; no folder filter + `include_root=true` (default) returns root files (`folder_id IS NULL`); `include_root=false` returns all files; `internal_only` / `external_only` booleans (`internal_only and external_only are mutually exclusive` -> 400; this slice has only internal files, so `external_only=true` -> `[]`) |
-| `POST` | `/api/v1/library/files` (and `/`) | `library:upload` | `multipart/form-data` part `file`; `?clears_plate=` bool (requires `printers:clear_plate` when true); `?folder_id=` positive int -> `404 Folder not found` (folders deferred); body limit 16 MiB (`413 File too large`); returns `FileUploadResponse` |
+| `GET` | `/api/v1/library/files` (and `/`) | `library:read_all` or `library:read_own` | Own-only callers see rows with `created_by_id ==` their user id. Ordered `created_at DESC, id DESC`; `folder_name` resolved from the folder. `?folder_id=` int; no folder filter + `include_root=true` (default) returns root files (`folder_id IS NULL`); `include_root=false` returns all files; `internal_only` / `external_only` booleans (`internal_only and external_only are mutually exclusive` -> 400; this slice has only internal files, so `external_only=true` -> `[]`) |
+| `POST` | `/api/v1/library/files` (and `/`) | `library:upload` | `multipart/form-data` part `file`; `?clears_plate=` bool (requires `printers:clear_plate` when true); `?folder_id=` positive int (target folder must be visible+writable: `404 Folder not found` / `403 You can only add to your own folders and folders shared with everyone`); body limit 16 MiB (`413 File too large`); returns `FileUploadResponse` |
 | `GET` | `/api/v1/library/files/{id}` | `library:read_all` / `library:read_own` | Invisible or missing rows -> `404 File not found` |
 | `PUT` | `/api/v1/library/files/{id}` | `library:update_all` / `library:update_own` | JSON object <= 16 KiB. Missing/invisible row -> `404 File not found`; own-only mismatch -> `403 You can only update your own files` |
 | `DELETE` | `/api/v1/library/files/{id}` | `library:delete_all` / `library:delete_own` | Soft delete to trash (`deleted_at`; bytes/thumbnail stay on disk until a future trash sweep). Own-only mismatch -> `403 You can only delete your own files`. Returns `{"status": "success", "message": "File moved to trash", "trashed": true}` |
@@ -58,7 +59,7 @@ is done with `""` / `0` / `false`):
 | Field | Rules |
 | --- | --- |
 | `filename` | string 1..255, same filename validation (`400` reason on invalid characters); DB name only, stored bytes keep their `library_...` path |
-| `folder_id` | int; `0` clears the folder (already `null` here); any other id -> `404 Folder not found` (folders deferred) |
+| `folder_id` | int; `<= 0` clears the folder; positive ids must be visible+writable (`404 Folder not found` / `403 You can only add to your own folders and folders shared with everyone`) |
 | `project_id` | int; `0` clears; any other id -> `404 Project not found` |
 | `notes` | string <= 100000; `""` -> `null` |
 | `external_url` | string <= 500, trimmed; `""` -> `null`; otherwise must start `http://` or `https://` (case-insensitive) else `422 Invalid request` |
@@ -90,6 +91,32 @@ folder_name (null), external_url, clears_plate, has_notes, photo_count (0)`.
 
 ## Queue integration (`library_file_id`)
 
+## Folders (`/api/v1/library/folders*`)
+
+| Method | Path | Permission | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/library/folders` (and `/`) | `library:read_all` or `library:read_own` | Tree of visible folders (`children` nested, roots sorted by name). Read_own callers see their own folders, shared folders, folders holding a live own file, plus ancestors needed to reach those; file counts and activity times count only their own files for them |
+| `POST` | `/api/v1/library/folders` | `library:upload` | `name` 1..255 required; `parent_id` optional (must be visible+writable); `project_id` non-null -> `404 Project not found`; `archive_id` optional (must be a visible active archive else `404 Archive not found`). `created_by_id` = caller user id, ownerless creation (auth off / no user) is `shared=true` |
+| `GET` | `/api/v1/library/folders/{id}` | `library:read_all` / `library:read_own` | Invisible or missing -> `404 Folder not found` |
+| `PUT` | `/api/v1/library/folders/{id}` | `library:update_all` / `library:update_own` | JSON object. With own-only: folder must be visible (`404`), must be owned by caller (`403 Only the folder's owner can change it`), `project_id`/`archive_id`/`shared` non-null -> `403 Linking folders requires library:update_all` / `403 Sharing folders requires library:update_all`. Fields: `name` 1..255; `parent_id` (`0` = root; own id -> `400 Folder cannot be its own parent`; missing parent -> `404 Parent folder not found`; moving into own subtree -> `400 Cannot move folder into its own subtree`; own-only target must be visible+writable); `project_id` (`0` unlink, else `404 Project not found`); `archive_id` (`0` unlink, else visible active archive `404 Archive not found`); `shared` bool (all-permission only). `null` ignored |
+| `DELETE` | `/api/v1/library/folders/{id}` | `library:delete_all` / `library:delete_own` | Cascades: unlinks stored files and thumbnails of all files in the subtree (active + trashed), deletes their `library_files` rows, releases queue references (`library_file_id` cleared on every referencing row; pending rows are set to `cancelled` with `completed_at`), deletes the folder subtree. Returns `{"status": "success", "message": "Folder deleted"}`. Own-only delete blockers (`403`): not owner, folder or subtree linked to project/archive, subtree contains other users' folders/files (trashed files count), ownerless folder with children or files |
+
+Folder response (`FolderResponse`): `id, name, parent_id, project_id, archive_id (null when
+the archive is missing/deleted/invisible), project_name (null), archive_name, is_external
+(false), external_path (null), external_readonly (false), external_show_hidden (false),
+file_count, latest_activity_at, created_by_id, shared, can_write, can_rename, can_delete,
+created_at, updated_at`. Tree items (`FolderTreeItem`) carry the same fields without
+`external_show_hidden`, `created_at`, `updated_at`, and with `children`; `latest_activity_at`
+is the newest activity in the whole subtree (bubbled up from files/folders).
+
+Access rules mirror upstream `services/library_folder_access.py`: read_all (and auth off)
+sees/edits/deletes everything; read_own sees as described above; write = read_all, owner, or
+shared folder; rename = update_all or (update_own and owner); delete = delete_all or
+delete_own with the blocker rules. Owner is the API-key owner for named keys (`created_by_id`
+= owner id), legacy ownerless keys own nothing.
+
+## Queue integration (`library_file_id`)
+
 `POST /api/v1/queue` accepts `library_file_id` as the source instead of `archive_id` (both
 sent: the archive wins and `library_file_id` stays `null`). Gates: `queue:create`; file must be
 active (`404 Library file not found`); with auth enabled the caller needs `library:read_all` or
@@ -107,10 +134,11 @@ the file from library listings).
 
 ## Deferred
 
-Folders (`/library/folders*`, external folders, scanning), tags (`/library/tags*`),
+External folders + scanning (`/folders/external`, `/folders/{id}/scan`), folder readme
+(`/folders/{id}/readme`), by-project/by-archive folder lookups, tags (`/library/tags*`),
 trash list/restore/purge/sweeper endpoints, non-3MF file types (`.gcode`, `.gcode.3mf`, STL,
 images, PDF), `POST /files/extract-zip|combine|add-to-queue|move|bulk-delete`,
 `GET /files/{id}/plates|plate-thumbnail|filament-requirements|gcode`, slicer download tokens
 (`/files/{id}/slicer-token`, `/dl/{token}/{filename}`), photos, variant groups, browser
-preview thumbnails, library file stdout printing, `/library/stats`. `folder_id`, `project_id`,
+preview thumbnails, library file stdout printing, `/library/stats`. `project_id`, `project_name`,
 `source_*`, `variant_*`, `photos`, `last_printed_at` stay `null`/`[]`/0 until those slices.

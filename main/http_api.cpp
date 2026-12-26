@@ -2256,6 +2256,22 @@ esp_err_t queue_post_handler(httpd_req_t *req) {
 
 // ---- /api/v1/library/files (Phase 2c: library files core) ------------------
 
+void library_actor_fill(httpd_req_t *req, bool auth_enabled, bool has_user, int64_t user_id,
+                        bam_library_actor_t *actor) {
+  *actor = {};
+  actor->auth_enabled = auth_enabled;
+  actor->has_user = has_user;
+  actor->user_id = user_id;
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  actor->read_all = request_caller_can(authorization, api_key, "library:read_all");
+  actor->update_all = request_caller_can(authorization, api_key, "library:update_all");
+  actor->update_own = request_caller_can(authorization, api_key, "library:update_own");
+  actor->delete_all = request_caller_can(authorization, api_key, "library:delete_all");
+  actor->delete_own = request_caller_can(authorization, api_key, "library:delete_own");
+  actor->clear_plate = request_caller_can(authorization, api_key, "printers:clear_plate");
+}
+
 bool library_owned(const cJSON *file, const OwnershipAccess &access) {
   if (file == nullptr) return false;
   if (access.read_all) return true;
@@ -2331,9 +2347,11 @@ esp_err_t library_files_list_handler(httpd_req_t *req) {
   if (query_value(req, "external_only", v) && !parse_bool_query_value(v, &external_only)) {
     return send_error_json(req, 422, "Invalid request");
   }
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
   cJSON *resp = bam_library_files_list_json(has_folder, folder_id, include_root, internal_only, external_only,
-                                            access.read_all ? 0 : access.user_id, &status);
+                                            &actor, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2343,10 +2361,9 @@ esp_err_t library_files_upload_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   std::string v;
+  int64_t folder_id = 0;
   if (query_value(req, "folder_id", v)) {
-    int64_t folder_id = 0;
     if (!parse_positive_id(v, &folder_id)) return send_error_json(req, 422, "Invalid request");
-    return send_error_json(req, 404, "Folder not found");
   }
   bool clears_plate = false;
   if (query_value(req, "clears_plate", v) && !parse_bool_query_value(v, &clears_plate)) {
@@ -2362,15 +2379,12 @@ esp_err_t library_files_upload_handler(httpd_req_t *req) {
   if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part) || !part.found) {
     return send_error_json(req, 400, "Invalid request body");
   }
-  const std::string authorization = get_header(req, "Authorization");
-  const std::string api_key = get_header(req, "X-API-Key");
-  const bool auth_enabled = caller.auth_enabled;
-  const bool can_clear = !auth_enabled || request_caller_can(authorization, api_key, "printers:clear_plate");
-  const int64_t created_by = (auth_enabled && caller.has_user) ? caller.user_id : 0;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
   int status = 500;
   cJSON *resp = bam_library_file_create_from_3mf_json(
-      reinterpret_cast<const uint8_t *>(part.data), part.size, part.filename.c_str(), clears_plate, auth_enabled,
-      can_clear, created_by, &status);
+      reinterpret_cast<const uint8_t *>(part.data), part.size, part.filename.c_str(), clears_plate, folder_id, &actor,
+      &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2438,12 +2452,10 @@ esp_err_t library_files_put_handler(httpd_req_t *req) {
   if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
-  const bool can_clear = !access.auth_enabled ||
-                         request_caller_can(get_header(req, "Authorization"), get_header(req, "X-API-Key"),
-                                            "printers:clear_plate");
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
-  cJSON *resp = bam_library_file_update_json(id, doc, access.user_id, access.read_all, access.auth_enabled, can_clear,
-                                             &status);
+  cJSON *resp = bam_library_file_update_json(id, doc, &actor, &status);
   cJSON_Delete(doc);
   return send_api_result(req, resp, status, false);
 }
@@ -2455,8 +2467,83 @@ esp_err_t library_files_delete_handler(httpd_req_t *req) {
   OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
-  cJSON *resp = bam_library_file_delete_json(id, access.user_id, access.read_all, &status);
+  cJSON *resp = bam_library_file_delete_json(id, &actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_folders_list_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/folders");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_folders_tree_json(&actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_folders_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"library:upload"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_folder_create_json(doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_folders_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/folders");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_folder_get_json(id, &actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_folders_put_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/folders");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_folder_update_json(id, doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_folders_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/folders");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_folder_delete_json(id, &actor, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2619,6 +2706,15 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_GET, external_links_get_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_PATCH, external_links_patch_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_DELETE, external_links_delete_handler);
+
+  // Phase 2c: library folders (tree, CRUD) + library files core.
+  register_uri(s_httpd, "/api/v1/library/folders", HTTP_GET, library_folders_list_handler);
+  register_uri(s_httpd, "/api/v1/library/folders/", HTTP_GET, library_folders_list_handler);
+  register_uri(s_httpd, "/api/v1/library/folders", HTTP_POST, library_folders_create_handler);
+  register_uri(s_httpd, "/api/v1/library/folders/", HTTP_POST, library_folders_create_handler);
+  register_uri(s_httpd, "/api/v1/library/folders/*", HTTP_GET, library_folders_get_handler);
+  register_uri(s_httpd, "/api/v1/library/folders/*", HTTP_PUT, library_folders_put_handler);
+  register_uri(s_httpd, "/api/v1/library/folders/*", HTTP_DELETE, library_folders_delete_handler);
 
   // Phase 2c: library files core (3MF upload, list/get/PUT/delete, download, thumbnail).
   register_uri(s_httpd, "/api/v1/library/files", HTTP_GET, library_files_list_handler);
