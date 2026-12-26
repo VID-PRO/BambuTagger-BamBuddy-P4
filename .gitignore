@@ -1,0 +1,23 @@
+# ESP-IDF build outputs
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+*.bin
+*.elf
+*.map
+*.app
+
+# Local upstream reference cache (fetched by scripts/import_upstream.py)
+.upstream/
+upstream/reports/*.tmp
+
+# Python tooling
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# OS / editor
+.DS_Store
+Thumbs.db

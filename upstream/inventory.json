@@ -1,0 +1,156 @@
+{
+  "schema": 1,
+  "generated_by": "scripts/import_upstream.py",
+  "repository": "https://github.com/maziggy/bambuddy.git",
+  "commit": "2cd2b0a64d2a8b2e9a0f8d43e222640e3ee1299e",
+  "commit_date": "2026-12-26T12:42:33+01:00",
+  "commit_subject": "docs(i18n): note the German translation conventions (#4116)",
+  "app_version": "1.4.1",
+  "api_prefix": "/api/v1",
+  "license": "AGPL-3.0",
+  "summary": {
+    "all_files": 3661,
+    "backend_app_py_files": 498,
+    "backend_app_py_lines": 251950,
+    "route_files": 75,
+    "routes": 873,
+    "frontend_src_files": 1039,
+    "frontend_pages": 41,
+    "frontend_components": 254,
+    "frontend_locales": 17,
+    "frontend_dependencies": 40,
+    "requirements_txt_entries": 51,
+    "requirements_lock_entries": 103
+  },
+  "areas": {
+    "api": 76,
+    "api-main": 1,
+    "core": 26,
+    "data": 599,
+    "dependencies": 8,
+    "deployment": 74,
+    "docs": 44,
+    "frontend": 1152,
+    "host-offload": 46,
+    "models": 73,
+    "other": 10,
+    "review": 2,
+    "schemas": 50,
+    "services": 122,
+    "services-library": 57,
+    "services-printer": 42,
+    "tests": 1246,
+    "utils": 33
+  },
+  "handling": {
+    "dependencies": 8,
+    "deployment": 74,
+    "host-only-or-companion": 18,
+    "port": 354,
+    "port-with-adaptation": 125,
+    "reference-docs": 44,
+    "reference-tests": 1246,
+    "review": 41,
+    "sd-data": 599,
+    "upstream-spa": 1152
+  },
+  "backend_app_domains": {
+    "api": {
+      "files": 1,
+      "lines": 0,
+      "bytes": 0
+    },
+    "core": {
+      "files": 25,
+      "lines": 17086,
+      "bytes": 810848
+    },
+    "main": {
+      "files": 1,
+      "lines": 14832,
+      "bytes": 735792
+    },
+    "mcp_server": {
+      "files": 5,
+      "lines": 1384,
+      "bytes": 58531
+    },
+    "models": {
+      "files": 73,
+      "lines": 5811,
+      "bytes": 295172
+    },
+    "other": {
+      "files": 2,
+      "lines": 150,
+      "bytes": 5490
+    },
+    "routes": {
+      "files": 75,
+      "lines": 72670,
+      "bytes": 3115048
+    },
+    "schemas": {
+      "files": 50,
+      "lines": 10978,
+      "bytes": 426599
+    },
+    "services": {
+      "files": 233,
+      "lines": 120765,
+      "bytes": 5432498
+    },
+    "utils": {
+      "files": 33,
+      "lines": 8274,
+      "bytes": 341407
+    }
+  },
+  "frontend": {
+    "pages": [
+      "frontend/src/pages/ArchivesPage.tsx",
+      "frontend/src/pages/CamWallPage.tsx",
+      "frontend/src/pages/CameraPage.tsx",
+      "frontend/src/pages/CameraTokensPage.tsx",
+      "frontend/src/pages/ConnectAuthorizePage.tsx",
+      "frontend/src/pages/ConnectSlicerPage.tsx",
+      "frontend/src/pages/ExternalLinkPage.tsx",
+      "frontend/src/pages/FileManagerPage.tsx",
+      "frontend/src/pages/FinancePage.tsx",
+      "frontend/src/pages/GCodeViewerPage.tsx",
+      "frontend/src/pages/GroupEditPage.tsx",
+      "frontend/src/pages/InventoryPage.tsx",
+      "frontend/src/pages/LibraryTrashPage.tsx",
+      "frontend/src/pages/LoginPage.tsx",
+      "frontend/src/pages/MaintenancePage.tsx",
+      "frontend/src/pages/MakerworldPage.tsx",
+      "frontend/src/pages/ModelSourcesPage.tsx",
+      "frontend/src/pages/NotificationsPage.tsx",
+      "frontend/src/pages/PipelineRunsPage.tsx",
+      "frontend/src/pages/PrinterLocationsPage.tsx",
+      "frontend/src/pages/PrintersPage.tsx",
+      "frontend/src/pages/ProfilesPage.tsx",
+      "frontend/src/pages/ProjectDetailPage.tsx",
+      "frontend/src/pages/ProjectsPage.tsx",
+      "frontend/src/pages/QueuePage.tsx",
+      "frontend/src/pages/SettingsPage.tsx",
+      "frontend/src/pages/SetupPage.tsx",
+      "frontend/src/pages/StatsPage.tsx",
+      "frontend/src/pages/StreamOverlayPage.css",
+      "frontend/src/pages/StreamOverlayPage.tsx",
+      "frontend/src/pages/SystemInfoPage.tsx",
+      "frontend/src/pages/fileManager/filterSort.ts",
+      "frontend/src/pages/fileManager/invalidate.ts",
+      "frontend/src/pages/fileManager/useBulkVariantPrint.tsx",
+      "frontend/src/pages/fileManager/variantGroups.ts",
+      "frontend/src/pages/fileManager/variantSelection.ts",
+      "frontend/src/pages/spoolbuddy/SpoolBuddyAmsPage.tsx",
+      "frontend/src/pages/spoolbuddy/SpoolBuddyDashboard.tsx",
+      "frontend/src/pages/spoolbuddy/SpoolBuddyInventoryPage.tsx",
+      "frontend/src/pages/spoolbuddy/SpoolBuddySettingsPage.tsx",
+      "frontend/src/pages/spoolbuddy/SpoolBuddyWriteTagPage.tsx"
+    ],
+    "locale_count": 17,
+    "components_count": 254
+  }
+}

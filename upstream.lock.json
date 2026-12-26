@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "repository": "https://github.com/maziggy/bambuddy.git",
+  "branch": "main",
+  "commit": "2cd2b0a64d2a8b2e9a0f8d43e222640e3ee1299e",
+  "commit_date": "2026-12-26T12:48:14Z",
+  "commit_subject": "docs(i18n): note the German translation conventions (#4116)",
+  "app_version": "1.4.1",
+  "license": "AGPL-3.0",
+  "pinned_at": "2026-12-26"
+}

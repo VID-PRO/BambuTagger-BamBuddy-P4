@@ -1,0 +1,195 @@
+{
+  "schema": 1,
+  "description": "Maps upstream Bambuddy files (maziggy/bambuddy) to BambuTagger-BamBuddy-P4 areas and local port targets. Used by scripts/import_upstream.py for inventory and change reports.",
+  "handling_labels": {
+    "port": "Native C++/ESP-IDF port required",
+    "port-with-adaptation": "Port, but replace host-only dependencies (ffmpeg/PDFium/git/slicer binaries, etc.)",
+    "host-only-or-companion": "Not practical on ESP32-P4 alone; companion service or explicit deferral",
+    "upstream-spa": "Upstream React/Vite frontend; build unchanged and serve from SD card",
+    "sd-data": "Runtime data / static assets copied to the SD card",
+    "dependencies": "Reference only (Python/npm dependency manifests)",
+    "reference-tests": "Reference tests; re-implement selected cases as host C++ or API conformance tests",
+    "reference-docs": "Upstream documentation only",
+    "deployment": "Reference only (Docker/installers/CI scripts)",
+    "review": "Needs manual classification"
+  },
+  "areas": {
+    "api": "HTTP API routes and request/response schemas",
+    "api-main": "FastAPI app wiring, middleware, auth hooks, static serving",
+    "auth-core": "Authentication, permissions, MFA, API keys",
+    "core": "Configuration, DB, encryption, logging, tasks, WebSocket",
+    "models": "SQLAlchemy ORM models (target SQLite schema)",
+    "schemas": "Pydantic request/response schemas",
+    "services": "Business logic / background workers",
+    "services-printer": "Bambu MQTT/FTPS, discovery, firmware, camera, virtual printer",
+    "services-library": "Archives, library, 3MF processing, export, backups",
+    "services-automation": "Notifications, labels, maintenance, queue, slicer pipelines, finance",
+    "host-offload": "Host-only integrations / external binaries",
+    "utils": "Shared helpers",
+    "data": "Static catalogs/fonts/HMS data",
+    "frontend": "React/Vite web UI (served from SD card)",
+    "tests": "Upstream test suite",
+    "docs": "Documentation and images",
+    "dependencies": "requirements*.txt / package.json / lock files",
+    "deployment": "Docker, installers, CI",
+    "other": "Unclassified"
+  },
+  "rules": [
+    {
+      "id": "backend-tests",
+      "match": "^backend/tests/",
+      "area": "tests",
+      "handling": "reference-tests",
+      "target": "tests/upstream-reference/"
+    },
+    {
+      "id": "docs",
+      "match": "^(docs/|README|CHANGELOG|CONTRIBUTING|SECURITY|CODE_OF_CONDUCT|BACKERS|DOCKERHUB|UPDATING|LICENSE|NOTICE)",
+      "area": "docs",
+      "handling": "reference-docs"
+    },
+    {
+      "id": "frontend",
+      "match": "^frontend/",
+      "area": "frontend",
+      "handling": "upstream-spa",
+      "target": "web/ (built SPA copied to /sdcard/bambuddy/static)"
+    },
+    {
+      "id": "static",
+      "match": "^static/",
+      "area": "data",
+      "handling": "sd-data",
+      "target": "/sdcard/bambuddy/static"
+    },
+    {
+      "id": "deps",
+      "match": "^(requirements[^/]*|pyproject\\.toml|frontend/package(-lock)?\\.json|\\.pre-commit-config\\.yaml|\\.basedpyright/)",
+      "area": "dependencies",
+      "handling": "dependencies"
+    },
+    {
+      "id": "deployment",
+      "match": "^(\\.github/|\\.codeql/|Dockerfile|\\.dockerignore|docker-compose|docker-publish|build_docker|installers/|install/|deploy/|scripts/|slicer-api/|test_|feature_votes|update_website|\\.trivyignore|\\.gitleaks|\\.coverage)",
+      "area": "deployment",
+      "handling": "deployment"
+    },
+    {
+      "id": "host-offload-mcp",
+      "match": "^backend/app/mcp_server/",
+      "area": "host-offload",
+      "handling": "host-only-or-companion",
+      "target": "companion/mcp (deferred)"
+    },
+    {
+      "id": "host-offload-git",
+      "match": "^backend/app/services/(git_providers/|github_backup\\.py|github_restore\\.py|local_backup\\.py|backup_path)",
+      "area": "host-offload",
+      "handling": "host-only-or-companion",
+      "target": "companion/backup-git (SD backup may be native later)"
+    },
+    {
+      "id": "services-printer",
+      "match": "^backend/app/services/(bambu_mqtt|bambu_ftp|bambu_tag_blocks|discovery|network_utils|mqtt_|camera|external_camera|firmware|virtual_printer|ftps|rtsp|printer_|ams_|print_scheduler|print_queue|pending_uploads)",
+      "area": "services-printer",
+      "handling": "port-with-adaptation",
+      "target": "components/services/{name}"
+    },
+    {
+      "id": "services-library",
+      "match": "^backend/app/services/(archive|library|export|mesh|model|geometry|label|threedfp|filament|spoolman|inventory|backup|cloud|makerworld|manyfold|orca|filaman|obico|octoeverywhere)",
+      "area": "services-library",
+      "handling": "port-with-adaptation",
+      "target": "components/services/{name}"
+    },
+    {
+      "id": "services-automation",
+      "match": "^backend/app/services/",
+      "area": "services",
+      "handling": "port",
+      "target": "components/services/{name}"
+    },
+    {
+      "id": "api-routes",
+      "match": "^backend/app/api/routes/(?P<name>.+)\\.py$",
+      "area": "api",
+      "handling": "port",
+      "target": "components/api/routes/{name}.cpp|h"
+    },
+    {
+      "id": "api-other",
+      "match": "^backend/app/api/",
+      "area": "api",
+      "handling": "port",
+      "target": "components/api"
+    },
+    {
+      "id": "models",
+      "match": "^backend/app/models/",
+      "area": "models",
+      "handling": "port",
+      "target": "components/storage/models"
+    },
+    {
+      "id": "schemas",
+      "match": "^backend/app/schemas/",
+      "area": "schemas",
+      "handling": "port",
+      "target": "components/schemas"
+    },
+    {
+      "id": "core",
+      "match": "^backend/app/core/",
+      "area": "core",
+      "handling": "port-with-adaptation",
+      "target": "components/core"
+    },
+    {
+      "id": "utils",
+      "match": "^backend/app/utils/",
+      "area": "utils",
+      "handling": "port",
+      "target": "components/utils"
+    },
+    {
+      "id": "data",
+      "match": "^backend/app/data/",
+      "area": "data",
+      "handling": "sd-data",
+      "target": "/sdcard/bambuddy/data"
+    },
+    {
+      "id": "main",
+      "match": "^backend/app/main\\.py$",
+      "area": "api-main",
+      "handling": "port-with-adaptation",
+      "target": "main/http_app.cpp"
+    },
+    {
+      "id": "cli",
+      "match": "^backend/app/cli\\.py$",
+      "area": "core",
+      "handling": "host-only-or-companion",
+      "target": "tools/ (host migration helpers)"
+    },
+    {
+      "id": "backend-other",
+      "match": "^backend/",
+      "area": "review",
+      "handling": "review",
+      "target": "components/"
+    },
+    {
+      "id": "spoolbuddy",
+      "match": "^spoolbuddy/",
+      "area": "host-offload",
+      "handling": "review",
+      "target": "companion/spoolbuddy"
+    }
+  ],
+  "default": {
+    "area": "other",
+    "handling": "review",
+    "target": "components/"
+  }
+}
