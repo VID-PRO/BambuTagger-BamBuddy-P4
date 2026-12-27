@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v21, 34 tables, upstream-compatible; see
+Schema created on first open (schema v22, 35 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -364,6 +364,26 @@ CREATE TABLE IF NOT EXISTS print_batch_plates (
   UNIQUE (batch_id, plate_id)
 );
 CREATE INDEX IF NOT EXISTS ix_print_batch_plates_batch_id ON print_batch_plates (batch_id);
+
+-- Phase 2c: cross-model queue variants, schema_version -> '22'
+CREATE TABLE IF NOT EXISTS print_queue_variants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  queue_item_id INTEGER NOT NULL REFERENCES print_queue (id) ON DELETE CASCADE,
+  position INTEGER DEFAULT 0,
+  library_file_id INTEGER NOT NULL REFERENCES library_files (id) ON DELETE CASCADE,
+  target_model VARCHAR(50) NOT NULL,
+  plate_id INTEGER,
+  ams_mapping TEXT,
+  nozzle_mapping TEXT,
+  nozzle_rack_choice TEXT,
+  filament_overrides TEXT,
+  required_filament_types TEXT,
+  print_time_seconds INTEGER,
+  clears_plate BOOLEAN NOT NULL DEFAULT 0,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_print_queue_variants_queue_item_id ON print_queue_variants (queue_item_id);
 ```
 
 The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch

@@ -58,7 +58,9 @@ first, matching upstream); GET hides it as `404`.
 | `vibration_cali` (default `true`), `layer_inspect`, `timelapse`, `use_ams` (default `true`) | booleans |
 | `preheat_override` | `inherit` (default) / `on` / `off`; `preheat_chamber_target_override` int 0..65 or `null` |
 | `label` | string, trimmed, blank -> `null`, max 100 |
-| `project_id`, `batch_id` | non-null -> `404 Project not found` / `404 Batch not found` (projects/batches out of scope) |
+| `project_id` | non-null -> `404 Project not found` (projects out of scope) |
+| `batch_id` | existing batch must be `active`/`failed` (failed reopens to active), else `404 Batch not found` / `400 Cannot add items to a non-active batch`; non-owner needs `queue:update_all`. Without `batch_id`, `quantity > 1` auto-creates a `<source name> ×<quantity>` batch |
+| `variants` | Optional non-empty list of candidate files (`[{library_file_id, target_model?, plate_id?, ams_mapping?, nozzle_mapping?, nozzle_rack_choice?, filament_overrides?, clears_plate?}]`); cannot combine with truthy `printer_id` (`400 Cannot specify both printer_id and variants — pick a printer or offer alternatives`) or `archive_id`/`library_file_id` (`400 Cannot combine variants with archive_id or library_file_id — the variants are the files`). Duplicate file ids -> `400 The same file cannot be listed twice as a variant`; each file must be active and library-readable (own-only: creator) else `404 Library file not found: <id>`, have a model (explicit `target_model` or metadata `sliced_for_model`) else `400 <filename> does not say which printer it was sliced for — set its target model explicitly`, pass the model G-code compatibility gate (`400 <filename> was sliced for <sliced_for> and cannot be dispatched to <model> printers`), and target distinct models (`400 <file> and <other> are both for <model> — variants must target different printers`); at least one candidate must have an active printer (`400 No active printers for any of: <models>`). Item stores first candidate's canonical model as `target_model`, no archive/library source, `print_time_seconds` = min candidate estimates; per item quantity copy rows are written to `print_queue_variants` (schema v22 / 35 tables) with per-candidate plate/AMS/nozzle/overrides/required filament types (from the 3MF + overrides)/clears_plate |
 
 Archive gates for queueing: the archive must be visible (caller holds `archives:read_all`, or
 owns it via `created_by_id ==` caller user id; API keys act as their owner for `created_by_id`)
@@ -114,7 +116,9 @@ archive_thumbnail, archive_deleted, library_file_name/library_file_thumbnail (nu
 printer_name, print_time_seconds, filament_used_grams, filament_type, filament_color,
 layer_height, nozzle_diameter, sliced_for_model, bed_type, archive_has_slicer_ams_mapping
 (false), slicer_ams_mapping (null), created_by_id, created_by_username, batch_id/batch_name
-(null), variants ([]), been_jumped, gcode_injection, cleanup_library_after_dispatch (false),
+(null), variants ([{library_file_id, filename, target_model, position, clears_plate,
+required_filament_types, filament_overrides, plate_id}] from print_queue_variants ordered by
+position/id), been_jumped, gcode_injection, cleanup_library_after_dispatch (false),
 nozzle_mapping/nozzle_rack_choice/color_substitutions (null)`.
 
 Queue timestamps (`scheduled_time`, `started_at`, `completed_at`, `created_at`) are serialized
@@ -131,8 +135,10 @@ to its queue rows via the `print_queue.archive_id` foreign key.
   `/start`, `/start-now`, `/stop`, `/printer/{id}/resume` and `/model/{model}/resume` exist as
   DB-only endpoints above; no MQTT/FTPS upload, no print start, no
   status transitions beyond cancel, no `waiting_reason`/`filament_short` scheduler flags.
-- **Cross-model variants / live to-do state**: cross-model `variants` and
-  `cleanup_library_after_dispatch` are deferred; batch endpoints, `/queue/history`,
+- **Cross-model variants / live to-do state**: queue-create `variants` storage/resolution,
+  response summaries and quantity>1 per-item rows are implemented (cross-model dispatch/resolution
+  at print time, variant-group auto-matching and duplicate-clone variant copying are deferred);
+  `cleanup_library_after_dispatch` is deferred; batch endpoints, `/queue/history`,
   `/queue/history/clear` and `/queue/todo` are implemented above (no variant candidate
   cloning/matching; batch dispatch clones the newest item per plate and leaves clones pending
   because no scheduler runs; to-do omits live-state kinds `plate_clear`, `no_sd_card`,
@@ -142,7 +148,7 @@ to its queue rows via the `print_queue.archive_id` foreign key.
   variants, printer-scope limits and job-added announcements deferred);
   `batch_id`/`batch_name` reflect the assigned batch (queue create accepts an existing active/failed
   `batch_id` and auto-creates a `<name> ×<quantity>` batch when `quantity > 1` without one);
-  `variants`, `cost_center_*`, `estimated_cost` stay `null`/empty. Library-file
+  `cost_center_*`, `estimated_cost` stay `null`/empty. Library-file
   queue sources (`library_file_id`) exist since the library-files slice (`docs/LIBRARY.md`);
   `library_file_name`/`library_file_thumbnail` and metadata engine fields are filled for them.
   Bulk `POST /api/v1/library/files/add-to-queue` creates pending items from many library files

@@ -673,8 +673,27 @@ CREATE TABLE IF NOT EXISTS print_batch_plates (
   UNIQUE (batch_id, plate_id)
 );
 CREATE INDEX IF NOT EXISTS ix_print_batch_plates_batch_id ON print_batch_plates (batch_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '21')
-  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 21 THEN '21' ELSE value END;
+-- Phase 2c: cross-model queue variants, schema_version -> '22'
+CREATE TABLE IF NOT EXISTS print_queue_variants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  queue_item_id INTEGER NOT NULL REFERENCES print_queue (id) ON DELETE CASCADE,
+  position INTEGER DEFAULT 0,
+  library_file_id INTEGER NOT NULL REFERENCES library_files (id) ON DELETE CASCADE,
+  target_model VARCHAR(50) NOT NULL,
+  plate_id INTEGER,
+  ams_mapping TEXT,
+  nozzle_mapping TEXT,
+  nozzle_rack_choice TEXT,
+  filament_overrides TEXT,
+  required_filament_types TEXT,
+  print_time_seconds INTEGER,
+  clears_plate BOOLEAN NOT NULL DEFAULT 0,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_print_queue_variants_queue_item_id ON print_queue_variants (queue_item_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '22')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 22 THEN '22' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -11929,7 +11948,7 @@ def _queue_row_json(row: sqlite3.Row) -> dict:
         "created_by_username": nstr("u_username"),
         "batch_id": int(row["batch_id"]) if row["batch_id"] is not None else None,
         "batch_name": nstr("batch_name"),
-        "variants": [],
+        "variants": _queue_variants_json(int(row["id"])),
         "been_jumped": bool(row["been_jumped"]),
         "gcode_injection": bool(row["gcode_injection"]),
         "cleanup_library_after_dispatch": False,
@@ -11980,6 +11999,8 @@ def _queue_row_json(row: sqlite3.Row) -> dict:
         out["nozzle_diameter"] = nd if isinstance(nd, (int, float)) and not isinstance(nd, bool) else None
         out["sliced_for_model"] = sf if isinstance(sf, str) and sf else None
         out["bed_type"] = bt if isinstance(bt, str) and bt else None
+    if out["print_time_seconds"] is None and row["print_time_seconds"] is not None:
+        out["print_time_seconds"] = int(row["print_time_seconds"])
     return out
 
 
@@ -13007,6 +13028,177 @@ def batch_dispatch(batch_id: int, payload: object, actor: dict | None) -> tuple[
         con.close()
 
 
+def _queue_variants_json(item_id: int) -> list[dict]:
+    con = db_connect()
+    try:
+        rows = con.execute(
+            "SELECT v.library_file_id, v.target_model, v.position, v.clears_plate, "
+            "v.required_filament_types, v.filament_overrides, v.plate_id, lf.filename AS lf_filename "
+            "FROM print_queue_variants v LEFT JOIN library_files lf ON lf.id = v.library_file_id "
+            "WHERE v.queue_item_id = ? ORDER BY v.position, v.id", (item_id,)).fetchall()
+    finally:
+        con.close()
+    out = []
+    for r in rows:
+        out.append({
+            "library_file_id": int(r["library_file_id"]),
+            "filename": r["lf_filename"] or "",
+            "target_model": r["target_model"],
+            "position": int(r["position"]),
+            "clears_plate": bool(r["clears_plate"]),
+            "required_filament_types": _q_json_value(r["required_filament_types"], list),
+            "filament_overrides": _q_json_value(r["filament_overrides"], list),
+            "plate_id": int(r["plate_id"]) if r["plate_id"] is not None else None,
+        })
+    return out
+
+
+def _parse_queue_variants(raw: object) -> tuple[tuple[int, object] | None, list[dict]]:
+    if raw is None:
+        return None, []
+    if not isinstance(raw, list):
+        return (422, {"detail": "Invalid request"}), []
+    specs: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return (422, {"detail": "Invalid request"}), []
+        lid = item.get("library_file_id")
+        if isinstance(lid, bool) or not isinstance(lid, int):
+            return (422, {"detail": "Invalid request"}), []
+        tm = item.get("target_model")
+        if tm is not None and (not isinstance(tm, str) or len(tm) > 50):
+            return (422, {"detail": "Invalid request"}), []
+        plate = item.get("plate_id")
+        if plate is not None and (isinstance(plate, bool) or not isinstance(plate, int)):
+            return (422, {"detail": "Invalid request"}), []
+        ams_json = None
+        if item.get("ams_mapping") is not None:
+            good, ams_json = _q_int_list(item["ams_mapping"])
+            if not good:
+                return (422, {"detail": "Invalid request"}), []
+        nozzle_json = None
+        if item.get("nozzle_mapping") is not None:
+            good, nozzle_json = _q_int_list(item["nozzle_mapping"])
+            if not good:
+                return (422, {"detail": "Invalid request"}), []
+        rack_json = None
+        if item.get("nozzle_rack_choice") is not None:
+            rack = item["nozzle_rack_choice"]
+            if not isinstance(rack, dict):
+                return (422, {"detail": "Invalid request"}), []
+            try:
+                cleaned = {int(k): int(v) for k, v in rack.items() if not isinstance(v, bool)}
+                if len(cleaned) != len(rack) or any(isinstance(v, bool) for v in rack.values()):
+                    return (422, {"detail": "Invalid request"}), []
+                rack_json = json.dumps(cleaned, separators=(",", ":"))
+            except (TypeError, ValueError):
+                return (422, {"detail": "Invalid request"}), []
+        overrides_json = None
+        override_types: list[str] = []
+        if item.get("filament_overrides") is not None:
+            good, overrides_json, override_types = _q_overrides(item["filament_overrides"])
+            if not good:
+                return (422, {"detail": "Invalid request"}), []
+        clears = item.get("clears_plate")
+        if clears is not None and not isinstance(clears, bool):
+            return (422, {"detail": "Invalid request"}), []
+        specs.append({"library_file_id": lid, "target_model": tm, "plate_id": plate,
+                      "ams_mapping": ams_json, "nozzle_mapping": nozzle_json,
+                      "nozzle_rack_choice": rack_json, "filament_overrides": overrides_json,
+                      "override_types": override_types, "clears_plate": clears})
+    return None, specs
+
+
+def _resolve_queue_variants(con: sqlite3.Connection, specs: list[dict],
+                            actor: dict) -> tuple[int, object] | list[dict]:
+    file_ids = [s["library_file_id"] for s in specs]
+    if len(set(file_ids)) != len(file_ids):
+        return 400, {"detail": "The same file cannot be listed twice as a variant"}
+    resolved: list[dict] = []
+    seen_models: dict[str, str] = {}
+    any_active = False
+    auth = bool(actor.get("auth_enabled"))
+    uid = _queue_actor_user(actor)
+    for position, spec in enumerate(specs):
+        lf = con.execute("SELECT id, created_by_id, deleted_at, filename, file_path, file_metadata, "
+                         "clears_plate FROM library_files WHERE id = ?", (spec["library_file_id"],)).fetchone()
+        if lf is None or lf["deleted_at"] is not None:
+            return 404, {"detail": f"Library file not found: {spec['library_file_id']}"}
+        if auth:
+            owns = uid > 0 and lf["created_by_id"] is not None and int(lf["created_by_id"]) == uid
+            if not actor.get("can_library_read_all") and not owns:
+                return 404, {"detail": f"Library file not found: {spec['library_file_id']}"}
+        valid, reason = _lib_valid_filename(lf["filename"])
+        if not valid:
+            return 400, {"detail": reason}
+        meta = {}
+        if lf["file_metadata"]:
+            try:
+                parsed = json.loads(lf["file_metadata"])
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except (json.JSONDecodeError, TypeError):
+                meta = {}
+        sliced_for = meta.get("sliced_for_model") if isinstance(meta.get("sliced_for_model"), str) else ""
+        model = _queue_normalize_model(spec["target_model"] or sliced_for)
+        if not model:
+            return 400, {"detail": f"{lf['filename']} does not say which printer it was sliced for "
+                                  f"\u2014 set its target model explicitly"}
+        mismatch = _queue_gcode_mismatch(sliced_for, model)
+        if mismatch:
+            return 400, {"detail": mismatch.replace("cannot be dispatched", "cannot be dispatched", 1)
+                         if False else f"{lf['filename']} was sliced for {sliced_for} and cannot be dispatched "
+                                      f"to {model} printers"}
+        active_row = con.execute(
+            "SELECT model FROM printers WHERE lower(model) = lower(?) AND is_active = 1 ORDER BY id LIMIT 1",
+            (model,)).fetchone()
+        if active_row is not None:
+            model = active_row["model"] or model
+            any_active = True
+        key = model.lower()
+        if key in seen_models:
+            other = seen_models[key]
+            return 400, {"detail": f"{lf['filename']} and {other} are both for {model} \u2014 "
+                                  f"variants must target different printers"}
+        seen_models[key] = lf["filename"]
+        required_types: set[str] = set()
+        file_path = SIM_DATA / lf["file_path"]
+        try:
+            content = file_path.read_bytes()
+            types = _queue_used_filament_types(content, spec["plate_id"])
+            required_types.update(types)
+        except OSError:
+            pass
+        if spec["override_types"]:
+            required_types.update(spec["override_types"])
+        required_json = json.dumps(sorted(required_types), separators=(",", ":")) if required_types else None
+        print_time = meta.get("print_time_seconds")
+        if not (isinstance(print_time, (int, float)) and not isinstance(print_time, bool) and print_time > 0):
+            print_time = None
+        else:
+            print_time = int(print_time)
+        file_clears = bool(lf["clears_plate"])
+        spec_clears = spec["clears_plate"]
+        resolved.append({
+            "position": position,
+            "library_file_id": int(lf["id"]),
+            "target_model": model,
+            "plate_id": spec["plate_id"],
+            "ams_mapping": spec["ams_mapping"],
+            "nozzle_mapping": spec["nozzle_mapping"],
+            "nozzle_rack_choice": spec["nozzle_rack_choice"],
+            "filament_overrides": spec["filament_overrides"],
+            "required_filament_types": required_json,
+            "print_time_seconds": print_time,
+            "clears_plate": bool(spec_clears) if spec_clears is not None else file_clears,
+            "file_clears": file_clears,
+            "spec_clears": spec_clears,
+        })
+    if not any_active:
+        return 400, {"detail": f"No active printers for any of: {', '.join(seen_models)}"}
+    return resolved
+
+
 def queue_create(payload: object, actor: dict) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -13025,7 +13217,18 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
     library_file_id = vals["library_file_id"] or 0
     if library_file_id < 0:
         library_file_id = 0
-    if archive_id == 0 and library_file_id == 0:
+    var_err, parsed_variants = _parse_queue_variants(payload.get("variants") if "variants" in payload else None)
+    if var_err is not None:
+        return var_err
+    is_variants = bool(parsed_variants)
+    if is_variants:
+        if vals["printer_id"]:
+            return 400, {"detail": "Cannot specify both printer_id and variants \u2014 pick a printer or offer "
+                                  "alternatives"}
+        if (vals["archive_id"] not in (None, 0)) or (vals["library_file_id"] not in (None, 0)):
+            return 400, {"detail": "Cannot combine variants with archive_id or library_file_id \u2014 the variants "
+                                  "are the files"}
+    if archive_id == 0 and library_file_id == 0 and not is_variants:
         return 400, {"detail": "Either archive_id or library_file_id must be provided"}
     if archive_id != 0:
         library_file_id = 0
@@ -13120,6 +13323,7 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
         return 400, {"detail": "Cannot specify both printer_id and target_model"}
     if not has_printer and not (target_model_raw or ""):
         overrides_json = None
+    variant_values: list[dict] = []
     con = db_connect()
     try:
         printer_model = None
@@ -13129,7 +13333,13 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
                 return 400, {"detail": "Printer not found"}
             printer_model = row["model"] or ""
         canonical = ""
-        if target_model:
+        if is_variants:
+            vres = _resolve_queue_variants(con, parsed_variants, actor)
+            if isinstance(vres, tuple):
+                return vres
+            variant_values = vres
+            canonical = variant_values[0]["target_model"]
+        elif target_model:
             row = con.execute(
                 "SELECT model FROM printers WHERE lower(model) = lower(?) AND is_active = 1 ORDER BY id LIMIT 1",
                 (target_model,)).fetchone()
@@ -13165,7 +13375,7 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
             if isinstance(pt, (int, float)) and not isinstance(pt, bool) and pt > 0:
                 cached_time = int(pt)
             base_clears = bool(lf["clears_plate"])
-        else:
+        elif not is_variants:
             ar = con.execute(
                 "SELECT created_by_id, deleted_at, sliced_for_model, filament_type, print_time_seconds, filename "
                 "FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
@@ -13181,13 +13391,24 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
             sliced_for = ar["sliced_for_model"] or ""
             filament_csv = ar["filament_type"] or ""
             cached_time = ar["print_time_seconds"]
+        if is_variants:
+            estimates = [v["print_time_seconds"] for v in variant_values if v["print_time_seconds"]]
+            cached_time = min(estimates) if estimates else None
         gate_model = canonical or printer_model or ""
         mismatch = _queue_gcode_mismatch(sliced_for, gate_model)
-        if mismatch:
+        if mismatch and not is_variants:
             return 400, {"detail": mismatch}
-        eff_clear = base_clears if (use_library and not has_clear_plate) else clear_plate
-        if eff_clear and not base_clears and actor.get("auth_enabled") and not actor.get("can_clear_plate"):
-            return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
+        if is_variants:
+            eff_clear = clear_plate if has_clear_plate else all(v["clears_plate"] for v in variant_values)
+            switches = any(
+                (clear_plate if has_clear_plate else v["spec_clears"]) is True and not v["file_clears"]
+                for v in variant_values)
+            if switches and actor.get("auth_enabled") and not actor.get("can_clear_plate"):
+                return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
+        else:
+            eff_clear = base_clears if (use_library and not has_clear_plate) else clear_plate
+            if eff_clear and not base_clears and actor.get("auth_enabled") and not actor.get("can_clear_plate"):
+                return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
         required_types = None
         if canonical:
             types = {t.strip() for t in filament_csv.split(",") if t.strip()}
@@ -13224,7 +13445,14 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
             use_batch_id = int(b_row["id"])
         elif quantity > 1:
             batch_base = "Batch"
-            if use_library:
+            if is_variants:
+                lf_row = con.execute("SELECT filename, file_metadata FROM library_files WHERE id = ?",
+                                     (variant_values[0]["library_file_id"],)).fetchone()
+                if lf_row is not None:
+                    lf_name = _todo_library_display(lf_row["file_metadata"], lf_row["filename"])
+                    if lf_name:
+                        batch_base = lf_name
+            elif use_library:
                 lf_row = con.execute("SELECT filename, file_metadata FROM library_files WHERE id = ?",
                                      (library_file_id,)).fetchone()
                 if lf_row is not None:
@@ -13244,6 +13472,7 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
                  library_file_id if use_library else None, quantity, created_by))
             use_batch_id = int(cur_b.lastrowid)
         first_id = 0
+        inserted_queue_ids: list[int] = []
         for i in range(quantity):
             cur = con.execute(
                 "INSERT INTO print_queue (printer_id, target_model, target_location, required_filament_types, "
@@ -13254,7 +13483,8 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
                 "clears_plate, preheat_override, preheat_chamber_target_override, label, status, created_by_id) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
                 (printer_id if has_printer else None, canonical or None, target_location, required_types,
-                 None if use_library else archive_id, library_file_id if use_library else None,
+                 None if (use_library or archive_id == 0) else archive_id,
+                 library_file_id if use_library else None,
                  use_batch_id, start_position + i, scheduled_time, 1 if manual_start else 0,
                  1 if bools["require_previous_success"] else 0, 1 if bools["auto_off_after"] else 0,
                  1 if bools["skip_filament_check"] else 0, ams_json,
@@ -13266,6 +13496,20 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
                  preheat_chamber if preheat_present else None, label, created_by))
             if i == 0:
                 first_id = int(cur.lastrowid)
+            inserted_queue_ids.append(int(cur.lastrowid))
+        if is_variants:
+            for item_id in inserted_queue_ids:
+                for value in variant_values:
+                    con.execute(
+                        "INSERT INTO print_queue_variants (queue_item_id, position, library_file_id, target_model, "
+                        "plate_id, ams_mapping, nozzle_mapping, nozzle_rack_choice, filament_overrides, "
+                        "required_filament_types, print_time_seconds, clears_plate) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (item_id, value["position"], value["library_file_id"], value["target_model"],
+                         value["plate_id"], value["ams_mapping"], value["nozzle_mapping"],
+                         value["nozzle_rack_choice"], value["filament_overrides"],
+                         value["required_filament_types"], value["print_time_seconds"],
+                         1 if value["clears_plate"] else 0))
         con.commit()
     finally:
         con.close()

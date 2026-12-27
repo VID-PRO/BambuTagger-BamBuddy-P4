@@ -254,8 +254,8 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   gate, `clears_plate` permission, `manual_start` review gate), cancel, delete (`printing` blocked),
   reorder (`queue:update_all`), own/all ownership (`queue:*_all|own`, API keys `can_queue`/
   `can_read_status`); simulator + `tests/test_simulator_queue.py` (dispatch/start/stop, batches,
-  variants deferred; history/todo/bulk/duplicate/batches implemented; library-file sources
-since the library slice)
+  queue variants implemented (dispatch-time resolution deferred); history/todo/bulk/duplicate/
+batches implemented; library-file sources since the library slice)
 - [x] Library files core (`/api/v1/library/files/*`, `components/bam_library`, schema v12 added
   `library_files`; now schema v15 /  30 tables): multipart 3MF upload (FAT32-safe filename validation, PNG
   thumbnail + metadata extraction with `print_name` stripped, SHA-256 duplicates/`duplicate_of`,
@@ -546,6 +546,10 @@ since the library slice)
   groups by hash/owner/project, busy/recent/running/queued and conflicting-file skips,
   run/queue/folder moves, photo merge, flattened aliases, soft-delete; simulator +
   `tests/test_simulator_archive_merge.py`
+- [x] Cross-model queue variants (`print_queue_variants`, schema v22 / 35 tables): `POST
+  /api/v1/queue` `variants` validation/resolution, per-candidate settings/requirements,
+  first-model item mirror, quantity copies + auto-batch, response variant summaries;
+  simulator + `tests/test_simulator_queue_variants.py`
 - [x] Library file photos (`POST/GET/DELETE /api/v1/library/files/{id}/photos*`): stored
   under `library/photos/<id>/`, 10 MB/image allowlist validation, `photos` list and
   `photo_count` in file responses, media-token/ownership gates; simulator +
@@ -572,7 +576,8 @@ since the library slice)
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), archive merge/search/stats +
   `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
-  cross-model variants (+ toasts), library variant-group queue matching,
+  runtime cross-model variant resolution/duplicate cloning (+ toasts), library variant-group
+  queue matching,
   external folders/sweeper/non-3MF files, remaining media/print routes, filament-requirements
   slicer preview/geometry/additive-nozzle extras, printer/filament scope enforcement including
   WS event filtering

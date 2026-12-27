@@ -4,7 +4,8 @@ Subset of upstream `api/routes/print_log.py` + `schemas/print_log.py` backed by 
 `print_log_entries` table added in schema **v18** (31 tables); schema **v19** adds
 `archive_aliases` and schema **v20** adds archive confirmation columns `user_verdict_at`,
 `confirm_requested`, `confirm_token`, `confirm_token_used_at`; schema **v21** adds
-`print_batches` + `print_batch_plates` (34 tables, `docs/STORAGE.md`).
+`print_batches` + `print_batch_plates` and schema **v22** adds `print_queue_variants`
+(35 tables, `docs/STORAGE.md`).
 Firmware logic lives in `components/bam_archives/` (`bam_print_log_*` helpers) and
 `main/http_api.cpp`; simulator functions mirror them in `tools/simulate_p4.py`.
 Tests: `tests/test_simulator_print_log.py`.

@@ -224,6 +224,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: cross-model queue variants** (`print_queue_variants`, schema v22 / 35
+      tables): `POST /queue` `variants` parsing/validation/resolution, first-model mirror,
+      per-candidate plate/AMS/nozzle/overrides/requirements/clears plate, quantity copies
+      and auto-batch, response summaries; simulator +
+      `tests/test_simulator_queue_variants.py`.
 - [x] **Phase 2c: library file photos** (`POST/GET/DELETE
       /api/v1/library/files/{id}/photos*`): 8-hex named photos under
       `library/photos/<id>/`, 10 MB limit, `photos` list and `photo_count` in
@@ -418,7 +423,8 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       (GET hides others as 404, PATCH/DELETE/cancel 403 own-only messages); schema v11
       (`print_queue`, 25 tables), simulator + preview `Queue: N (M offen)` +
       `tests/test_simulator_queue.py`; dispatch/start/stop, scheduler, batches, variants,
-      bulk/duplicate/history/todo/batches implemented; cross-model variants and queue WS events deferred.
+      bulk/duplicate/history/todo/batches/cross-model variants implemented (runtime variant
+dispatch/duplicate cloning deferred); queue WS events deferred.
 - [x] **Phase 2c: library files core** (`components/bam_library/`, `/api/v1/library/files*`,
       contract in `docs/LIBRARY.md`): managed 3MF upload (filename validation, metadata +
       thumbnail extraction via `bam_threemf`, `print_name` stripped, SHA-256 duplicate
@@ -526,7 +532,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v21 / 34 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v22 / 35 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and
