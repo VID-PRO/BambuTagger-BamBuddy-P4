@@ -64,6 +64,15 @@ cJSON *bam_library_folder_create_json(const cJSON *body, const bam_library_actor
 cJSON *bam_library_folder_update_json(int64_t folder_id, const cJSON *body, const bam_library_actor_t *actor,
                                       int *status);
 cJSON *bam_library_folder_delete_json(int64_t folder_id, const bam_library_actor_t *actor, int *status);
+// Folder lookups + markdown readme (#3201 / #1268): arrays of FolderResponse
+// sorted by name for folders linked to a project/archive that the caller may
+// see (by-archive answers [] when the archive is missing/invisible/deleted);
+// readme picks README/readme/description (case-insensitive), else the
+// alphabetically first *.md among visible active files in the folder
+// (512 KiB cap, UTF-8 with invalid bytes replaced) or 404.
+cJSON *bam_library_folders_by_project_json(int64_t project_id, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_folders_by_archive_json(int64_t archive_id, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_folder_readme_json(int64_t folder_id, const bam_library_actor_t *actor, int *status);
 
 // ---- trash + admin purge ---------------------------------------------------
 // Trash list/restore/hard-delete/empty are gated by library:delete_all /

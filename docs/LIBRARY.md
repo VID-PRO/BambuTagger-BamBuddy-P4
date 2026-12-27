@@ -110,6 +110,10 @@ clears_plate, has_notes, photo_count (0)`.
 | `GET` | `/api/v1/library/folders/{id}` | `library:read_all` / `library:read_own` | Invisible or missing -> `404 Folder not found` |
 | `PUT` | `/api/v1/library/folders/{id}` | `library:update_all` / `library:update_own` | JSON object. With own-only: folder must be visible (`404`), must be owned by caller (`403 Only the folder's owner can change it`), `project_id`/`archive_id`/`shared` non-null -> `403 Linking folders requires library:update_all` / `403 Sharing folders requires library:update_all`. Fields: `name` 1..255; `parent_id` (`0` = root; own id -> `400 Folder cannot be its own parent`; missing parent -> `404 Parent folder not found`; moving into own subtree -> `400 Cannot move folder into its own subtree`; own-only target must be visible+writable); `project_id` (`0` unlink, else `404 Project not found`); `archive_id` (`0` unlink, else visible active archive `404 Archive not found`); `shared` bool (all-permission only). `null` ignored |
 | `DELETE` | `/api/v1/library/folders/{id}` | `library:delete_all` / `library:delete_own` | Cascades: unlinks stored files and thumbnails of all files in the subtree (active + trashed), deletes their `library_files` rows, releases queue references (`library_file_id` cleared on every referencing row; pending rows are set to `cancelled` with `completed_at`), deletes the folder subtree. Returns `{"status": "success", "message": "Folder deleted"}`. Own-only delete blockers (`403`): not owner, folder or subtree linked to project/archive, subtree contains other users' folders/files (trashed files count), ownerless folder with children or files |
+| `GET` | `/api/v1/library/folders/by-project/{project_id}` | `library:read_all` / `library:read_own` | Folders with `project_id` visible to the caller, ordered `name, id`; array of `FolderResponse` (`project_name` stays `null` until projects exist; hidden folders omitted). No match -> `[]` |
+| `GET` | `/api/v1/library/folders/by-archive/{archive_id}` | `library:read_all` / `library:read_own` | Facade over the archive link: when the archive is missing, soft-deleted or invisible to the caller (archive read scope) -> `[]` (no folder rows leak); otherwise visible folders linked to that archive ordered `name, id` as `FolderResponse` (with `archive_id` / `archive_name` resolved) |
+| `GET` | `/api/v1/library/folders/{id}/readme` | `library:read_all` / `library:read_own` | `404 Folder not found` when missing/invisible. Looks at active library files directly in the folder whose lower-case filename ends `.md` (read_own: own files only). No candidates -> `404 No markdown description in folder`. Preference: stem `readme`, then `description` (case-insensitive), otherwise alphabetically first lower-case filename. Missing bytes -> `404 Markdown file missing on disk`; unreadable -> `500 Could not read markdown file`. Returns `{"filename", "content", "truncated"}`: reads at most 512 KiB (`truncated=true` when longer), decodes UTF-8 replacing invalid bytes with U+FFFD. (Library uploads currently accept only `.3mf`, so markdown rows can only come from future file types/imports; the route answers the contract once present) |
+
 
 Folder response (`FolderResponse`): `id, name, parent_id, project_id, archive_id (null when
 the archive is missing/deleted/invisible), project_name (null), archive_name, is_external
@@ -315,9 +319,9 @@ the file from library listings).
 
 ## Deferred
 
-External folders + scanning (`/folders/external`, `/folders/{id}/scan`), folder readme
-(`/folders/{id}/readme`), by-project/by-archive folder lookups, background trash sweeper /
-auto-purge loop (settings persist, no periodic task on the P4), variant-group consumption on
+External folders + scanning (`/folders/external`, `/folders/{id}/scan`), background trash
+sweeper / auto-purge loop (settings persist, no periodic task on the P4), variant-group
+consumption on
 the queue/File Manager print action (the group catalog exists; cross-model queue variants and
 auto-matching on dispatch are deferred), photos, non-3MF file types (`.gcode`, STL, images,
 PDF), `POST /files/extract-zip|combine`,

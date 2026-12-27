@@ -114,7 +114,10 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   /api/v1/library/folders/{id}` (rename, parent moves with cycle checks, shared flag, archive
   links, cascade delete that cancels pending queue rows and clears `library_file_id`),
   ownership/shared visibility (`can_write`/`can_rename`/`can_delete`), `?folder_id=` on upload
-  and `folder_id` on file PUT.
+  and `folder_id` on file PUT; lookups `GET /folders/by-project/{id}` and `/by-archive/{id}`
+  (visible `FolderResponse` arrays, `[]` for missing/deleted/invisible archives) and
+  `GET /folders/{id}/readme` (README/description/alphabetical active `*.md`, 512 KiB cap,
+  UTF-8 replacement).
 - **Library trash + admin purge** (Phase 2c, details [LIBRARY.md](LIBRARY.md)): `GET/DELETE
   /api/v1/library/trash` (list with `limit`/`offset`, `retention_days`, `auto_purge_at`; empty
   trash in caller scope), `POST /api/v1/library/trash/{id}/restore`, `DELETE
@@ -299,6 +302,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   sorted), variant override, print-option/confirm settings, review gate, ownership/API-key
   scopes, partial vs all-failed structured 400, duplicate ids/position append and SD-missing
   paths
+- `tests/test_simulator_library_folder_lookups.py` - by-archive/by-project folder lists
+  (ordering, archive links/renames, deleted/unknown archives, visibility), readme selection
+  priority, 512 KiB truncation, invalid UTF-8 replacement, missing disk/trashed rows,
+  ownership/API-key scopes and SD-missing paths
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,

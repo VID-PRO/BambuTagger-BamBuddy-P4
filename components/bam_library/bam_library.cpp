@@ -3300,4 +3300,185 @@ cJSON *bam_library_bulk_delete_json(const cJSON *body, const bam_library_actor_t
 }
 
 
+
+// ---- folder lookups + markdown readme --------------------------------------
+
+static std::string utf8_replace_invalid(const std::string &input) {
+  std::string out;
+  out.reserve(input.size());
+  size_t i = 0;
+  while (i < input.size()) {
+    const unsigned char c = static_cast<unsigned char>(input[i]);
+    if (c < 0x80) {
+      out += static_cast<char>(c);
+      i++;
+      continue;
+    }
+    size_t need = 0;
+    uint32_t cp = 0;
+    if (c >= 0xC2 && c <= 0xDF) {
+      need = 1;
+      cp = c & 0x1F;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      need = 2;
+      cp = c & 0x0F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      need = 3;
+      cp = c & 0x07;
+    } else {
+      out += "\xEF\xBF\xBD";
+      i++;
+      continue;
+    }
+    if (i + need >= input.size()) {
+      out += "\xEF\xBF\xBD";
+      i++;
+      continue;
+    }
+    bool ok = true;
+    for (size_t k = 1; k <= need; k++) {
+      const unsigned char cc = static_cast<unsigned char>(input[i + k]);
+      if ((cc & 0xC0) != 0x80) {
+        ok = false;
+        break;
+      }
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    const bool overlong = (need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) || (need == 3 && cp < 0x10000);
+    const bool surrogate = cp >= 0xD800 && cp <= 0xDFFF;
+    if (!ok || overlong || surrogate || cp > 0x10FFFF) {
+      out += "\xEF\xBF\xBD";
+      i++;
+      continue;
+    }
+    out.append(input, i, need + 1);
+    i += need + 1;
+  }
+  return out;
+}
+
+cJSON *bam_library_folders_by_project_json(int64_t project_id, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  std::set<int64_t> visible;
+  const bool all_visible = folder_visibility_locked(db, actor, &visible);
+  const std::string sql = std::string(kFolderSelect) + " WHERE project_id = " + std::to_string(project_id) +
+                          " ORDER BY name, id;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      FolderRow f;
+      load_folder_row(st, f);
+      if (!all_visible && visible.count(f.id) == 0) continue;
+      cJSON *o = folder_response_locked(db, f, actor);
+      if (o != nullptr) cJSON_AddItemToArray(arr, o);
+    }
+    sqlite3_finalize(st);
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
+}
+
+cJSON *bam_library_folders_by_archive_json(int64_t archive_id, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  int64_t link_id = 0;
+  std::string link_name;
+  if (!archive_link_locked(db, archive_id, actor, &link_id, &link_name)) {
+    if (status != nullptr) *status = 200;
+    return arr;
+  }
+  std::set<int64_t> visible;
+  const bool all_visible = folder_visibility_locked(db, actor, &visible);
+  const std::string sql = std::string(kFolderSelect) + " WHERE archive_id = " + std::to_string(archive_id) +
+                          " ORDER BY name, id;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      FolderRow f;
+      load_folder_row(st, f);
+      if (!all_visible && visible.count(f.id) == 0) continue;
+      cJSON *o = folder_response_locked(db, f, actor);
+      if (o != nullptr) cJSON_AddItemToArray(arr, o);
+    }
+    sqlite3_finalize(st);
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
+}
+
+cJSON *bam_library_folder_readme_json(int64_t folder_id, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  if (!folder_is_visible(db, folder_id, actor)) return status_error(404, "Folder not found", status);
+  const bool own_only = !sees_all(actor);
+  const int64_t uid = actor_uid(actor);
+  if (own_only && uid <= 0) return status_error(404, "No markdown description in folder", status);
+  std::string sql =
+      "SELECT filename, file_path FROM library_files WHERE folder_id = " + std::to_string(folder_id) +
+      " AND deleted_at IS NULL AND lower(filename) LIKE '%.md'";
+  if (own_only) sql += " AND created_by_id = " + std::to_string(uid);
+  sql += " ORDER BY id;";
+  struct Candidate {
+    std::string filename, file_path;
+    int rank = 2;
+    std::string lower;
+  };
+  bool found = false;
+  Candidate best;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      Candidate c;
+      c.filename = col_text(st, 0);
+      c.file_path = col_text(st, 1);
+      c.lower = to_lower_ascii(c.filename);
+      std::string stem = c.lower;
+      const size_t dot = c.lower.rfind('.');
+      if (dot != std::string::npos && dot > 0) stem = c.lower.substr(0, dot);
+      if (stem == "readme") c.rank = 0;
+      else if (stem == "description") c.rank = 1;
+      else c.rank = 2;
+      if (!found || c.rank < best.rank || (c.rank == best.rank && c.lower < best.lower)) {
+        best = c;
+        found = true;
+      }
+    }
+    sqlite3_finalize(st);
+  }
+  if (!found) return status_error(404, "No markdown description in folder", status);
+  struct stat sb = {};
+  const std::string path = full_path(best.file_path);
+  if (stat(path.c_str(), &sb) != 0 || (sb.st_mode & S_IFMT) != S_IFREG) {
+    return status_error(404, "Markdown file missing on disk", status);
+  }
+  std::string raw;
+  if (!read_file(path, &raw)) return status_error(500, "Could not read markdown file", status);
+  constexpr size_t kReadmeCap = 512 * 1024;
+  const bool truncated = raw.size() > kReadmeCap;
+  if (truncated) raw.resize(kReadmeCap);
+  const std::string content = utf8_replace_invalid(raw);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "filename", best.filename.c_str());
+  cJSON_AddStringToObject(o, "content", content.c_str());
+  cJSON_AddBoolToObject(o, "truncated", truncated);
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+
 }  // extern "C"

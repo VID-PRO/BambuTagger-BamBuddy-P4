@@ -323,6 +323,14 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   rows; structured 400 when nothing was added; 3MF plate/filament helpers in `bam_threemf`;
   simulator + `tests/test_simulator_library_add_to_queue.py` (notifications/WS job-added and
   printer-scope restrictions deferred)
+- [x] Library folder lookups + markdown readme (`GET /api/v1/library/folders/by-project/{id}`,
+  `/by-archive/{id}`, `/folders/{id}/readme`; schema stays v15 / 30 tables): project/archive
+  folder lists as `FolderResponse` arrays filtered by read visibility (`by-archive` returns
+  `[]` for missing/deleted/invisible archives), readme selection (active `.md` files in the
+  folder, own-only for read_own; `README`/`readme` then `description`, else alphabetical
+  lower-case filename), 512 KiB cap + UTF-8 replacement, missing file/markdown messages;
+  simulator + `tests/test_simulator_library_folder_lookups.py` (markdown uploads need future
+  non-3MF file types)
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
@@ -429,7 +437,7 @@ docs/
   EXTERNAL_LINKS.md        Phase-2c contract: external sidebar links CRUD + reorder, deferred badge/icon
   ARCHIVES.md              Phase-2c contract: 3MF print archives upload/metadata/ownership, tags, admin purge, delete queue guard, gcode/slicer tokens, deferred routes
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
-  LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, gcode/slicer tokens, folders tree/CRUD, tags, variant groups, stats/bulk ops + add-to-queue, queue sources
+  LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, gcode/slicer tokens, folders tree/CRUD/lookups/readme, tags, variant groups, stats/bulk ops + add-to-queue, queue sources
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority

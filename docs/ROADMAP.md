@@ -171,6 +171,14 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       queue rows, structured 400 when nothing was added; `bam_threemf` plate/filament helpers;
       simulator + `tests/test_simulator_library_add_to_queue.py`; job-added announcements and
       printer-scope restrictions deferred.
+- [x] **Phase 2c: library folder lookups + markdown readme**
+      (`GET /api/v1/library/folders/by-project/{id}`, `/by-archive/{id}`,
+      `/folders/{id}/readme`, `docs/LIBRARY.md`): visible `FolderResponse` arrays ordered by
+      name with project/archive links (`by-archive` answers `[]` when the archive is
+      missing/deleted/invisible), readme picks active `*.md` (own-only for read_own) by
+      README/readme, description, then lower-case filename, caps at 512 KiB and replaces
+      invalid UTF-8; simulator + `tests/test_simulator_library_folder_lookups.py`; markdown
+      uploads wait for non-3MF file types.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

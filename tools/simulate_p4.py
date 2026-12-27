@@ -34,6 +34,7 @@ import hmac
 import io
 import json
 import math
+import os
 import re
 import secrets
 import shutil
@@ -6860,6 +6861,92 @@ def library_folder_get(folder_id: int, actor: dict | None) -> tuple[int, object]
         con.close()
 
 
+def library_folders_by_project(project_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        visible = _folder_visibility(con, actor)
+        rows = con.execute(f"SELECT {_FOLDER_COLUMNS} FROM library_folders WHERE project_id = ? "
+                           "ORDER BY name, id", (project_id,)).fetchall()
+        out = []
+        for f in rows:
+            if visible is not None and int(f["id"]) not in visible:
+                continue
+            out.append(_folder_response(con, f, actor))
+        return 200, out
+    finally:
+        con.close()
+
+
+def library_folders_by_archive(archive_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _archive_link(con, archive_id, actor)[0] is None:
+            return 200, []
+        visible = _folder_visibility(con, actor)
+        rows = con.execute(f"SELECT {_FOLDER_COLUMNS} FROM library_folders WHERE archive_id = ? "
+                           "ORDER BY name, id", (archive_id,)).fetchall()
+        out = []
+        for f in rows:
+            if visible is not None and int(f["id"]) not in visible:
+                continue
+            out.append(_folder_response(con, f, actor))
+        return 200, out
+    finally:
+        con.close()
+
+
+def library_folder_readme(folder_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        folder = _folder_row(con, folder_id)
+        if folder is None or not _folder_is_visible(con, folder_id, actor):
+            return 404, {"detail": "Folder not found"}
+        sql = ("SELECT filename, file_path FROM library_files WHERE folder_id = ? AND deleted_at IS NULL "
+               "AND lower(filename) LIKE '%.md'")
+        args: list[object] = [folder_id]
+        if not _lib_sees_all(actor):
+            uid = _lib_uid(actor)
+            if uid <= 0:
+                return 404, {"detail": "No markdown description in folder"}
+            sql += " AND created_by_id = ?"
+            args.append(uid)
+        sql += " ORDER BY id"
+        rows = con.execute(sql, args).fetchall()
+    finally:
+        con.close()
+    if not rows:
+        return 404, {"detail": "No markdown description in folder"}
+
+    def sort_key(row: sqlite3.Row) -> tuple[int, str]:
+        lower = row["filename"].lower()
+        stem = os.path.splitext(lower)[0]
+        try:
+            rank = ("readme", "description").index(stem)
+        except ValueError:
+            rank = 2
+        return rank, lower
+
+    pick = sorted(rows, key=sort_key)[0]
+    path = SIM_DATA / (pick["file_path"] or "")
+    if not path.is_file():
+        return 404, {"detail": "Markdown file missing on disk"}
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return 500, {"detail": "Could not read markdown file"}
+    truncated = len(raw) > 512 * 1024
+    if truncated:
+        raw = raw[:512 * 1024]
+    content = raw.decode("utf-8", errors="replace")
+    return 200, {"filename": pick["filename"], "content": content, "truncated": truncated}
+
+
 def library_folder_create(payload: object, actor: dict | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -11684,14 +11771,32 @@ class Handler(BaseHTTPRequestHandler):
                 caller, _read_all = access
                 self._result(*library_folders_tree(build_actor(caller)))
                 return True
+            mode = None
+            target_id = None
             if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
-                access = ownership("library:read_all", "library:read_own")
-                if access is None:
-                    return True
-                caller, _read_all = access
-                self._result(*library_folder_get(int(segs[0]), build_actor(caller)))
+                mode, target_id = "get", int(segs[0])
+            elif len(segs) == 2 and segs[0] == "by-project" and segs[1].isdigit() and int(segs[1]) > 0:
+                mode, target_id = "by-project", int(segs[1])
+            elif len(segs) == 2 and segs[0] == "by-archive" and segs[1].isdigit() and int(segs[1]) > 0:
+                mode, target_id = "by-archive", int(segs[1])
+            elif len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "readme":
+                mode, target_id = "readme", int(segs[0])
+            if mode is None:
+                self._error(404, "Not Found")
                 return True
-            self._error(404, "Not Found")
+            access = ownership("library:read_all", "library:read_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            actor = build_actor(caller)
+            if mode == "get":
+                self._result(*library_folder_get(target_id, actor))
+            elif mode == "by-project":
+                self._result(*library_folders_by_project(target_id, actor))
+            elif mode == "by-archive":
+                self._result(*library_folders_by_archive(target_id, actor))
+            else:
+                self._result(*library_folder_readme(target_id, actor))
             return True
         if method == "POST":
             if segs:

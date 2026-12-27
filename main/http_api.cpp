@@ -2801,14 +2801,29 @@ esp_err_t library_folders_create_handler(httpd_req_t *req) {
 esp_err_t library_folders_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/folders");
   int64_t id = 0;
-  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  int mode = 0;  // 0 get, 1 by-project, 2 by-archive, 3 readme
+  if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
+    mode = 0;
+  } else if (segs.size() == 2 && segs[0] == "by-project" && parse_positive_id(segs[1], &id)) {
+    mode = 1;
+  } else if (segs.size() == 2 && segs[0] == "by-archive" && parse_positive_id(segs[1], &id)) {
+    mode = 2;
+  } else if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "readme") {
+    mode = 3;
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
   OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
   library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
-  cJSON *resp = bam_library_folder_get_json(id, &actor, &status);
+  cJSON *resp = nullptr;
+  if (mode == 0) resp = bam_library_folder_get_json(id, &actor, &status);
+  else if (mode == 1) resp = bam_library_folders_by_project_json(id, &actor, &status);
+  else if (mode == 2) resp = bam_library_folders_by_archive_json(id, &actor, &status);
+  else resp = bam_library_folder_readme_json(id, &actor, &status);
   return send_api_result(req, resp, status, false);
 }
 
