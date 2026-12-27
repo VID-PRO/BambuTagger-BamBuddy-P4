@@ -74,6 +74,19 @@ cJSON *bam_queue_stop_json(int64_t item_id, const bam_queue_actor_t *actor, bool
 cJSON *bam_queue_start_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all,
                             bool skip_filament_check, int *status);
 cJSON *bam_queue_reorder_json(const cJSON *body, int *status);
+// GET /queue/history: finished/failed/skipped/cancelled queue items with
+// printer_id (-1 unassigned), status, location, label filters, date/name/
+// printer sorting + reverse, limit/offset paging and sorted distinct target
+// locations. owner_user_id 0 = all rows, > 0 = rows created by that user,
+// < 0 = own-only caller without a user (matches nothing).
+cJSON *bam_queue_history_json(bool has_printer_filter, int64_t printer_id, const char *status_filter,
+                              const char *location, const char *label, const char *sort_by, bool reverse,
+                              int64_t limit, int64_t offset, int64_t owner_user_id, int *status);
+// POST /queue/history/clear: delete the same filtered history rows (no batch
+// orders exist on the P4, so nothing is kept as cancelled); returns
+// {"cleared": N, "kept": 0}.
+cJSON *bam_queue_history_clear_json(bool has_printer_filter, int64_t printer_id, const char *status_filter,
+                                    const char *location, const char *label, int64_t owner_user_id, int *status);
 
 #ifdef __cplusplus
 }

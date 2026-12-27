@@ -3949,6 +3949,99 @@ bool parse_signed_int_query(const std::string &v, int64_t *out) {
   return true;
 }
 
+bool parse_queue_uint_query(const std::string &v, int64_t *out) {
+  if (v.empty() || v.size() > 18) return false;
+  for (char c : v) {
+    if (c < '0' || c > '9') return false;
+  }
+  *out = strtoll(v.c_str(), nullptr, 10);
+  return true;
+}
+
+bool parse_queue_history_filters(httpd_req_t *req, bool *has_printer, int64_t *printer_id, std::string *status,
+                                 std::string *location, std::string *label) {
+  *has_printer = false;
+  *printer_id = 0;
+  status->clear();
+  location->clear();
+  label->clear();
+  std::string v;
+  if (query_value(req, "printer_id", v)) {
+    if (!parse_signed_int_query(v, printer_id)) return false;
+    *has_printer = true;
+  }
+  query_value(req, "status", *status);
+  if (query_value(req, "location", v)) *location = url_decode_path(v);
+  if (query_value(req, "label", v)) *label = url_decode_path(v);
+  return true;
+}
+
+esp_err_t queue_history_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  if (!(segs.size() == 1 && segs[0] == "history")) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:read_all", "queue:read_own", &access, &send_err)) return send_err;
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  std::string status_filter, location, label;
+  if (!parse_queue_history_filters(req, &has_printer, &printer_id, &status_filter, &location, &label)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  std::string sort_by = "date";
+  std::string v;
+  if (query_value(req, "sort_by", v)) sort_by = v;
+  if (sort_by != "date" && sort_by != "name" && sort_by != "printer") {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  bool reverse = false;
+  if (query_value(req, "reverse", v)) {
+    if (!parse_bool_query_value(v, &reverse)) return send_error_json(req, 422, "Invalid request");
+  }
+  int64_t limit = 50;
+  int64_t offset = 0;
+  if (query_value(req, "limit", v)) {
+    if (!parse_queue_uint_query(v, &limit) || limit < 1 || limit > 1000000) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+  }
+  if (query_value(req, "offset", v)) {
+    if (!parse_queue_uint_query(v, &offset)) return send_error_json(req, 422, "Invalid request");
+  }
+  const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+  int status = 500;
+  cJSON *resp = bam_queue_history_json(has_printer, printer_id, status_filter.c_str(), location.c_str(),
+                                       label.c_str(), sort_by.c_str(), reverse, limit, offset, owner, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_history_clear_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  if (!(segs.size() == 2 && segs[0] == "history" && segs[1] == "clear")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  OwnershipAccess del_access = {};
+  OwnershipAccess read_access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:delete_all", "queue:delete_own", &del_access, &send_err)) return send_err;
+  if (!ownership_gate(req, "queue:read_all", "queue:read_own", &read_access, &send_err)) return send_err;
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  std::string status_filter, location, label;
+  if (!parse_queue_history_filters(req, &has_printer, &printer_id, &status_filter, &location, &label)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  int64_t owner = 0;
+  if (!(del_access.read_all && read_access.read_all)) {
+    const int64_t uid = del_access.user_id > 0 ? del_access.user_id : read_access.user_id;
+    owner = uid > 0 ? uid : -1;
+  }
+  int status = 500;
+  cJSON *resp = bam_queue_history_clear_json(has_printer, printer_id, status_filter.c_str(), location.c_str(),
+                                             label.c_str(), owner, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t queue_list_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
   if (!segs.empty()) return send_error_json(req, 404, "Not Found");
@@ -5388,6 +5481,10 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/queue/", HTTP_POST, queue_create_handler);
   register_uri(s_httpd, "/api/v1/queue/reorder", HTTP_POST, queue_reorder_handler);
   register_uri(s_httpd, "/api/v1/queue/duplicate", HTTP_POST, queue_duplicate_handler);
+  register_uri(s_httpd, "/api/v1/queue/history", HTTP_GET, queue_history_get_handler);
+  register_uri(s_httpd, "/api/v1/queue/history/", HTTP_GET, queue_history_get_handler);
+  register_uri(s_httpd, "/api/v1/queue/history/clear", HTTP_POST, queue_history_clear_handler);
+  register_uri(s_httpd, "/api/v1/queue/history/clear/", HTTP_POST, queue_history_clear_handler);
   register_uri(s_httpd, "/api/v1/queue/*", HTTP_GET, queue_get_handler);
   register_uri(s_httpd, "/api/v1/queue/*", HTTP_POST, queue_post_handler);
   register_uri(s_httpd, "/api/v1/queue/*", HTTP_PATCH, queue_patch_handler);

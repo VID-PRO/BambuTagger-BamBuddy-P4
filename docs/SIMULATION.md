@@ -317,6 +317,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   deleted archive skip, ownership/read-all/own visibility, archive/library permission gates,
   review-gate forced `manual_start`, held-job clearing, API-key `can_queue` scope and
   SD-missing paths
+- `tests/test_simulator_queue_history.py` - history filters/sorting/reverse/paging/locations,
+  wildcard-escaped label search, filtered clear + batchless kept=0, ownership/API-key gates
 - `tests/test_simulator_queue_bulk.py` - `PATCH /api/v1/queue/bulk` schema/empty/no-field
   validation, nullable clears vs NOT NULL null-drop, field coercion/application, duplicate and
   unknown ids, non-pending/ownership skips, printer rebind/mismatch/same-printer/null-printer

@@ -980,6 +980,71 @@ bool persist_queue_row_locked(sqlite3 *db, int64_t item_id, const QueueRow &n) {
   return ok;
 }
 
+struct HistoryWhere {
+  std::string sql;
+  std::vector<std::string> binds;
+};
+
+HistoryWhere build_history_where(bool has_printer, int64_t printer_id, const char *status_filter,
+                                 const char *location, const char *label, int64_t owner_user_id) {
+  HistoryWhere h;
+  const std::string sf = status_filter != nullptr ? status_filter : "";
+  std::vector<std::string> statuses;
+  if (sf.empty()) {
+    statuses = {"completed", "failed", "skipped", "cancelled"};
+  } else if (sf == "completed" || sf == "failed" || sf == "skipped" || sf == "cancelled") {
+    statuses.push_back(sf);
+  }
+  if (statuses.empty()) {
+    h.sql = " WHERE 0=1";
+    return h;
+  }
+  h.sql = " WHERE q.status IN (";
+  for (size_t i = 0; i < statuses.size(); i++) {
+    if (i > 0) h.sql += ",";
+    h.sql += "?";
+    h.binds.push_back(statuses[i]);
+  }
+  h.sql += ")";
+  if (owner_user_id > 0) {
+    h.sql += " AND q.created_by_id = " + std::to_string(owner_user_id);
+  } else if (owner_user_id < 0) {
+    h.sql += " AND 1=0";
+  }
+  if (has_printer) {
+    if (printer_id == -1) {
+      h.sql += " AND q.printer_id IS NULL";
+    } else {
+      h.sql += " AND q.printer_id = " + std::to_string(printer_id);
+    }
+  }
+  const std::string loc = location != nullptr ? location : "";
+  if (!loc.empty()) {
+    h.sql += " AND (q.target_location = ? OR ((q.target_location IS NULL OR q.target_location = '') "
+             "AND q.printer_id IN (SELECT id FROM printers WHERE location = ?)))";
+    h.binds.push_back(loc);
+    h.binds.push_back(loc);
+  }
+  const std::string raw_label = label != nullptr ? label : "";
+  const std::string needle = trim_copy_local(raw_label);
+  if (!needle.empty()) {
+    std::string escaped;
+    for (char c : needle) {
+      if (c == '\\' || c == '%' || c == '_') escaped += '\\';
+      escaped += c;
+    }
+    h.sql += " AND lower(coalesce(q.label, '')) LIKE ? ESCAPE '\\'";
+    h.binds.push_back("%" + lower_copy_local(escaped) + "%");
+  }
+  return h;
+}
+
+void bind_text_binds(sqlite3_stmt *st, const std::vector<std::string> &binds, size_t start) {
+  for (size_t i = 0; i < binds.size(); i++) {
+    sqlite3_bind_text(st, static_cast<int>(start + i), binds[i].c_str(), -1, SQLITE_TRANSIENT);
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -2652,5 +2717,109 @@ cJSON *bam_queue_add_library_files_json(const cJSON *body, const bam_queue_actor
   return o;
 }
 
+
+cJSON *bam_queue_history_json(bool has_printer_filter, int64_t printer_id, const char *status_filter,
+                              const char *location, const char *label, const char *sort_by, bool reverse,
+                              int64_t limit, int64_t offset, int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const HistoryWhere hist = build_history_where(has_printer_filter, printer_id, status_filter, location, label,
+                                                owner_user_id);
+  int64_t total = 0;
+  {
+    const std::string sql = "SELECT COUNT(*) FROM print_queue q" + hist.sql + ";";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      bind_text_binds(st, hist.binds, 1);
+      if (sqlite3_step(st) == SQLITE_ROW) total = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+  }
+  std::vector<std::string> locations;
+  {
+    const HistoryWhere locq = build_history_where(false, 0, nullptr, nullptr, nullptr, owner_user_id);
+    const std::string sql = "SELECT DISTINCT q.target_location FROM print_queue q" + locq.sql +
+                            " AND q.target_location IS NOT NULL AND q.target_location != '';";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      bind_text_binds(st, locq.binds, 1);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const std::string v = col_text_local(st, 0);
+        if (!v.empty()) locations.push_back(v);
+      }
+      sqlite3_finalize(st);
+    }
+    std::sort(locations.begin(), locations.end());
+  }
+  const std::string sb = sort_by != nullptr ? sort_by : "date";
+  std::string order;
+  if (sb == "name") {
+    const char *archive_name =
+        "CASE WHEN a.deleted_at IS NULL THEN COALESCE(NULLIF(a.print_name, ''), a.filename) ELSE NULL END";
+    order = std::string("lower(coalesce(nullif(") + archive_name + ", ''), lf.filename, '')) " +
+            (reverse ? "DESC" : "ASC") + ", q.id " + (reverse ? "ASC" : "DESC");
+  } else if (sb == "printer") {
+    order = std::string("lower(coalesce(p.name, '')) ") + (reverse ? "DESC" : "ASC") + ", q.id " +
+            (reverse ? "ASC" : "DESC");
+  } else {
+    order = std::string("coalesce(q.completed_at, q.created_at) ") + (reverse ? "ASC" : "DESC") + ", q.id " +
+            (reverse ? "ASC" : "DESC");
+  }
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) return nullptr;
+  cJSON *items = cJSON_CreateArray();
+  const std::string sql = std::string(kQueueSelect) + hist.sql + " ORDER BY " + order + " LIMIT ? OFFSET ?;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    bind_text_binds(st, hist.binds, 1);
+    const int base = static_cast<int>(hist.binds.size()) + 1;
+    sqlite3_bind_int64(st, base, limit);
+    sqlite3_bind_int64(st, base + 1, offset);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      QueueRow q;
+      load_queue_row(st, q);
+      cJSON_AddItemToArray(items, queue_to_json(q));
+    }
+    sqlite3_finalize(st);
+  }
+  cJSON_AddItemToObject(root, "items", items);
+  cJSON_AddNumberToObject(root, "total", static_cast<double>(total));
+  cJSON *loc_arr = cJSON_CreateArray();
+  for (const auto &v : locations) cJSON_AddItemToArray(loc_arr, cJSON_CreateString(v.c_str()));
+  cJSON_AddItemToObject(root, "locations", loc_arr);
+  if (status != nullptr) *status = 200;
+  return root;
+}
+
+cJSON *bam_queue_history_clear_json(bool has_printer_filter, int64_t printer_id, const char *status_filter,
+                                    const char *location, const char *label, int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const HistoryWhere hist = build_history_where(has_printer_filter, printer_id, status_filter, location, label,
+                                                owner_user_id);
+  const std::string sql =
+      "DELETE FROM print_queue WHERE id IN (SELECT q.id FROM print_queue q" + hist.sql + ");";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to clear queue history", status);
+  }
+  bind_text_binds(st, hist.binds, 1);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) return status_error(500, "Failed to clear queue history", status);
+  const int cleared = sqlite3_changes(db);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "cleared", cleared);
+  cJSON_AddNumberToObject(o, "kept", 0);
+  if (status != nullptr) *status = 200;
+  return o;
+}
 
 }  // extern "C"

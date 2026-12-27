@@ -11895,6 +11895,97 @@ def queue_list(has_printer: bool, printer_id: int | None, target_model: str | No
         con.close()
 
 
+_QUEUE_HISTORY_STATUSES = ("completed", "failed", "skipped", "cancelled")
+
+
+def _queue_history_where(has_printer: bool, printer_id: int | None, status: str | None,
+                         location: str | None, label: str | None,
+                         owner_user_id: int | None) -> tuple[str, list]:
+    if status is None or status == "":
+        statuses = list(_QUEUE_HISTORY_STATUSES)
+    elif status in _QUEUE_HISTORY_STATUSES:
+        statuses = [status]
+    else:
+        statuses = []
+    if not statuses:
+        return " WHERE 0=1", []
+    where = " WHERE q.status IN (" + ",".join("?" * len(statuses)) + ")"
+    args: list = list(statuses)
+    if owner_user_id is not None:
+        where += " AND q.created_by_id = ?"
+        args.append(owner_user_id)
+    if has_printer:
+        if printer_id == -1:
+            where += " AND q.printer_id IS NULL"
+        else:
+            where += " AND q.printer_id = ?"
+            args.append(printer_id)
+    if location:
+        where += (" AND (q.target_location = ? OR ((q.target_location IS NULL OR q.target_location = '') "
+                  "AND q.printer_id IN (SELECT id FROM printers WHERE location = ?)))")
+        args.extend([location, location])
+    if label and label.strip():
+        needle = label.strip()
+        escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where += " AND lower(coalesce(q.label, '')) LIKE ? ESCAPE '\\'"
+        args.append("%" + escaped.lower() + "%")
+    return where, args
+
+
+def queue_history(has_printer: bool, printer_id: int | None, status: str | None,
+                  location: str | None, label: str | None, sort_by: str, reverse: bool,
+                  limit: int, offset: int, owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    where, args = _queue_history_where(has_printer, printer_id, status, location, label, owner_user_id)
+    if sort_by == "name":
+        archive_name = ("CASE WHEN a.deleted_at IS NULL THEN "
+                        "COALESCE(NULLIF(a.print_name, ''), a.filename) ELSE NULL END")
+        name_expr = f"lower(coalesce(nullif({archive_name}, ''), lf.filename, ''))"
+        direction = "DESC" if reverse else "ASC"
+        order = f"{name_expr} {direction}, q.id {'ASC' if reverse else 'DESC'}"
+    elif sort_by == "printer":
+        direction = "DESC" if reverse else "ASC"
+        order = f"lower(coalesce(p.name, '')) {direction}, q.id {'ASC' if reverse else 'DESC'}"
+    else:
+        direction = "ASC" if reverse else "DESC"
+        order = f"coalesce(q.completed_at, q.created_at) {direction}, q.id {direction}"
+    con = db_connect()
+    try:
+        total = int(con.execute("SELECT COUNT(*) AS c FROM print_queue q" + where, args).fetchone()["c"])
+        rows = con.execute(f"{_QUEUE_SELECT}{where} ORDER BY {order} LIMIT ? OFFSET ?",
+                           [*args, limit, offset]).fetchall()
+        loc_where = " WHERE q.status IN (?,?,?,?)"
+        loc_args: list = list(_QUEUE_HISTORY_STATUSES)
+        if owner_user_id is not None:
+            loc_where += " AND q.created_by_id = ?"
+            loc_args.append(owner_user_id)
+        loc_where += " AND q.target_location IS NOT NULL AND q.target_location != ''"
+        loc_rows = con.execute("SELECT DISTINCT q.target_location FROM print_queue q" + loc_where,
+                               loc_args).fetchall()
+        locations = sorted(str(r["target_location"]) for r in loc_rows if r["target_location"])
+        return 200, {"items": [_queue_row_json(r) for r in rows], "total": total, "locations": locations}
+    finally:
+        con.close()
+
+
+def queue_history_clear(has_printer: bool, printer_id: int | None, status: str | None,
+                        location: str | None, label: str | None,
+                        owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    where, args = _queue_history_where(has_printer, printer_id, status, location, label, owner_user_id)
+    con = db_connect()
+    try:
+        cur = con.execute("DELETE FROM print_queue WHERE id IN "
+                          "(SELECT q.id FROM print_queue q" + where + ")", args)
+        cleared = max(int(cur.rowcount), 0)
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"cleared": cleared, "kept": 0}
+
+
 def queue_create(payload: object, actor: dict) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -17285,7 +17376,70 @@ class Handler(BaseHTTPRequestHandler):
                 "can_clear_plate": caller_can("printers:clear_plate"),
             }
 
+        def parse_history_filters():
+            has_printer = False
+            printer_id = None
+            if "printer_id" in params:
+                raw = params["printer_id"]
+                if not re.match(r"^-?\d{1,18}$", raw):
+                    self._error(422, "Invalid request")
+                    return None
+                printer_id = int(raw)
+                has_printer = True
+            status = params.get("status") if "status" in params else None
+            location = params.get("location") if "location" in params else None
+            label = params.get("label") if "label" in params else None
+            return has_printer, printer_id, status, location, label
+
+        def history_owner(caller: dict, read_all: bool) -> int | None:
+            if read_all:
+                return None
+            uid = _queue_actor_user({"auth_enabled": True, "has_user": caller.get("has_user"),
+                                     "user_id": caller.get("user_id")})
+            return uid if uid > 0 else -1
+
         if method == "GET":
+            if segs == ["history"]:
+                access = ownership("queue:read_all", "queue:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                filters = parse_history_filters()
+                if filters is None:
+                    return True
+                has_printer, printer_id, status, location, label = filters
+                sort_by = params.get("sort_by", "date")
+                if sort_by not in ("date", "name", "printer"):
+                    self._error(422, "Invalid request")
+                    return True
+                reverse = False
+                if "reverse" in params:
+                    lowered = params["reverse"].lower()
+                    if lowered in ("true", "1", "yes", "on"):
+                        reverse = True
+                    elif lowered in ("false", "0", "no", "off"):
+                        reverse = False
+                    else:
+                        self._error(422, "Invalid request")
+                        return True
+                def int_param(name: str, default: int, minimum: int, maximum: int | None):
+                    if name not in params:
+                        return default
+                    raw = params[name]
+                    if not re.match(r"^\d{1,18}$", raw):
+                        return None
+                    value = int(raw)
+                    if value < minimum or (maximum is not None and value > maximum):
+                        return None
+                    return value
+                limit = int_param("limit", 50, 1, 1_000_000)
+                offset = int_param("offset", 0, 0, None)
+                if limit is None or offset is None:
+                    self._error(422, "Invalid request")
+                    return True
+                self._result(*queue_history(has_printer, printer_id, status, location, label, sort_by,
+                                            reverse, limit, offset, history_owner(caller, read_all)))
+                return True
             if not segs:
                 access = ownership("queue:read_all", "queue:read_own")
                 if access is None:
@@ -17372,6 +17526,32 @@ class Handler(BaseHTTPRequestHandler):
             self._result(*queue_delete(item_id, actor, read_all))
             return True
         if method == "POST":
+            if segs == ["history", "clear"]:
+                access = ownership("queue:delete_all", "queue:delete_own")
+                if access is None:
+                    return True
+                del_caller, del_all = access
+                read_access = ownership("queue:read_all", "queue:read_own")
+                if read_access is None:
+                    return True
+                read_caller, read_all = read_access
+                filters = parse_history_filters()
+                if filters is None:
+                    return True
+                has_printer, printer_id, status, location, label = filters
+                if del_all and read_all:
+                    owner = None
+                else:
+                    uid_del = _queue_actor_user({"auth_enabled": True, "has_user": del_caller.get("has_user"),
+                                                 "user_id": del_caller.get("user_id")})
+                    uid = uid_del if uid_del > 0 else history_owner(read_caller, read_all)
+                    owner = uid if uid is not None else None
+                    if owner is None:
+                        owner = -1
+                    elif owner < 0:
+                        owner = owner
+                self._result(*queue_history_clear(has_printer, printer_id, status, location, label, owner))
+                return True
             if not segs:
                 res = self._authorize(("queue:create",))
                 if not res["allowed"]:

@@ -254,7 +254,8 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   gate, `clears_plate` permission, `manual_start` review gate), cancel, delete (`printing` blocked),
   reorder (`queue:update_all`), own/all ownership (`queue:*_all|own`, API keys `can_queue`/
   `can_read_status`); simulator + `tests/test_simulator_queue.py` (dispatch/start/stop, batches,
-  variants, history/todo/bulk/duplicate deferred; library-file sources since the library slice)
+  variants, todo deferred; history/bulk/duplicate implemented; library-file sources since the
+library slice)
 - [x] Library files core (`/api/v1/library/files/*`, `components/bam_library`, schema v12 added
   `library_files`; now schema v15 /  30 tables): multipart 3MF upload (FAT32-safe filename validation, PNG
   thumbnail + metadata extraction with `print_name` stripped, SHA-256 duplicates/`duplicate_of`,
@@ -382,7 +383,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   write, printer rebind (incl. null) clearing target_model/target_location/ams_mapping/
   skip_filament_check with cross-model mismatch skips and same-printer no-op, transactional
   row updates, exact `Updated N items[, skipped ...]` message/count response; simulator +
-  `tests/test_simulator_queue_bulk.py` (queue duplicate/batches/variants/todo/history,
+  `tests/test_simulator_queue_bulk.py` (queue duplicate/batches/variants/todo,
   realtime queue toasts and billing storage deferred)
 - [x] Queue duplicate (`POST /api/v1/queue/duplicate`; schema stays v15 / 30 tables):
   `queue:create` gate, 1..500 integer `item_ids` (extra fields ignored, deduped in order),
@@ -540,6 +541,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   groups by hash/owner/project, busy/recent/running/queued and conflicting-file skips,
   run/queue/folder moves, photo merge, flattened aliases, soft-delete; simulator +
   `tests/test_simulator_archive_merge.py`
+- [x] Queue history (`GET /api/v1/queue/history`, `POST /api/v1/queue/history/clear`):
+  printer/status/location/label filters, date/name/printer sorting with reverse,
+  paging, scoped locations list, ownership/API-key gates and filtered clear (batchless
+  `kept=0`); simulator + `tests/test_simulator_queue_history.py`
 - [x] Archive plate preview (`GET /api/v1/archives/{id}/plate-preview`): slice_info plate
   index selection with fallbacks to plate_1/thumbnail/any non-small plate PNG,
   invalid-ZIP/not-found errors and media-token gate; simulator +
@@ -549,7 +554,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), archive merge/search/stats +
   `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
-  batches/cross-model variants/history/todo (+ toasts), library variant-group queue matching,
+  batches/cross-model variants/todo (+ toasts), library variant-group queue matching,
   external folders/sweeper/non-3MF files, remaining media/print routes, filament-requirements
   slicer preview/geometry/additive-nozzle extras, printer/filament scope enforcement including
   WS event filtering
