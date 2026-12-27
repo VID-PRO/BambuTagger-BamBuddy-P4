@@ -5,8 +5,12 @@
 
 #include "bam_qr.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+
+#include "miniz.h"
 
 namespace bamqr {
 namespace {
@@ -407,21 +411,113 @@ bool encode(const std::string &text, int *version_out, int *size_out, std::vecto
   return true;
 }
 
-void render_gray(const std::vector<uint8_t> &modules, int size, int *dim_out, std::vector<uint8_t> *pixels_out) {
-  if (dim_out == nullptr || pixels_out == nullptr || size <= 0) return;
-  const int dim = (size + 2 * kBorder) * kBoxSize;
-  pixels_out->assign(static_cast<size_t>(dim * dim), 255);
-  for (int my = 0; my < size; my++) {
-    for (int mx = 0; mx < size; mx++) {
-      if (modules[static_cast<size_t>(my * size + mx)] == 0) continue;
-      for (int py = 0; py < kBoxSize; py++) {
-        const size_t row = static_cast<size_t>((kBorder + my) * kBoxSize + py);
-        uint8_t *dst = pixels_out->data() + row * static_cast<size_t>(dim) + static_cast<size_t>((kBorder + mx) * kBoxSize);
-        std::memset(dst, 0, kBoxSize);
+namespace {
+
+void resample_axis(const double *src, int src_w, int src_h, int dst_w, bool horizontal, std::vector<double> *out) {
+  out->assign(static_cast<size_t>(dst_w) * src_h, 0.0);
+  const double scale = static_cast<double>(src_w) / dst_w;
+  for (int d = 0; d < dst_w; d++) {
+    for (int y = 0; y < src_h; y++) {
+      double value = 0.0;
+      if (scale <= 1.0) {
+        double c = (d + 0.5) * scale - 0.5;
+        if (c < 0.0) c = 0.0;
+        if (c > src_w - 1) c = src_w - 1;
+        const int i0 = static_cast<int>(c);
+        const int i1 = std::min(i0 + 1, src_w - 1);
+        const double t = c - i0;
+        if (horizontal) {
+          value = src[static_cast<size_t>(y) * src_w + i0] * (1.0 - t) +
+                  src[static_cast<size_t>(y) * src_w + i1] * t;
+        } else {
+          value = src[static_cast<size_t>(i0) * src_h + y] * (1.0 - t) +
+                  src[static_cast<size_t>(i1) * src_h + y] * t;
+        }
+      } else {
+        const double start = d * scale;
+        const double end = (d + 1) * scale;
+        const int j0 = static_cast<int>(std::floor(start));
+        const int j1 = std::min(static_cast<int>(std::ceil(end)), src_w);
+        double sum = 0.0;
+        for (int j = j0; j < j1; j++) {
+          const double overlap = std::min(end, static_cast<double>(j + 1)) - std::max(start, static_cast<double>(j));
+          if (overlap <= 0.0) continue;
+          if (horizontal) {
+            sum += src[static_cast<size_t>(y) * src_w + j] * overlap;
+          } else {
+            sum += src[static_cast<size_t>(j) * src_h + y] * overlap;
+          }
+        }
+        value = sum / scale;
+      }
+      if (horizontal) {
+        (*out)[static_cast<size_t>(y) * dst_w + d] = value;
+      } else {
+        (*out)[static_cast<size_t>(d) * src_h + y] = value;
       }
     }
   }
-  *dim_out = dim;
+}
+
+}  // namespace
+
+void render_gray_custom(const std::vector<uint8_t> &modules, int size, int box, int border, int target_dim,
+                        int *dim_out, std::vector<uint8_t> *pixels_out) {
+  if (dim_out == nullptr || pixels_out == nullptr || size <= 0 || box <= 0 || border < 0 || target_dim < 0) return;
+  const int natural = (size + 2 * border) * box;
+  std::vector<uint8_t> base(static_cast<size_t>(natural * natural), 255);
+  for (int my = 0; my < size; my++) {
+    for (int mx = 0; mx < size; mx++) {
+      if (modules[static_cast<size_t>(my * size + mx)] == 0) continue;
+      for (int py = 0; py < box; py++) {
+        const size_t row = static_cast<size_t>((border + my) * box + py);
+        uint8_t *dst = base.data() + row * static_cast<size_t>(natural) + static_cast<size_t>((border + mx) * box);
+        std::memset(dst, 0, static_cast<size_t>(box));
+      }
+    }
+  }
+  if (target_dim <= 0 || target_dim == natural) {
+    *pixels_out = std::move(base);
+    *dim_out = natural;
+    return;
+  }
+  // Horizontal pass: natural x natural -> natural rows x target columns.
+  std::vector<double> src_d(static_cast<size_t>(natural) * natural);
+  for (size_t i = 0; i < src_d.size(); i++) src_d[i] = static_cast<double>(base[i]);
+  std::vector<double> pass;
+  resample_axis(src_d.data(), natural, natural, target_dim, true, &pass);
+  std::vector<double> final_d;
+  resample_axis(pass.data(), natural, target_dim, target_dim, false, &final_d);
+  pixels_out->assign(final_d.size(), 255);
+  for (size_t i = 0; i < final_d.size(); i++) {
+    double v = final_d[i];
+    if (v < 0.0) v = 0.0;
+    if (v > 255.0) v = 255.0;
+    (*pixels_out)[i] = static_cast<uint8_t>(std::floor(v + 0.5));
+  }
+  *dim_out = target_dim;
+}
+
+void render_gray(const std::vector<uint8_t> &modules, int size, int *dim_out, std::vector<uint8_t> *pixels_out) {
+  render_gray_custom(modules, size, kBoxSize, kBorder, 0, dim_out, pixels_out);
+}
+
+bool qr_png(const std::string &text, int box, int border, int target_dim, std::vector<uint8_t> *out_png) {
+  if (out_png == nullptr) return false;
+  int version = 0, size = 0;
+  std::vector<uint8_t> modules;
+  if (!encode(text, &version, &size, &modules)) return false;
+  int dim = 0;
+  std::vector<uint8_t> pixels;
+  render_gray_custom(modules, size, box, border, target_dim, &dim, &pixels);
+  if (dim <= 0) return false;
+  size_t png_len = 0;
+  void *png = tdefl_write_image_to_png_file_in_memory_ex(pixels.data(), dim, dim, 1, &png_len,
+                                                         6 /* MZ_DEFAULT_LEVEL */, 0);
+  if (png == nullptr) return false;
+  out_png->assign(static_cast<const uint8_t *>(png), static_cast<const uint8_t *>(png) + png_len);
+  mz_free(png);
+  return true;
 }
 
 }  // namespace bamqr

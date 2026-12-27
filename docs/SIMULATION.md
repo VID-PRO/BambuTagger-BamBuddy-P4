@@ -329,6 +329,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   stop pending/status errors, printing cancellation offline error message + archive
   reconcile/archive_updated event, non-printing archive untouched, own-only/update-all/API-key
   gates and SD-missing paths
+- `tests/test_simulator_archive_qrcode.py` - archive QR PNG (default natural size, resized,
+  Host header URL, RFC 6266 filename/unicode, 422/500 size errors, media-token/ownership gates)
 - `tests/test_simulator_archive_reprint.py` - legacy reprint stub query validation, 410 detail,
   malformed id 404, `queue:create` permission and API-key `can_queue` gates
 - `tests/test_simulator_realtime_archive_library.py` - WebSocket delivery of archive_created

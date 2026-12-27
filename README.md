@@ -458,6 +458,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   tables): ownership + review gate, pending-only validation, `skip_filament_check` query/flag
   persistence, clears `manual_start`/`filament_short`, claims unowned `created_by_id`,
   returns updated item; simulator + `tests/test_simulator_queue_start.py`
+- [x] Archive QR code (`GET /api/v1/archives/{id}/qrcode`): media-token/ownership gate,
+  QR PNG over the archive download URL (ECC M, box 10, border 2; default natural size,
+  resized for other `size` values), RFC 6266 filename, size validation; simulator +
+  `tests/test_simulator_archive_qrcode.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

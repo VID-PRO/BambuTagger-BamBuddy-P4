@@ -24,4 +24,16 @@ bool encode(const std::string &text, int *version_out, int *size_out, std::vecto
 // with kBoxSize pixels per module plus a kBorder-module quiet zone.
 void render_gray(const std::vector<uint8_t> &modules, int size, int *dim_out, std::vector<uint8_t> *pixels_out);
 
+// Generic renderer used by archive QR codes (upstream qrcode.QRCode(box_size=10,
+// border=2) then PIL LANCZOS resize to `target_dim` when target_dim > 0 and
+// differs from the natural size). Resampling here is an area/box filter for
+// downscales and bilinear for upscales; the simulator mirrors this so PNG
+// dimensions follow upstream (`size == 200` stays at natural QR size).
+void render_gray_custom(const std::vector<uint8_t> &modules, int size, int box, int border, int target_dim,
+                        int *dim_out, std::vector<uint8_t> *pixels_out);
+
+// Encodes `text` and returns a complete grayscale PNG (uses the ROM miniz PNG
+// writer). target_dim <= 0 keeps the natural (size + 2*border) * box width.
+bool qr_png(const std::string &text, int box, int border, int target_dim, std::vector<uint8_t> *out_png);
+
 }  // namespace bamqr

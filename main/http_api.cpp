@@ -18,6 +18,7 @@
 #include "bam_threemf.h"
 #include "bam_auth.h"
 #include "bam_auth_internal.h"
+#include "bam_qr.h"
 #include "bam_domain.h"
 #include "bam_maintenance.h"
 #include "bam_storage.h"
@@ -495,6 +496,33 @@ esp_err_t auth_media_token_post_handler(httpd_req_t *req) {
 }
 
 // ---- Static SPA serving from /sdcard/bambuddy/static -----------------------
+
+// RFC 6266 header used by upstream build_content_disposition: ASCII-only
+// fallback in filename="..." plus percent-encoded UTF-8 in filename*=UTF-8''...
+std::string content_disposition_header(const char *disposition, const std::string &filename) {
+  std::string fallback;
+  for (unsigned char c : filename) {
+    if (c < 0x80 && c >= 0x20 && c != 0x7F && c != '"' && c != '\\') fallback += static_cast<char>(c);
+  }
+  size_t b = 0, e = fallback.size();
+  while (b < e && (fallback[b] == ' ' || fallback[b] == '.' || fallback[b] == '_' || fallback[b] == '-')) b++;
+  while (e > b && (fallback[e - 1] == ' ' || fallback[e - 1] == '.' || fallback[e - 1] == '_' || fallback[e - 1] == '-')) e--;
+  fallback = fallback.substr(b, e - b);
+  if (fallback.empty()) fallback = "download";
+  std::string encoded;
+  static const char *hex = "0123456789ABCDEF";
+  for (unsigned char c : filename) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+        c == '_' || c == '~' || c == '/') {
+      encoded += static_cast<char>(c);
+    } else {
+      encoded += '%';
+      encoded += hex[c >> 4];
+      encoded += hex[c & 0x0F];
+    }
+  }
+  return std::string(disposition) + "; filename=\"" + fallback + "\"; filename*=UTF-8''" + encoded;
+}
 
 std::string url_decode(const std::string &in) {
   std::string out;
@@ -2466,17 +2494,57 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
-  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "reprint") {
-    static const char *const perms[] = {"queue:create"};
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "qrcode") {
+    OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
-    std::string v;
-    int64_t printer_id = 0;
-    if (!query_value(req, "printer_id", v) || !parse_signed_int_str(v, &printer_id)) {
-      return send_error_json(req, 422, "Invalid request");
+    if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    const cJSON *pn = cJSON_GetObjectItemCaseSensitive(row, "print_name");
+    const std::string print_name =
+        (cJSON_IsString(pn) && pn->valuestring != nullptr) ? std::string(pn->valuestring) : std::string();
+    cJSON_Delete(row);
+    int size = 200;
+    std::string raw_size;
+    if (query_value(req, "size", raw_size)) {
+      const std::string trimmed = bamauth::trim_copy(raw_size);
+      size_t pos = 0;
+      bool neg = false;
+      if (pos < trimmed.size() && (trimmed[pos] == '+' || trimmed[pos] == '-')) {
+        neg = trimmed[pos] == '-';
+        pos++;
+      }
+      bool digits_ok = pos < trimmed.size();
+      int64_t parsed = 0;
+      for (size_t i = pos; i < trimmed.size(); i++) {
+        if (trimmed[i] < '0' || trimmed[i] > '9') {
+          digits_ok = false;
+          break;
+        }
+        if (parsed < 100000000) parsed = parsed * 10 + (trimmed[i] - '0');
+      }
+      if (!digits_ok) return send_error_json(req, 422, "Invalid request");
+      if (neg) parsed = -parsed;
+      if (parsed <= 0 || parsed > 1024) return send_error_json(req, 500, "Failed to generate QR code");
+      size = static_cast<int>(parsed);
     }
-    return send_error_json(req, 410,
-                           "Direct archive reprint has been removed. Create a print queue item with POST /queue/.");
+    std::string host = get_header(req, "Host");
+    if (host.empty()) {
+      std::string ip = (s_runtime && s_runtime->eth_ip[0] != '\0') ? std::string(s_runtime->eth_ip) : "127.0.0.1";
+      host = ip + ":80";
+    }
+    const std::string base_url = "http://" + host;
+    const std::string archive_url = base_url + "/api/v1/archives/" + std::to_string(id) + "/download";
+    std::vector<uint8_t> png;
+    if (!bamqr::qr_png(archive_url, 10, 2, size == 200 ? 0 : size, &png)) {
+      return send_error_json(req, 500, "Failed to generate QR code");
+    }
+    const std::string qr_filename =
+        "qr_" + (print_name.empty() ? std::to_string(id) : print_name) + ".png";
+    const std::string disp = content_disposition_header("inline", qr_filename);
+    httpd_resp_set_type(req, "image/png");
+    httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+    return httpd_resp_send(req, reinterpret_cast<const char *>(png.data()), png.size());
   }
   if (segs.size() == 1 && segs[0] == "no-3mf-warning") {
     OwnershipAccess access = {};
@@ -2760,6 +2828,18 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "reprint") {
+    static const char *const perms[] = {"queue:create"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    std::string v;
+    int64_t printer_id = 0;
+    if (!query_value(req, "printer_id", v) || !parse_signed_int_str(v, &printer_id)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    return send_error_json(req, 410,
+                           "Direct archive reprint has been removed. Create a print queue item with POST /queue/.");
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "f3d") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

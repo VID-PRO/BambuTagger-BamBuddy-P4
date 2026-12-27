@@ -2731,6 +2731,76 @@ def qr_png_bytes(modules: list[list[bool]], box: int = 6, border: int = 2) -> by
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
 
 
+def _resample_axis(vals: list[float], dst: int) -> list[float]:
+    src = len(vals)
+    scale = src / dst
+    out: list[float] = []
+    if scale <= 1.0:
+        for d in range(dst):
+            c = min(max((d + 0.5) * scale - 0.5, 0.0), src - 1.0)
+            i0 = int(c)
+            i1 = min(i0 + 1, src - 1)
+            t = c - i0
+            out.append(vals[i0] * (1.0 - t) + vals[i1] * t)
+        return out
+    for d in range(dst):
+        start, end = d * scale, (d + 1) * scale
+        total = 0.0
+        for j in range(int(start), min(int(math.ceil(end)), src)):
+            overlap = min(end, j + 1.0) - max(start, float(j))
+            if overlap > 0:
+                total += vals[j] * overlap
+        out.append(total / scale)
+    return out
+
+
+def qr_sized_png(text: str, box: int, border: int, target_dim: int) -> bytes | None:
+    """QR PNG for archive links: box/border like python-qrcode, resized with the
+    same area/bilinear filter as components/bam_auth/bam_qr.cpp (upstream keeps
+    natural size for the default query size=200)."""
+    encoded = qr_encode_modules(text)
+    if not encoded:
+        return None
+    _, modules = encoded
+    if target_dim <= 0:
+        return qr_png_bytes(modules, box, border)
+    if target_dim == (len(modules) + 2 * border) * box:
+        return qr_png_bytes(modules, box, border)
+    base: list[list[float]] = []
+    white = [255.0] * ((len(modules) + 2 * border) * box)
+    for _ in range(border * box):
+        base.append(list(white))
+    for row in modules:
+        line: list[float] = []
+        for dark in ([False] * border + list(row) + [False] * border):
+            line.extend([0.0 if dark else 255.0] * box)
+        for _ in range(box):
+            base.append(list(line))
+    for _ in range(border * box):
+        base.append(list(white))
+    horiz = [_resample_axis(row, target_dim) for row in base]
+    vertical: list[list[float]] = [[0.0] * target_dim for _ in range(target_dim)]
+    for x in range(target_dim):
+        col = _resample_axis([horiz[r][x] for r in range(len(horiz))], target_dim)
+        for y in range(target_dim):
+            vertical[y][x] = col[y]
+    pixels: list[bytes] = []
+    for y in range(target_dim):
+        row = []
+        for x in range(target_dim):
+            v = int(math.floor(vertical[y][x] + 0.5))
+            row.append(max(0, min(255, v)))
+        pixels.append(bytes(row))
+    dim = target_dim
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + row for row in pixels)
+    ihdr = struct.pack(">IIBBBBB", dim, dim, 8, 0, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+
+
 # ---- Phase-1d: TOTP 2FA (mirrors components/bam_auth/bam_auth_totp.cpp) ----
 
 TWO_FA_EVENT = "2fa_attempt"
@@ -5404,6 +5474,13 @@ _ARCHIVE_MAX_UPLOAD = 16 * 1024 * 1024
 _ARCHIVE_STATUSES = ("completed", "failed", "aborted", "cancelled")
 _ARCHIVE_VERDICTS = ("good", "reject")
 _ARCHIVE_VERDICT_SOURCES = ("dialog", "printer_card", "api")
+
+
+def build_content_disposition(disposition: str, filename: str) -> str:
+    """RFC 6266 header mirroring upstream app.utils.http.build_content_disposition."""
+    fallback = filename.encode("ascii", "ignore").decode("ascii").strip(" ._-") or "download"
+    fallback = fallback.replace('"', "").replace("\\", "")
+    return f"{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename)}"
 
 
 def _archive_clean_text(raw: str) -> str:
@@ -12682,6 +12759,67 @@ class Handler(BaseHTTPRequestHandler):
                 send_binary(res["bytes"], "image/png", {
                     "Cache-Control": "no-cache, must-revalidate",
                     "ETag": f'"{res["mtime"]}"',
+                })
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "qrcode":
+                archive_id = int(segs[0])
+                con = db_connect()
+                try:
+                    auth_on = _is_auth_enabled(con)
+                finally:
+                    con.close()
+                if not auth_on:
+                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                else:
+                    token = params.get("token", "")
+                    if token:
+                        username = verify_media_token(token)
+                        if not username:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        con = db_connect()
+                        try:
+                            user = _load_user(con, "username", username)
+                        finally:
+                            con.close()
+                        if user is None or not user["is_active"]:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        if _has_permission(user, "archives:read_all"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                        elif _has_permission(user, "archives:read_own"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                        else:
+                            self._error(403, "Missing permission: archives:read_own or archives:read_all")
+                            return True
+                    else:
+                        access = ownership("archives:read_all", "archives:read_own")
+                        if access is None:
+                            return True
+                        caller, read_all = access
+                body = visible_archive(archive_id, caller, read_all)
+                if body is None:
+                    return True
+                raw_size = params.get("size")
+                if raw_size is None:
+                    size = 200
+                else:
+                    if not re.fullmatch(r"\s*[+-]?\d+\s*", raw_size):
+                        self._error(422, "Invalid request")
+                        return True
+                    size = int(raw_size)
+                    if size <= 0 or size > 1024:
+                        self._error(500, "Failed to generate QR code")
+                        return True
+                host = (self.headers.get("Host") or f"127.0.0.1:{self.server.server_address[1]}").rstrip("/")
+                archive_url = f"http://{host}/api/v1/archives/{archive_id}/download"
+                png = qr_sized_png(archive_url, 10, 2, 0 if size == 200 else size)
+                if png is None:
+                    self._error(500, "Failed to generate QR code")
+                    return True
+                qr_filename = f"qr_{body.get('print_name') or archive_id}.png"
+                send_binary(png, "image/png", {
+                    "Content-Disposition": build_content_disposition("inline", qr_filename),
                 })
                 return True
             self._error(404, "Not Found")

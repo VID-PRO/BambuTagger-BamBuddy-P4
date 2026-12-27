@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive QR code** (`GET /archives/{id}/qrcode`): media-token/ownership
+      gate, archive download URL, ECC-M QR PNG (box 10, border 2; default natural size,
+      resized otherwise), RFC 6266 filename, size validation; simulator +
+      `tests/test_simulator_archive_qrcode.py`.
 - [x] **Phase 2c: archive reprint deprecation stub** (`POST /archives/{id}/reprint`):
       `queue:create` gate, required `printer_id` query validation, fixed `410` detail;
       simulator + `tests/test_simulator_archive_reprint.py`.
