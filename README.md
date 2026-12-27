@@ -222,7 +222,18 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   (attachment/inline), media-token or header gated thumbnail with ETag, ownership gates
   `archives:read|update|delete_all|own` (404 hides invisible rows, 403 own-delete mismatch);
   files under `/sdcard/bambuddy/archives/`; simulator + `tests/test_simulator_archives.py`
-  (plates/plate thumbnails/merge/search/stats/tags/bulk upload deferred)
+  (plates/plate thumbnails/merge/search/stats/bulk upload deferred)
+- [x] Archive tags + admin purge + delete queue guard (`GET /api/v1/archives/tags`, `PUT/DELETE
+  /api/v1/archives/tags/{tag_name}`, `GET /api/v1/archives/purge/preview`, `POST
+  /api/v1/archives/purge`, `GET/PUT /api/v1/archives/purge/settings`; schema stays v15 / 30
+  tables): CSV-tag counts scoped by ownership, token rename/delete across active archives
+  (trimmed, deduped, URL-decoded path, `archives:update_all`), purge preview/execute by last
+  activity (`COALESCE(completed_at, started_at, created_at)`), favourites always kept, printing
+  queue items skipped, soft vs `purge_stats=true` hard delete, queue rows cascaded; delete now
+  answers `409` while related queue items print and removes related queue rows on both paths;
+  admin-only `archives:purge` settings persisted in `settings` (`archive_auto_purge_*`);
+  simulator + `tests/test_simulator_archives_tags_purge.py` (stats/plates/merge/search and
+  auto-purge sweeper deferred)
 - [x] Print queue core (`/api/v1/queue/*`, `components/bam_queue`, schema v11 added `print_queue`):
   list with `printer_id` (`-1` = unassigned, includes matching unassigned model jobs), `target_model`,
   comma-separated `status`; create from archives with `quantity`, `insert_at_top`/`insert_position`
@@ -294,7 +305,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), archive plates/plate thumbnails/merge/
-  search/stats/tags + `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
+  search/stats + `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
   batches/cross-model variants/history/todo (+ toasts), library variant-group queue matching,
   external folders/sweeper/non-3MF files, remaining media/print routes, printer/filament scope
   enforcement including WS event filtering
@@ -378,7 +389,7 @@ components/
     permissions.json       generated upstream permission catalog + API-key scope map
   bam_domain/              Phase-2 domain: printers, locations, spools, filament catalog, assignments, printer locations
   bam_maintenance/         Phase-2c maintenance: types, per-printer tasks, history, audit log, summary
-  bam_archives/            Phase-2c print archives: 3MF ZIP/XML/JSON metadata + thumbnail extraction, archive CRUD
+  bam_archives/            Phase-2c print archives: 3MF ZIP/XML/JSON metadata + thumbnail extraction, archive CRUD, tags, purge/settings, delete queue guard
   bam_queue/               Phase-2c print queue: create from archives/library files, PATCH/cancel/delete/reorder, ownership gates
   bam_library/             Phase-2c library: folders tree/CRUD + access rules, tags + bulk-assign, variant groups, stats/bulk move+delete, managed 3MF uploads (gcode.3mf), list/get/PUT, trash/restore/purge
 main/
@@ -394,7 +405,7 @@ docs/
   REALTIME.md              Phase-2c contract: /api/v1/ws auth gate, messages, domain broadcast events, deviations
   MAINTENANCE.md           Phase-2c contract: maintenance types/tasks/status, perform/log, summary, deviations
   EXTERNAL_LINKS.md        Phase-2c contract: external sidebar links CRUD + reorder, deferred badge/icon
-  ARCHIVES.md              Phase-2c contract: 3MF print archives upload/metadata/ownership, deferred routes
+  ARCHIVES.md              Phase-2c contract: 3MF print archives upload/metadata/ownership, tags, admin purge, delete queue guard, deferred routes
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
   LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, folders tree/CRUD, tags, variant groups, stats/bulk ops, queue sources
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
@@ -413,7 +424,7 @@ upstream/inventory.json    generated file/domain inventory
 upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
-tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives/queue/library contract, incl. folders/tags/variants/bulk ops)
+tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives(+tags/purge)/queue/library contract, incl. folders/tags/variants/bulk ops)
 scripts/export_readme_pdf.py  headless README -> BambuTagger-BamBuddy-P4.pdf export (run before pushing)
 .upstream/                 git-ignored blobless upstream git cache
 ```

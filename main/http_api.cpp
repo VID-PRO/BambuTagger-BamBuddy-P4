@@ -1946,9 +1946,68 @@ esp_err_t archives_upload_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+int hex_digit_value(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Decodes %XX escapes in one path segment (FastAPI path params are decoded).
+std::string url_decode_path(const std::string &s) {
+  std::string out;
+  for (size_t i = 0; i < s.size(); i++) {
+    if (s[i] == '%' && i + 2 < s.size()) {
+      const int hi = hex_digit_value(s[i + 1]);
+      const int lo = hex_digit_value(s[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out += static_cast<char>((hi << 4) | lo);
+        i += 2;
+        continue;
+      }
+    }
+    out += s[i];
+  }
+  return out;
+}
+
 esp_err_t archives_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
+  if (segs.size() == 1 && segs[0] == "tags") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+    int status = 500;
+    cJSON *resp = bam_archives_tags_list_json(owner, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() == 2 && segs[0] == "purge" && segs[1] == "preview") {
+    static const char *const perms[] = {"archives:purge"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    std::string v;
+    int64_t days = 0;
+    if (!query_value(req, "older_than_days", v) || !parse_positive_id(v, &days) || days > 3650) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    bool purge_stats = false;
+    if (query_value(req, "purge_stats", v) && !parse_bool_query_value(v, &purge_stats)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    int status = 500;
+    cJSON *resp = bam_archives_purge_preview_json(static_cast<int>(days), purge_stats, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() == 2 && segs[0] == "purge" && segs[1] == "settings") {
+    static const char *const perms[] = {"archives:purge"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_archives_purge_settings_get_json(&status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -2034,6 +2093,15 @@ esp_err_t archives_patch_handler(httpd_req_t *req) {
 
 esp_err_t archives_delete_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
+  if (segs.size() == 2 && segs[0] == "tags") {
+    static const char *const perms[] = {"archives:update_all"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    const std::string tag = url_decode_path(segs[1]);
+    int status = 500;
+    cJSON *resp = bam_archives_tags_delete_json(tag.c_str(), &status);
+    return send_api_result(req, resp, status, false);
+  }
   int64_t id = 0;
   if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
   OwnershipAccess access = {};
@@ -2060,6 +2128,17 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
 esp_err_t archives_post_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   if (segs.size() == 1 && segs[0] == "upload") return archives_upload_handler(req);
+  if (segs.size() == 1 && segs[0] == "purge") {
+    static const char *const perms[] = {"archives:purge"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_archives_purge_execute_json(doc, &status);
+    cJSON_Delete(doc);
+    return send_api_result(req, resp, status, false);
+  }
   int64_t id = 0;
   if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "favorite")) {
     return send_error_json(req, 404, "Not Found");
@@ -2914,6 +2993,45 @@ esp_err_t library_bulk_delete_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- archive tags + purge settings (PUT, Phase 2c) --------------------------
+
+esp_err_t archives_tags_rename_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives/tags");
+  if (segs.size() != 1 || segs[0].empty()) return send_error_json(req, 404, "Not Found");
+  const std::string old_tag = url_decode_path(segs[0]);
+  static const char *const perms[] = {"archives:update_all"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  const cJSON *nj = cJSON_GetObjectItemCaseSensitive(doc, "new_name");
+  if (nj == nullptr || !cJSON_IsString(nj) || nj->valuestring == nullptr) {
+    cJSON_Delete(doc);
+    return send_error_json(req, 400, "new_name is required");
+  }
+  const std::string new_name = bamauth::trim_copy(nj->valuestring);
+  cJSON_Delete(doc);
+  if (new_name.empty()) return send_error_json(req, 400, "new_name is required");
+  int status = 500;
+  cJSON *resp = bam_archives_tags_rename_json(old_tag.c_str(), new_name.c_str(), &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t archives_purge_settings_put_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs =
+      path_segments_after(request_path(req), "/api/v1/archives/purge/settings");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"archives:purge"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_archives_purge_settings_put_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -3149,6 +3267,9 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/archives/*", HTTP_GET, archives_get_handler);
   register_uri(s_httpd, "/api/v1/archives/*", HTTP_PATCH, archives_patch_handler);
   register_uri(s_httpd, "/api/v1/archives/*", HTTP_DELETE, archives_delete_handler);
+  register_uri(s_httpd, "/api/v1/archives/purge/settings", HTTP_PUT, archives_purge_settings_put_handler);
+  register_uri(s_httpd, "/api/v1/archives/purge/settings/", HTTP_PUT, archives_purge_settings_put_handler);
+  register_uri(s_httpd, "/api/v1/archives/tags/*", HTTP_PUT, archives_tags_rename_handler);
 
   // Phase-1c admin API: API keys, users, groups (permission-gated).
   register_uri(s_httpd, "/api/v1/api-keys", HTTP_GET, api_keys_list_handler);

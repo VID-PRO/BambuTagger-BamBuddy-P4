@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -321,6 +322,55 @@ bool read_opt_int(const cJSON *b, const char *k, int64_t *out, bool *present, bo
   return true;
 }
 
+
+std::string col_text(sqlite3_stmt *st, int i) {
+  const unsigned char *t = sqlite3_column_text(st, i);
+  return t != nullptr ? std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, i)))
+                      : std::string();
+}
+
+std::string col_opt_text(sqlite3_stmt *st, int i, bool *has) {
+  *has = sqlite3_column_type(st, i) != SQLITE_NULL;
+  return *has ? col_text(st, i) : std::string();
+}
+
+// Splits the CSV `print_archives.tags` column into trimmed non-empty tokens.
+std::vector<std::string> split_archive_tags(const std::string &raw) {
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos <= raw.size()) {
+    const size_t comma = raw.find(',', pos);
+    std::string part = raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+    part = trim_copy(part);
+    if (!part.empty()) out.push_back(part);
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
+
+bool is_int_json(const cJSON *it) {
+  return it != nullptr && cJSON_IsNumber(it) && std::isfinite(it->valuedouble) &&
+         std::floor(it->valuedouble) == it->valuedouble && std::fabs(it->valuedouble) <= 9.0e15;
+}
+
+int archive_int_setting(const char *key, int fallback, int min_v, int max_v) {
+  std::string raw;
+  if (!setting_get_locked(key, raw) || raw.empty()) return fallback;
+  char *end = nullptr;
+  const long v = strtol(raw.c_str(), &end, 10);
+  if (end == raw.c_str()) return fallback;
+  if (v < min_v) return min_v;
+  if (v > max_v) return max_v;
+  return static_cast<int>(v);
+}
+
+bool archive_bool_setting(const char *key, bool fallback) {
+  std::string raw;
+  if (!setting_get_locked(key, raw) || raw.empty()) return fallback;
+  return to_lower_ascii(raw) == "true";
+}
+
 }  // namespace
 
 extern "C" {
@@ -625,6 +675,36 @@ cJSON *bam_archives_delete_json(int64_t archive_id, bool purge_stats, int *statu
     DbLock lock;
     if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
     sqlite3 *db = bam_storage_db();
+    // #1734: an in-flight print needs its backing archive to stay around.
+    int64_t printing = 0;
+    {
+      sqlite3_stmt *q = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM print_queue WHERE archive_id = ?1 AND status = 'printing';", -1,
+                             &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, archive_id);
+        if (sqlite3_step(q) == SQLITE_ROW) printing = sqlite3_column_int64(q, 0);
+        sqlite3_finalize(q);
+      }
+    }
+    if (printing > 0) {
+      char msg[192];
+      snprintf(msg, sizeof(msg),
+               "Cannot delete archive - %lld related queue item(s) are currently printing. Stop the print first, "
+               "then retry.",
+               static_cast<long long>(printing));
+      return status_error(409, msg, status);
+    }
+    // Both delete paths cascade to related print_queue rows (#1734): hard
+    // delete via FK ON DELETE CASCADE upstream / explicit delete here because
+    // SQLite FKs are off; soft delete via _delete_related_queue_items.
+    {
+      sqlite3_stmt *dq = nullptr;
+      if (sqlite3_prepare_v2(db, "DELETE FROM print_queue WHERE archive_id = ?1;", -1, &dq, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(dq, 1, archive_id);
+        sqlite3_step(dq);
+        sqlite3_finalize(dq);
+      }
+    }
     sqlite3_stmt *st = nullptr;
     if (purge_stats) {
       if (sqlite3_prepare_v2(db, "DELETE FROM print_archives WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK) {
@@ -651,6 +731,432 @@ cJSON *bam_archives_delete_json(int64_t archive_id, bool purge_stats, int *statu
   if (o != nullptr && status != nullptr) *status = 200;
   return o;
 }
+
+
+// ---- tags + archive purge ---------------------------------------------------
+
+cJSON *bam_archives_tags_list_json(int64_t owner_filter, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (owner_filter < 0) {
+    if (status != nullptr) *status = 200;
+    cJSON *empty = cJSON_CreateArray();
+    return empty;
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  std::string sql = "SELECT tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL";
+  if (owner_filter > 0) sql += " AND created_by_id = " + std::to_string(owner_filter);
+  sql += " ORDER BY id;";
+  std::vector<std::string> names;
+  std::vector<int64_t> counts;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const std::string raw = col_text(st, 0);
+      for (const auto &tag : split_archive_tags(raw)) {
+        size_t i = 0;
+        for (; i < names.size(); i++) {
+          if (names[i] == tag) break;
+        }
+        if (i == names.size()) {
+          names.push_back(tag);
+          counts.push_back(0);
+        }
+        counts[i]++;
+      }
+    }
+    sqlite3_finalize(st);
+  }
+  std::vector<size_t> order(names.size());
+  for (size_t i = 0; i < order.size(); i++) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    if (counts[a] != counts[b]) return counts[a] > counts[b];
+    return to_lower_ascii(names[a]) < to_lower_ascii(names[b]);
+  });
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  for (size_t idx : order) {
+    cJSON *o = cJSON_CreateObject();
+    if (o == nullptr) continue;
+    cJSON_AddStringToObject(o, "name", names[idx].c_str());
+    cJSON_AddNumberToObject(o, "count", static_cast<double>(counts[idx]));
+    cJSON_AddItemToArray(arr, o);
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
+}
+
+cJSON *bam_archives_tags_rename_json(const char *old_tag, const char *new_name, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string old_s = old_tag != nullptr ? old_tag : "";
+  const std::string new_s = new_name != nullptr ? new_name : "";
+  if (new_s.empty()) return status_error(400, "new_name is required", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  int64_t affected = 0;
+  if (old_s != new_s) {
+    std::vector<std::pair<int64_t, std::string>> updates;
+    sqlite3_stmt *sel = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL "
+                               "ORDER BY id;",
+                           -1, &sel, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(sel) == SQLITE_ROW) {
+        const int64_t id = sqlite3_column_int64(sel, 0);
+        const std::vector<std::string> tokens = split_archive_tags(col_text(sel, 1));
+        bool has = false;
+        for (const auto &tk : tokens) {
+          if (tk == old_s) {
+            has = true;
+            break;
+          }
+        }
+        if (!has) continue;
+        std::vector<std::string> out;
+        for (const auto &tk : tokens) {
+          const std::string replaced = tk == old_s ? new_s : tk;
+          bool dup = false;
+          for (const auto &seen : out) {
+            if (seen == replaced) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) out.push_back(replaced);
+        }
+        std::string joined;
+        for (const auto &tk : out) {
+          if (!joined.empty()) joined += ", ";
+          joined += tk;
+        }
+        updates.emplace_back(id, joined);
+      }
+      sqlite3_finalize(sel);
+    }
+    if (!updates.empty()) {
+      if (!exec_sql_locked("BEGIN IMMEDIATE;")) return status_error(500, "Failed to rename tag", status);
+      bool failed = false;
+      sqlite3_stmt *up = nullptr;
+      if (sqlite3_prepare_v2(db, "UPDATE print_archives SET tags = ?1 WHERE id = ?2;", -1, &up, nullptr) != SQLITE_OK) {
+        failed = true;
+      } else {
+        for (const auto &u : updates) {
+          sqlite3_reset(up);
+          sqlite3_clear_bindings(up);
+          sqlite3_bind_text(up, 1, u.second.c_str(), -1, SQLITE_TRANSIENT);
+          sqlite3_bind_int64(up, 2, u.first);
+          if (sqlite3_step(up) != SQLITE_DONE) {
+            failed = true;
+            break;
+          }
+        }
+        sqlite3_finalize(up);
+      }
+      if (failed || !exec_sql_locked("COMMIT;")) {
+        exec_sql_locked("ROLLBACK;");
+        return status_error(500, "Failed to rename tag", status);
+      }
+      affected = static_cast<int64_t>(updates.size());
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) cJSON_AddNumberToObject(o, "affected", static_cast<double>(affected));
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_tags_delete_json(const char *tag_name, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string tag_s = tag_name != nullptr ? tag_name : "";
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  std::vector<std::pair<int64_t, std::string>> updates;
+  std::vector<int64_t> cleared;
+  sqlite3_stmt *sel = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL "
+                             "ORDER BY id;",
+                         -1, &sel, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(sel) == SQLITE_ROW) {
+      const int64_t id = sqlite3_column_int64(sel, 0);
+      const std::vector<std::string> tokens = split_archive_tags(col_text(sel, 1));
+      bool has = false;
+      for (const auto &tk : tokens) {
+        if (tk == tag_s && !tag_s.empty()) {
+          has = true;
+          break;
+        }
+      }
+      if (!has) continue;
+      std::string joined;
+      for (const auto &tk : tokens) {
+        if (tk == tag_s) continue;
+        if (!joined.empty()) joined += ", ";
+        joined += tk;
+      }
+      if (joined.empty()) cleared.push_back(id);
+      else updates.emplace_back(id, joined);
+    }
+    sqlite3_finalize(sel);
+  }
+  const int64_t affected = static_cast<int64_t>(updates.size() + cleared.size());
+  if (affected > 0) {
+    if (!exec_sql_locked("BEGIN IMMEDIATE;")) return status_error(500, "Failed to delete tag", status);
+    bool failed = false;
+    sqlite3_stmt *up = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_archives SET tags = ?1 WHERE id = ?2;", -1, &up, nullptr) != SQLITE_OK) {
+      failed = true;
+    } else {
+      for (const auto &u : updates) {
+        sqlite3_reset(up);
+        sqlite3_clear_bindings(up);
+        sqlite3_bind_text(up, 1, u.second.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(up, 2, u.first);
+        if (sqlite3_step(up) != SQLITE_DONE) {
+          failed = true;
+          break;
+        }
+      }
+      if (!failed) {
+        for (int64_t id : cleared) {
+          sqlite3_reset(up);
+          sqlite3_clear_bindings(up);
+          sqlite3_bind_null(up, 1);
+          sqlite3_bind_int64(up, 2, id);
+          if (sqlite3_step(up) != SQLITE_DONE) {
+            failed = true;
+            break;
+          }
+        }
+      }
+      sqlite3_finalize(up);
+    }
+    if (failed || !exec_sql_locked("COMMIT;")) {
+      exec_sql_locked("ROLLBACK;");
+      return status_error(500, "Failed to delete tag", status);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) cJSON_AddNumberToObject(o, "affected", static_cast<double>(affected));
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_purge_preview_json(int older_than_days, bool purge_stats, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (older_than_days < 1 || older_than_days > 3650) return status_error(422, "Invalid request", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string modifier = "-" + std::to_string(older_than_days) + " days";
+  const std::string last = "COALESCE(completed_at, started_at, created_at)";
+  const std::string clause = last + " < datetime('now', ?1) AND COALESCE(is_favorite, 0) = 0" +
+                             (purge_stats ? "" : " AND deleted_at IS NULL");
+  int64_t count = 0, total_bytes = 0;
+  {
+    const std::string sql =
+        "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM print_archives WHERE " + clause + ";";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, modifier.c_str(), -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(st) == SQLITE_ROW) {
+        count = sqlite3_column_int64(st, 0);
+        total_bytes = sqlite3_column_int64(st, 1);
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *samples = cJSON_CreateArray();
+  {
+    const std::string sql = "SELECT filename FROM print_archives WHERE " + clause + " ORDER BY " + last +
+                            ", id LIMIT 5;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, modifier.c_str(), -1, SQLITE_TRANSIENT);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const std::string fn = col_text(st, 0);
+        cJSON_AddItemToArray(samples, cJSON_CreateString(fn.c_str()));
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  int64_t favorites_kept = 0;
+  {
+    const std::string kept_clause = last + " < datetime('now', ?1) AND COALESCE(is_favorite, 0) <> 0" +
+                                    (purge_stats ? "" : " AND deleted_at IS NULL");
+    const std::string sql = "SELECT COUNT(*) FROM print_archives WHERE " + kept_clause + ";";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, modifier.c_str(), -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(st) == SQLITE_ROW) favorites_kept = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) {
+    if (samples != nullptr) cJSON_Delete(samples);
+    return nullptr;
+  }
+  cJSON_AddNumberToObject(o, "count", static_cast<double>(count));
+  cJSON_AddNumberToObject(o, "total_bytes", static_cast<double>(total_bytes));
+  cJSON_AddItemToObject(o, "sample_filenames", samples);
+  cJSON_AddNumberToObject(o, "older_than_days", older_than_days);
+  cJSON_AddNumberToObject(o, "favorites_kept", static_cast<double>(favorites_kept));
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_purge_execute_json(const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *days_j = field(body, "older_than_days");
+  if (!is_int_json(days_j)) return status_error(422, "Invalid request", status);
+  const int64_t days = static_cast<int64_t>(days_j->valuedouble);
+  if (days < 1 || days > 3650) return status_error(422, "Invalid request", status);
+  bool purge_stats = false;
+  if (const cJSON *ps = field(body, "purge_stats")) {
+    if (!cJSON_IsBool(ps)) return status_error(422, "Invalid request", status);
+    purge_stats = cJSON_IsTrue(ps);
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string modifier = "-" + std::to_string(days) + " days";
+  const std::string last = "COALESCE(completed_at, started_at, created_at)";
+  const std::string clause = last + " < datetime('now', ?1) AND COALESCE(is_favorite, 0) = 0" +
+                             (purge_stats ? "" : " AND deleted_at IS NULL");
+  std::vector<int64_t> ids;
+  {
+    const std::string sql = "SELECT id FROM print_archives WHERE " + clause + " ORDER BY id;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, modifier.c_str(), -1, SQLITE_TRANSIENT);
+      while (sqlite3_step(st) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(st, 0));
+      sqlite3_finalize(st);
+    }
+  }
+  int64_t deleted = 0;
+  std::vector<std::pair<std::string, std::string>> unlink_paths;
+  if (!exec_sql_locked("BEGIN IMMEDIATE;")) return status_error(500, "Failed to purge archives", status);
+  bool failed = false;
+  for (int64_t aid : ids) {
+    // Skip archives with a print currently running on a related queue item.
+    int64_t printing = 0;
+    {
+      sqlite3_stmt *q = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM print_queue WHERE archive_id = ?1 AND status = 'printing';",
+                             -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, aid);
+        if (sqlite3_step(q) == SQLITE_ROW) printing = sqlite3_column_int64(q, 0);
+        sqlite3_finalize(q);
+      }
+    }
+    if (printing > 0) continue;
+    std::string fp, tp;
+    {
+      sqlite3_stmt *r = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT file_path, thumbnail_path FROM print_archives WHERE id = ?1;", -1, &r,
+                             nullptr) != SQLITE_OK) {
+        failed = true;
+        break;
+      }
+      sqlite3_bind_int64(r, 1, aid);
+      if (sqlite3_step(r) != SQLITE_ROW) {
+        sqlite3_finalize(r);
+        continue;
+      }
+      bool hfp = false, htp = false;
+      fp = col_opt_text(r, 0, &hfp);
+      tp = col_opt_text(r, 1, &htp);
+      sqlite3_finalize(r);
+    }
+    const std::string queue_sql = "DELETE FROM print_queue WHERE archive_id = " + std::to_string(aid) + ";";
+    const std::string archive_sql =
+        purge_stats ? "DELETE FROM print_archives WHERE id = " + std::to_string(aid) + ";"
+                    : "UPDATE print_archives SET deleted_at = CURRENT_TIMESTAMP WHERE id = " + std::to_string(aid) + ";";
+    if (!exec_sql_locked(queue_sql.c_str()) || !exec_sql_locked(archive_sql.c_str())) {
+      failed = true;
+      break;
+    }
+    deleted++;
+    if (!fp.empty() || !tp.empty()) unlink_paths.emplace_back(fp, tp);
+  }
+  if (failed || !exec_sql_locked("COMMIT;")) {
+    exec_sql_locked("ROLLBACK;");
+    return status_error(500, "Failed to purge archives", status);
+  }
+  for (const auto &u : unlink_paths) {
+    if (!u.first.empty()) unlink(full_path(u.first).c_str());
+    if (!u.second.empty()) unlink(full_path(u.second).c_str());
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) {
+    cJSON_AddNumberToObject(o, "deleted", static_cast<double>(deleted));
+    cJSON_AddBoolToObject(o, "purge_stats", purge_stats);
+  }
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_purge_settings_get_json(int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  if (bam_storage_db() == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddBoolToObject(o, "enabled", archive_bool_setting("archive_auto_purge_enabled", false));
+  cJSON_AddNumberToObject(o, "days", archive_int_setting("archive_auto_purge_days", 365, 7, 3650));
+  cJSON_AddBoolToObject(o, "purge_stats", archive_bool_setting("archive_auto_purge_stats", false));
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_purge_settings_put_json(const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  bool enabled = false;
+  if (const cJSON *it = field(body, "enabled")) {
+    if (!cJSON_IsBool(it)) return status_error(422, "Invalid request", status);
+    enabled = cJSON_IsTrue(it);
+  }
+  int64_t days = 365;
+  if (const cJSON *it = field(body, "days")) {
+    if (!is_int_json(it)) return status_error(422, "Invalid request", status);
+    days = static_cast<int64_t>(it->valuedouble);
+    if (days < 7 || days > 3650) return status_error(422, "Invalid request", status);
+  }
+  bool purge_stats = false;
+  if (const cJSON *it = field(body, "purge_stats")) {
+    if (!cJSON_IsBool(it)) return status_error(422, "Invalid request", status);
+    purge_stats = cJSON_IsTrue(it);
+  }
+  {
+    DbLock lock;
+    if (bam_storage_db() == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    if (!setting_set_locked("archive_auto_purge_enabled", enabled ? "true" : "false") ||
+        !setting_set_locked("archive_auto_purge_days", std::to_string(days)) ||
+        !setting_set_locked("archive_auto_purge_stats", purge_stats ? "true" : "false")) {
+      return status_error(500, "Failed to save purge settings", status);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) {
+    cJSON_AddBoolToObject(o, "enabled", enabled);
+    cJSON_AddNumberToObject(o, "days", static_cast<double>(days));
+    cJSON_AddBoolToObject(o, "purge_stats", purge_stats);
+  }
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
 
 }  // extern "C"
 

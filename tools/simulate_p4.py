@@ -5933,10 +5933,17 @@ def archives_delete(archive_id: int, purge_stats: bool) -> tuple[int, object]:
         row = _archive_row(con, archive_id)
         if row is None:
             return 404, {"detail": "Archive not found"}
+        # #1734: block delete while a related queue item is printing.
+        printing = int(con.execute(
+            "SELECT COUNT(*) FROM print_queue WHERE archive_id = ? AND status = 'printing'",
+            (archive_id,)).fetchone()[0])
+        if printing > 0:
+            return 409, {"detail": f"Cannot delete archive - {printing} related queue item(s) are currently "
+                                   "printing. Stop the print first, then retry."}
+        # Both delete paths cascade to related queue rows (soft delete via the
+        # helper, hard delete via ON DELETE CASCADE upstream).
+        con.execute("DELETE FROM print_queue WHERE archive_id = ?", (archive_id,))
         if purge_stats:
-            # Mirrors ON DELETE CASCADE on print_queue.archive_id (foreign_keys
-            # are not enforced in the simulator connection).
-            con.execute("DELETE FROM print_queue WHERE archive_id = ?", (archive_id,))
             con.execute("DELETE FROM print_archives WHERE id = ?", (archive_id,))
         else:
             con.execute("UPDATE print_archives SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?", (archive_id,))
@@ -5951,6 +5958,229 @@ def archives_delete(archive_id: int, purge_stats: bool) -> tuple[int, object]:
             except OSError:
                 pass
     return 200, {"status": "deleted", "purged_from_stats": bool(purge_stats)}
+
+
+# ---- Phase 2c: archive tags + admin purge (mirrors components/bam_archives) --
+
+
+def _split_archive_tags(raw: object) -> list[str]:
+    if not isinstance(raw, str) or not raw:
+        return []
+    return [tag.strip() for tag in raw.split(",") if tag.strip()]
+
+
+def _archive_rewrite_tags(raw: str, old_tag: str, new_tag: str | None) -> str | None:
+    """Rename/remove one tag token; None when the archive does not carry it.
+    Returns "" when removing leaves no tags (stored as NULL)."""
+    tokens = [tag.strip() for tag in raw.split(",") if tag.strip()]
+    if old_tag not in tokens:
+        return None
+    if new_tag is None:
+        out = [tag for tag in tokens if tag != old_tag]
+        return ", ".join(out)
+    out: list[str] = []
+    for tag in tokens:
+        value = new_tag if tag == old_tag else tag
+        if value not in out:
+            out.append(value)
+    return ", ".join(out)
+
+
+def archive_tags_list(owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        sql = "SELECT tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL"
+        args: list[object] = []
+        if owner_user_id is not None:
+            sql += " AND created_by_id = ?"
+            args.append(owner_user_id)
+        sql += " ORDER BY id"
+        counts: dict[str, int] = {}
+        for r in con.execute(sql, args).fetchall():
+            for tag in _split_archive_tags(r["tags"]):
+                counts[tag] = counts.get(tag, 0) + 1
+        out = [{"name": name, "count": count} for name, count in counts.items()]
+        out.sort(key=lambda item: (-item["count"], item["name"].lower()))
+        return 200, out
+    finally:
+        con.close()
+
+
+def archive_tag_rename(old_tag: str, new_name: str) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        affected = 0
+        if old_tag != new_name:
+            rows = con.execute("SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL "
+                               "ORDER BY id").fetchall()
+            for r in rows:
+                joined = _archive_rewrite_tags(r["tags"], old_tag, new_name)
+                if joined is None:
+                    continue
+                con.execute("UPDATE print_archives SET tags = ? WHERE id = ?", (joined, r["id"]))
+                affected += 1
+            con.commit()
+        return 200, {"affected": affected}
+    finally:
+        con.close()
+
+
+def archive_tag_delete(tag_name: str) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        affected = 0
+        if tag_name:
+            rows = con.execute("SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL "
+                               "ORDER BY id").fetchall()
+            for r in rows:
+                joined = _archive_rewrite_tags(r["tags"], tag_name, None)
+                if joined is None:
+                    continue
+                con.execute("UPDATE print_archives SET tags = ? WHERE id = ?", (joined or None, r["id"]))
+                affected += 1
+            con.commit()
+        return 200, {"affected": affected}
+    finally:
+        con.close()
+
+
+def _archive_purge_clause(purge_stats: bool) -> str:
+    last = "COALESCE(completed_at, started_at, created_at)"
+    clause = f"{last} < datetime('now', ?) AND COALESCE(is_favorite, 0) = 0"
+    if not purge_stats:
+        clause += " AND deleted_at IS NULL"
+    return clause
+
+
+def archive_purge_preview(older_than_days: int, purge_stats: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if older_than_days < 1 or older_than_days > 3650:
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        modifier = f"-{older_than_days} days"
+        clause = _archive_purge_clause(purge_stats)
+        row = con.execute(f"SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM print_archives WHERE {clause}",
+                          (modifier,)).fetchone()
+        samples = [r[0] for r in con.execute(
+            f"SELECT filename FROM print_archives WHERE {clause} "
+            "ORDER BY COALESCE(completed_at, started_at, created_at), id LIMIT 5", (modifier,)).fetchall()]
+        kept_clause = "COALESCE(completed_at, started_at, created_at) < datetime('now', ?) " \
+                      "AND COALESCE(is_favorite, 0) <> 0" + ("" if purge_stats else " AND deleted_at IS NULL")
+        kept = int(con.execute(f"SELECT COUNT(*) FROM print_archives WHERE {kept_clause}", (modifier,)).fetchone()[0])
+        return 200, {
+            "count": int(row[0]),
+            "total_bytes": int(row[1]),
+            "sample_filenames": samples,
+            "older_than_days": older_than_days,
+            "favorites_kept": kept,
+        }
+    finally:
+        con.close()
+
+
+def archive_purge_execute(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    days = payload.get("older_than_days")
+    if not _q_is_int(days) or not (1 <= int(days) <= 3650):
+        return 422, {"detail": "Invalid request"}
+    purge_stats = payload.get("purge_stats", False)
+    if not isinstance(purge_stats, bool):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        modifier = f"-{int(days)} days"
+        clause = _archive_purge_clause(purge_stats)
+        ids = [int(r[0]) for r in con.execute(
+            f"SELECT id FROM print_archives WHERE {clause} ORDER BY id", (modifier,)).fetchall()]
+        deleted = 0
+        paths: list[tuple[object, object]] = []
+        for aid in ids:
+            printing = int(con.execute(
+                "SELECT COUNT(*) FROM print_queue WHERE archive_id = ? AND status = 'printing'",
+                (aid,)).fetchone()[0])
+            if printing > 0:
+                continue
+            row = con.execute("SELECT file_path, thumbnail_path FROM print_archives WHERE id = ?", (aid,)).fetchone()
+            if row is None:
+                continue
+            con.execute("DELETE FROM print_queue WHERE archive_id = ?", (aid,))
+            if purge_stats:
+                con.execute("DELETE FROM print_archives WHERE id = ?", (aid,))
+            else:
+                con.execute("UPDATE print_archives SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?", (aid,))
+            deleted += 1
+            paths.append((row["file_path"], row["thumbnail_path"]))
+        con.commit()
+    finally:
+        con.close()
+    for file_path, thumb_path in paths:
+        for rel in (file_path, thumb_path):
+            if rel:
+                try:
+                    (SIM_DATA / rel).unlink()
+                except OSError:
+                    pass
+    return 200, {"deleted": deleted, "purge_stats": purge_stats}
+
+
+def archive_purge_settings_get() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        enabled_raw = _setting_get(con, "archive_auto_purge_enabled")
+        days_raw = _setting_get(con, "archive_auto_purge_days")
+        stats_raw = _setting_get(con, "archive_auto_purge_stats")
+        enabled = (enabled_raw or "false").lower() == "true"
+        try:
+            days = int(days_raw) if days_raw is not None else 365
+        except (TypeError, ValueError):
+            days = 365
+        days = max(7, min(3650, days))
+        purge_stats = (stats_raw or "false").lower() == "true"
+        return 200, {"enabled": enabled, "days": days, "purge_stats": purge_stats}
+    finally:
+        con.close()
+
+
+def archive_purge_settings_put(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    enabled = payload.get("enabled", False)
+    if not isinstance(enabled, bool):
+        return 422, {"detail": "Invalid request"}
+    days = payload.get("days", 365)
+    if not _q_is_int(days) or not (7 <= int(days) <= 3650):
+        return 422, {"detail": "Invalid request"}
+    purge_stats = payload.get("purge_stats", False)
+    if not isinstance(purge_stats, bool):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        for key, value in (("archive_auto_purge_enabled", "true" if enabled else "false"),
+                           ("archive_auto_purge_days", str(int(days))),
+                           ("archive_auto_purge_stats", "true" if purge_stats else "false")):
+            con.execute("INSERT INTO settings (key, value, created_at, updated_at) "
+                        "VALUES (?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP",
+                        (key, value))
+        con.commit()
+        return 200, {"enabled": enabled, "days": int(days), "purge_stats": purge_stats}
+    finally:
+        con.close()
 
 
 def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, object]:
@@ -10210,6 +10440,36 @@ class Handler(BaseHTTPRequestHandler):
             return not (value.isdigit() and int(value) > 0)
 
         if method == "GET":
+            if segs == ["tags"]:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                owner = None if read_all else archive_user(caller)
+                self._result(*archive_tags_list(owner))
+                return True
+            if segs == ["purge", "preview"]:
+                res = self._authorize(("archives:purge",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                raw_days = params.get("older_than_days", "")
+                if not (raw_days.isdigit() and 1 <= int(raw_days) <= 3650):
+                    self._error(422, "Invalid request")
+                    return True
+                purge_stats = parse_bool_param("purge_stats", False)
+                if purge_stats is None:
+                    self._error(422, "Invalid request")
+                    return True
+                self._result(*archive_purge_preview(int(raw_days), bool(purge_stats)))
+                return True
+            if segs == ["purge", "settings"]:
+                res = self._authorize(("archives:purge",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*archive_purge_settings_get())
+                return True
             if not segs:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:
@@ -10342,6 +10602,13 @@ class Handler(BaseHTTPRequestHandler):
             self._result(*archives_update(archive_id, payload))
             return True
         if method == "DELETE":
+            if len(segs) == 2 and segs[0] == "tags":
+                res = self._authorize(("archives:update_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*archive_tag_delete(unquote(segs[1])))
+                return True
             if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
                 self._error(404, "Not Found")
                 return True
@@ -10365,6 +10632,16 @@ class Handler(BaseHTTPRequestHandler):
             self._result(*archives_delete(archive_id, purge))
             return True
         if method == "POST":
+            if segs == ["purge"]:
+                res = self._authorize(("archives:purge",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*archive_purge_execute(payload))
+                return True
             if segs == ["upload"]:
                 res = self._authorize(("archives:create",))
                 if not res["allowed"]:
@@ -10421,6 +10698,33 @@ class Handler(BaseHTTPRequestHandler):
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
                 self._result(*archives_favorite(archive_id))
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "PUT":
+            if len(segs) == 2 and segs[0] == "purge" and segs[1] == "settings":
+                res = self._authorize(("archives:purge",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*archive_purge_settings_put(payload))
+                return True
+            if len(segs) == 2 and segs[0] == "tags":
+                res = self._authorize(("archives:update_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                new_name = payload.get("new_name")
+                if not isinstance(new_name, str) or not new_name.strip():
+                    self._error(400, "new_name is required")
+                    return True
+                self._result(*archive_tag_rename(unquote(segs[1]), new_name.strip()))
                 return True
             self._error(404, "Not Found")
             return True

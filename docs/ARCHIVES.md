@@ -1,10 +1,12 @@
 # Phase 2c - Print archives (3MF ingestion, core)
 
 Subset of upstream `models/archive.py` + `schemas/archive.py` + `api/routes/archives.py`
-(print archive core) and `utils/threemf_tools.py` (3MF metadata). Schema **v10** adds
-`print_archives` (24 tables total). Firmware: `components/bam_archives/` (`bam_archives.cpp`,
-`bam_threemf.cpp` for the ZIP/XML/JSON extraction) + routes in `main/http_api.cpp`; files under
-`/sdcard/bambuddy/archives/`. Simulator mirror + `tests/test_simulator_archives.py`.
+(print archive core, tags), `api/routes/archive_purge.py` + `services/archive_purge.py` (admin
+purge) and `utils/threemf_tools.py` (3MF metadata). Schema **v10** adds `print_archives`
+(30 tables total with later Phase-2c slices). Firmware: `components/bam_archives/`
+(`bam_archives.cpp`, `bam_threemf.cpp` for the ZIP/XML/JSON extraction) + routes in
+`main/http_api.cpp`; files under `/sdcard/bambuddy/archives/`. Simulator mirror +
+`tests/test_simulator_archives.py` and `tests/test_simulator_archives_tags_purge.py`.
 
 ## Endpoints
 
@@ -15,7 +17,14 @@ Subset of upstream `models/archive.py` + `schemas/archive.py` + `api/routes/arch
 | `GET` | `/api/v1/archives/{id}` | `archives:read_all` / `archives:read_own` | Invisible rows answer `404 Archive not found` (no existence leak) |
 | `PATCH` | `/api/v1/archives/{id}` | `archives:update_all` / `archives:update_own` | JSON object <= 16 KiB; fields below; invisible rows `404 Archive not found` |
 | `POST` | `/api/v1/archives/{id}/favorite` | `archives:update_all` / `archives:update_own` | Toggles `is_favorite`, returns the updated archive |
-| `DELETE` | `/api/v1/archives/{id}` | `archives:delete_all` / `archives:delete_own` | Default soft delete (`deleted_at`, files removed); `?purge_stats=true` hard-deletes the row. Returns `{"status": "deleted", "purged_from_stats": bool}`. Own-only caller deleting someone else's row: `403 You can only delete your own archives`; missing/already deleted: `404 Archive not found` |
+| `DELETE` | `/api/v1/archives/{id}` | `archives:delete_all` / `archives:delete_own` | Default soft delete (`deleted_at`, files removed); `?purge_stats=true` hard-deletes the row. Both paths first delete every related `print_queue` row (`archive_id = id`) and answer `409 Cannot delete archive - <N> related queue item(s) are currently printing. Stop the print first, then retry.` when any related queue item has status `printing` (nothing changes). Returns `{"status": "deleted", "purged_from_stats": bool}`. Own-only caller deleting someone else's row: `403 You can only delete your own archives`; missing/already deleted: `404 Archive not found` |
+| `GET` | `/api/v1/archives/tags` | `archives:read_all` / `archives:read_own` | Unique tokens from the CSV `tags` column of active (`deleted_at IS NULL`) archives in caller scope (read_own: `created_by_id ==` caller user id; auth off: all), trimmed, empty tokens ignored. Returns `[{name, count}]` sorted by `count` descending, then `lower(name)` ascending (ties keep archive scan order). Deleted archives are never listed |
+| `PUT` | `/api/v1/archives/tags/{tag_name}` | `archives:update_all` | `{tag_name}` is URL-decoded. JSON object body `{"new_name": str}`; missing/non-string/empty-after-trim -> `400 new_name is required`; malformed JSON `400 Invalid JSON body`; non-object `422 Invalid request`. Renames the exact trimmed token across every active archive (all owners; soft-deleted archives untouched); `new_name` is trimmed, tokens are re-joined with `", "` and deduplicated preserving order. Same name or unknown tag -> `{"affected": 0}`; returns `{"affected": N}` (archives changed) |
+| `DELETE` | `/api/v1/archives/tags/{tag_name}` | `archives:update_all` | Removes the exact trimmed token from every active archive; re-joins remaining tokens with `", "`, or sets `tags = NULL` when none remain. Returns `{"affected": N}` |
+| `GET` | `/api/v1/archives/purge/preview` | `archives:purge` | Query `older_than_days` required int 1..3650; `purge_stats` bool (default false; `true/1/yes/on` / `false/0/no/off`, anything else -> `422 Invalid request`). Last activity = `COALESCE(completed_at, started_at, created_at)`. Eligible = last activity older than `now - older_than_days` (UTC SQLite time) AND not favourite (`COALESCE(is_favorite, 0) = 0`); `purge_stats=false` additionally requires `deleted_at IS NULL` (fresh soft-deletions only), `purge_stats=true` includes already-soft-deleted rows (eligible for hard-delete). Returns `{"count", "total_bytes", "sample_filenames" (first 5 by last activity, then id), "older_than_days", "favorites_kept"}`; `favorites_kept` counts old favourites (same `deleted_at` filter) |
+| `POST` | `/api/v1/archives/purge` | `archives:purge` | JSON object body `{"older_than_days": int 1..3650 (required), "purge_stats": bool = false}`; invalid types/range -> `422 Invalid request`, malformed JSON `400 Invalid JSON body`. Re-evaluates eligible archives; for each id in ascending order: skips when any related `print_queue` row is `printing`; deletes all related queue rows; `purge_stats=true` hard-deletes the archive row, false sets `deleted_at = now` (already soft-deleted rows only eligible in stats mode). Stored 3MF + thumbnail files are unlinked after commit. Returns `{"deleted": N, "purge_stats": bool}`; repeated soft runs are idempotent |
+| `GET` | `/api/v1/archives/purge/settings` | `archives:purge` | `{"enabled": bool, "days": int, "purge_stats": bool}` from `settings` keys `archive_auto_purge_enabled`, `archive_auto_purge_days`, `archive_auto_purge_stats`. Defaults `false / 365 / false`; unparsable days fall back to 365, parsed days clamp to 7..3650; booleans are true only when the stored value is `true` (case-insensitive) |
+| `PUT` | `/api/v1/archives/purge/settings` | `archives:purge` | JSON object with optional `enabled` bool (default false), `days` int 7..3650 (default 365), `purge_stats` bool (default false); omitted fields reset to defaults; wrong types/range -> `422 Invalid request` (the upstream explicit `400 days must be between...` is shadowed by the Pydantic field bounds). Persists the three settings keys and returns the saved object. **No automatic sweeper/auto-purge loop runs on the P4** |
 | `GET` | `/api/v1/archives/{id}/download` | `archives:read_all` / `archives:read_own` | Stored 3MF bytes, `Content-Type: application/vnd.ms-package.3dmanufacturing-3dmodel+xml`, `Content-Disposition: attachment` (or `inline` with `?inline=true`). Missing file on disk: `404 File not found` |
 | `GET` | `/api/v1/archives/{id}/thumbnail` | media token (`?token=`) or header ownership | Auth disabled: anonymous allowed. Auth enabled: `?token=` must be a media token resolved to an active local user holding `archives:read_all` (all) or `archives:read_own` (owner check); missing/invalid/API-key-minted/deactivated -> `401 Valid media token required. Obtain one from POST /api/v1/auth/media-token`; neither permission -> `403 Missing permission: archives:read_own or archives:read_all`. No `?token=`: normal header ownership gate. Response `image/png`, `Cache-Control: no-cache, must-revalidate`, `ETag: "<mtime>"`; `404 Thumbnail not found` / `404 Thumbnail file not found`; invisible rows `404 Archive not found` |
 
@@ -27,7 +36,14 @@ Without either permission: `403 Missing permission: <own> or <all>`. API-key sco
 `can_manage_archives` (both the `_all` and `_own` names map to the same flag, so a key with that
 flag always gets `*_all`; legacy/ownerless keys can modify all rows). API-key uploads create
 rows with `created_by_id = null` (like upstream's `RequirePermissionIfAuthEnabled` returning no
-user for keys); JWT uploads record the user id.
+user for keys); JWT uploads record the user id. Tag mutations require `archives:update_all`
+directly (no ownership fallback): JWT users without it get
+`403 Missing required permissions: archives:update_all`, API keys without `can_manage_archives`
+get `403 API key does not have 'can_manage_archives' permission`. The purge routes require
+`archives:purge`, which has no API-key scope mapping: API keys answer `403 API keys cannot be
+used for administrative operations`, JWT users without the permission
+`403 Missing required permissions: archives:purge` (Administrators pass via the permission
+grant).
 
 ## 3MF ingestion (`bam_threemf.cpp` in memory, stdlib `zipfile` in the simulator)
 
@@ -107,11 +123,13 @@ when absent from the 3MF; `created_at` is ISO with `T`.
 ## Deferred (upstream routes not in this slice)
 
 `/archives/upload-bulk`, `/merge*`, `/last-per-printer`, `/no-3mf-warning`, `/slim`, `/prints`,
-`/search*`, `/analysis/failures`, `/compare`, `/export*`, `/stats*`, `/tags` (and tag delete),
-`/{id}/plates`, `/{id}/plate-thumbnail/{i}`, `/{id}/runs*`, `/{id}/timelapse*`, `/similar`,
-`/{id}/duplicates`, `/{id}/delete-impact`, `/{id}/file/{name}`, `/slicer-token`,
+`/search*`, `/analysis/failures`, `/compare`, `/export*`, `/stats*` (depends on the print-log
+table), `/{id}/plates`, `/{id}/plate-thumbnail/{i}`, `/{id}/runs*`, `/{id}/timelapse*`,
+`/similar`, `/{id}/duplicates`, `/{id}/delete-impact`, `/{id}/file/{name}`, `/slicer-token`,
 `/{id}/dl/{token}/{name}`, `/{id}/printer-media`, `/{id}/media*`, `/recalculate-costs`,
-`/backfill-hashes`, queue cascade guards (there is no queue table yet), per-printer scope
-filtering, full `extra_data` parsing/`object_count`/duplicate detection. Archive writes emit no
-realtime WebSocket event yet (upstream `archive_created`/`archive_updated` stay for the WS event
-slice). `created_by_username`, `project_name`, run/cost aggregates remain `null`/default.
+`/backfill-hashes`, background auto-purge sweeper (settings persist only), per-printer scope
+filtering, full `extra_data` parsing/`object_count`/duplicate detection, print-log row cleanup
+for `purge_stats=true` (no print-log table yet). Archive writes emit no realtime WebSocket event
+yet (upstream `archive_created`/`archive_updated` stay for the WS event slice).
+`created_by_username`, `project_name`, `started_at`/`completed_at` in responses, run/cost
+aggregates remain `null`/default.

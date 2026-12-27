@@ -72,8 +72,16 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   `?prefer_filename_for_name=`), `GET/PATCH/DELETE /api/v1/archives/{id}` (`?purge_stats=true`),
   `POST /{id}/favorite`, `GET /{id}/download` (`?inline=`), `GET /{id}/thumbnail` (media token
   `?token=` or header ownership, ETag); gates `archives:read|update|delete|create_*` with
-  own/all ownership (API keys: `can_read_status` / `can_manage_archives`); files in
-  `.sim/archives/`.
+  own/all ownership (API keys: `can_read_status` / `can_manage_archives`), delete queue guard
+  (`409` while related queue items print) + queue cascade; files in `.sim/archives/`.
+- **Archive tags + admin purge** (Phase 2c, details [ARCHIVES.md](ARCHIVES.md)): `GET
+  /api/v1/archives/tags` (CSV tag counts scoped by ownership), `PUT/DELETE
+  /api/v1/archives/tags/{tag_name}` (rename/remove token across active archives, URL-decoded
+  path, `archives:update_all`), `GET /api/v1/archives/purge/preview` + `POST
+  /api/v1/archives/purge` (last activity cutoff, favourites kept, printing queue rows skip,
+  soft vs `purge_stats=true` hard delete), `GET/PUT /api/v1/archives/purge/settings`
+  (`archive_auto_purge_*` keys, admin-only `archives:purge`); host disk usage reported by
+  library stats.
 - **Print queue** (Phase 2c, details [QUEUE.md](QUEUE.md)): `GET/POST /api/v1/queue` (filters
   `printer_id` incl. `-1`, `target_model`, `status`), `GET/PATCH/DELETE /api/v1/queue/{id}`,
   `POST /{id}/cancel`, `POST /queue/reorder`; create from archives with `quantity`,
@@ -262,6 +270,11 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   move validation + folder checks + skipped reasons + root moves, bulk-delete files to trash
   and folder cascades with direct-active counting and queue cleanup, read_own folder
   visibility/stats, ownership + API-key gates and SD-missing paths
+- `tests/test_simulator_archives_tags_purge.py` - archive tag counts/ordering, URL-encoded
+  rename/dedupe/delete across active archives, read_own scoping + update_all permission, delete
+  queue 409 guard + cascade, purge preview/execute (last activity, favourites, soft-deleted
+  inclusion in stats mode, printing skip, idempotency), purge settings persistence/defaults/
+  validation, API-key scopes and SD-missing paths
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,

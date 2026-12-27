@@ -483,16 +483,11 @@ class QueueTestCase(unittest.TestCase):
         self.assertEqual(self.req("PATCH", f"/api/v1/queue/{other['id']}", payload={"label": "x"})[:2],
                          (400, {"detail": "Can only update pending items"}))
 
-        # Soft-deleted archive: queue row stays, archive fields suppressed.
+        # Soft-deleting an archive cascades to its related queue rows (#1734).
         self.assertEqual(self.req("DELETE", f"/api/v1/archives/{arch_x1c['id']}")[0], 200)
-        status, orphan = self.req("GET", f"/api/v1/queue/{q1['id']}")
-        self.assertEqual(status, 200)
-        self.assertEqual((orphan["archive_deleted"], orphan["archive_name"], orphan["archive_thumbnail"],
-                          orphan["print_time_seconds"], orphan["filament_used_grams"], orphan["filament_type"],
-                          orphan["sliced_for_model"]), (True, None, None, None, None, None, None))
-        self.assertEqual((orphan["printer_name"], orphan["filament_color"]), ("X1C Werkstatt", None))
-        # Deleting the archive for a soft-deleted-archive queue item is not possible; creating
-        # from it fails with 404.
+        self.assertEqual(self.req("GET", f"/api/v1/queue/{q1['id']}")[:2],
+                         (404, {"detail": "Queue item not found"}))
+        # Creating from the soft-deleted archive fails with 404.
         self.assertEqual(self.create({"archive_id": arch_x1c["id"], "printer_id": x1c["id"]})[:2],
                          (404, {"detail": "Archive not found"}))
         # Hard-deleting an archive cascades to its queue rows.

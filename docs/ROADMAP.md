@@ -136,7 +136,17 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `archives:read|update|delete_all|own` (invisible rows 404), files in `archives/`, schema
       v10 added (`print_archives`, schema is now v11 / 25 tables), simulator + preview archive
       count + `tests/test_simulator_archives.py`; plates/plate thumbnails/bulk/merge/search/
-      stats/tags endpoints and `archive_created`/`archive_updated` WS events deferred.
+      stats and `archive_created`/`archive_updated` WS events deferred.
+- [x] **Phase 2c: archive tags + admin purge + delete queue guard**
+      (`/api/v1/archives/tags*`, `/api/v1/archives/purge*`, `docs/ARCHIVES.md`): CSV tag counts
+      scoped by ownership, token rename/delete across active archives (trimmed, deduped,
+      URL-decoded path, `archives:update_all`), purge preview/execute by last activity
+      `COALESCE(completed_at, started_at, created_at)` with favourites kept, printing queue
+      items skipped, soft vs `purge_stats=true` hard delete and queue rows cascaded; single
+      delete now 409s while related queue items print and removes related queue rows on both
+      paths; admin-only `archives:purge` settings persisted under `archive_auto_purge_*` (no
+      sweeper loop on the P4); simulator + `tests/test_simulator_archives_tags_purge.py`;
+      archive stats/plates/merge/search deferred.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

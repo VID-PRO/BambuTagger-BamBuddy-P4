@@ -23,6 +23,21 @@ cJSON *bam_archives_update_json(int64_t archive_id, const cJSON *body, int *stat
 cJSON *bam_archives_delete_json(int64_t archive_id, bool purge_stats, int *status);
 cJSON *bam_archives_favorite_json(int64_t archive_id, int *status);
 
+// Archive tags (CSV `print_archives.tags`). List returns [{name, count}] sorted
+// by count desc then lower(name); owner_filter 0 = all active archives, > 0 =
+// rows created by that user, < 0 = none (own-only caller without a user id).
+cJSON *bam_archives_tags_list_json(int64_t owner_filter, int *status);
+cJSON *bam_archives_tags_rename_json(const char *old_tag, const char *new_name, int *status);
+cJSON *bam_archives_tags_delete_json(const char *tag_name, int *status);
+
+// Archive auto-purge (#1008 follow-up). Preview/execute use last activity
+// COALESCE(completed_at, started_at, created_at) < now - days, skip favourites
+// and printing queue items; settings persist in `settings` (admin archives:purge).
+cJSON *bam_archives_purge_preview_json(int older_than_days, bool purge_stats, int *status);
+cJSON *bam_archives_purge_execute_json(const cJSON *body, int *status);
+cJSON *bam_archives_purge_settings_get_json(int *status);
+cJSON *bam_archives_purge_settings_put_json(const cJSON *body, int *status);
+
 #ifdef __cplusplus
 }
 #endif
