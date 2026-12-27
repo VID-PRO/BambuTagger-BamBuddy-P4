@@ -12261,6 +12261,35 @@ class Handler(BaseHTTPRequestHandler):
                     "variable_layer_height": req["variable_layer_height"],
                 })
                 return True
+            if len(segs) == 4 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source-dl":
+                archive_id = int(segs[0])
+                if not verify_slicer_download_token(unquote(segs[2]), "source", archive_id, single_use=False):
+                    self._error(403, "Invalid or expired download token")
+                    return True
+                con = db_connect()
+                try:
+                    srow = con.execute("SELECT source_3mf_path FROM print_archives WHERE id = ?",
+                                       (archive_id,)).fetchone()
+                finally:
+                    con.close()
+                if srow is None:
+                    self._error(404, "Archive not found")
+                    return True
+                rel = srow["source_3mf_path"]
+                if not rel:
+                    self._error(404, "No source 3MF attached to this archive")
+                    return True
+                spath = SIM_DATA / rel
+                if not spath.is_file():
+                    self._error(404, "Source 3MF file not found on disk")
+                    return True
+                disp = unquote(segs[3])
+                if not disp.endswith(".3mf"):
+                    disp += ".3mf"
+                safe = "".join(ch for ch in disp if ord(ch) >= 0x20 and ord(ch) != 0x7F and ch not in '"\\')
+                send_binary(spath.read_bytes(), "application/vnd.ms-package.3dmanufacturing-3dmodel+xml", {
+                    "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
+                return True
             if len(segs) in (2, 3) and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source":
                 archive_id = int(segs[0])
                 access = ownership("archives:read_all", "archives:read_own")
@@ -12605,6 +12634,106 @@ class Handler(BaseHTTPRequestHandler):
                 if payload is None:
                     return True
                 self._result(*archive_purge_execute(payload))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source-slicer-token":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                con = db_connect()
+                try:
+                    srow = con.execute("SELECT source_3mf_path FROM print_archives WHERE id = ?",
+                                       (archive_id,)).fetchone()
+                finally:
+                    con.close()
+                if srow is None or not srow["source_3mf_path"]:
+                    self._error(404, "No source 3MF attached to this archive")
+                    return True
+                self._result(200, {"token": create_slicer_download_token("source", archive_id)})
+                return True
+            if segs == ["upload-source"]:
+                res = self._authorize(("archives:update_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                if length > _ARCHIVE_MAX_UPLOAD:
+                    self._error(413, "File too large")
+                    return True
+                raw = self.rfile.read(length)
+                upload = None
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " + self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                        b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                    if message.is_multipart():
+                        for part in message.get_payload():
+                            if part.get_param("name", header="content-disposition") == "file":
+                                upload = (part.get_filename(), part.get_payload(decode=True))
+                                break
+                except Exception:
+                    upload = None
+                if upload is None or upload[0] is None or upload[1] is None:
+                    self._error(400, "Invalid request body")
+                    return True
+                safe = str(upload[0]).replace("\\", "/").rsplit("/", 1)[-1]
+                if not safe or not safe.endswith(".3mf"):
+                    self._error(400, "File must be a .3mf file")
+                    return True
+                if len(upload[1]) < 4 or upload[1][:4] != b"PK\x03\x04":
+                    self._error(400, _LIB_INVALID_ZIP)
+                    return True
+                want = params.get("print_name") or ""
+                if not want:
+                    want = safe.rsplit(".3mf", 1)[0]
+                    if want.endswith("_source"):
+                        want = want[:-7]
+                con = db_connect()
+                try:
+                    match = None
+                    for sql, args in (
+                        ("SELECT id, print_name, filename, file_path, source_3mf_path FROM print_archives "
+                         "WHERE deleted_at IS NULL AND print_name = ? ORDER BY created_at DESC LIMIT 1", (want,)),
+                        ("SELECT id, print_name, filename, file_path, source_3mf_path FROM print_archives "
+                         "WHERE deleted_at IS NULL AND filename LIKE ? || '%' ORDER BY created_at DESC LIMIT 1",
+                         (want,)),
+                        ("SELECT id, print_name, filename, file_path, source_3mf_path FROM print_archives "
+                         "WHERE deleted_at IS NULL AND print_name LIKE '%' || ? || '%' "
+                         "ORDER BY created_at DESC LIMIT 1", (want,)),
+                    ):
+                        match = con.execute(sql, args).fetchone()
+                        if match is not None:
+                            break
+                    if match is None:
+                        self._error(404, f"No archive found matching '{want}'")
+                        return True
+                    archive_id = int(match["id"])
+                    base_dir = os.path.dirname(match["file_path"] or "archives/x").replace("\\", "/")
+                    rel = (base_dir + "/source" if base_dir else "archive/no_source/" + str(archive_id)) + "/" + safe
+                    target = SIM_DATA / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    old_rel = match["source_3mf_path"]
+                    if old_rel:
+                        old_path = SIM_DATA / old_rel
+                        if old_path.is_file():
+                            old_path.unlink()
+                    target.write_bytes(upload[1])
+                    con.execute("UPDATE print_archives SET source_3mf_path = ? WHERE id = ?", (rel, archive_id))
+                    con.commit()
+                    archive_name = match["print_name"] or match["filename"]
+                finally:
+                    con.close()
+                self._result(200, {"status": "uploaded", "archive_id": archive_id, "archive_name": archive_name,
+                                   "source_3mf_path": rel, "filename": safe})
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source":
                 archive_id = int(segs[0])

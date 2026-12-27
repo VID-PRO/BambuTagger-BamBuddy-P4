@@ -263,6 +263,13 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `source/` storage replacing old files, plain/named downloads with stored/URL filename
       dispositions, delete/clear, capabilities source precedence/fallback; simulator +
       `tests/test_simulator_archive_source.py`.
+- [x] **Phase 2c: source slicer tokens + upload-source-by-name**
+      (`POST /archives/{id}/source-slicer-token`, `GET /archives/{id}/source-dl/{token}/{filename}`,
+      `POST /archives/upload-source`, `docs/ARCHIVES.md`): `source`-bound short-lived tokens
+      and token-authenticated source downloads, name matching (exact/prefix/substring,
+      `_source` derivation, newest active archive, `.3mf`/ZIP validation) with
+      `archives:update_all`/API-key scope; simulator +
+      `tests/test_simulator_archive_source_tokens.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

@@ -322,6 +322,11 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   unknown ids, non-pending/ownership skips, printer rebind/mismatch/same-printer/null-printer
   resolution clearing, message composition, review-gate and clears_plate pre-check permissions,
   own-only/update-all/API-key gates and SD-missing paths
+- `tests/test_simulator_archive_source_tokens.py` - source slicer tokens (mint errors,
+  download filename/suffix/content, resource/archive binding, missing disk/deleted archive),
+  upload-source by name (exact, `_source` suffix, URL-encoded query, filename prefix and
+  case-insensitive print-name substring fallbacks, newest ordering, deleted skip, validation)
+  and permissions/API-key scopes
 - `tests/test_simulator_archive_source.py` - source 3MF upload validation/replacement/path
   sanitizing, plain and named source downloads (bytes, content type, dispositions), source
   delete/clear/missing disk, capabilities source precedence/fallback, update/delete/read

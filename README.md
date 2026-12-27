@@ -429,6 +429,13 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   files, stored-basename/URL-name downloads with 3MF content type, delete clearing
   `source_3mf_path`, capabilities source preference/fallback; simulator +
   `tests/test_simulator_archive_source.py`
+- [x] Source slicer tokens + upload-source (`POST /archives/{id}/source-slicer-token`,
+  `GET /archives/{id}/source-dl/{token}/{filename}`, `POST /archives/upload-source`; schema
+  stays v15 / 30 tables): `source:<id>` reusable 300 s token download route with URL filename
+  `.3mf` suffix and missing-disk/archive errors, upload-source matching newest active archive
+  by exact `print_name`, filename prefix, then case-insensitive `print_name` substring with
+  `_source` derivation and `.3mf`/ZIP validation, `archives:update_all`/`can_manage_archives`
+  gates; simulator + `tests/test_simulator_archive_source_tokens.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

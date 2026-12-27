@@ -70,5 +70,10 @@ bool bam_archives_read_source_file(int64_t archive_id, std::string *bytes, std::
 cJSON *bam_archives_upload_source_json(int64_t archive_id, const uint8_t *data, size_t len, const char *filename,
                                        int *status);
 cJSON *bam_archives_delete_source_json(int64_t archive_id, int *status);
+// POST /archives/upload-source?print_name=...: upload a source 3MF and attach it
+// to the newest active archive matching the name (exact print_name, filename
+// prefix, then print_name substring, case-insensitive).
+cJSON *bam_archives_upload_source_by_name_json(const uint8_t *data, size_t len, const char *filename,
+                                               const char *print_name, int *status);
 }
 #endif

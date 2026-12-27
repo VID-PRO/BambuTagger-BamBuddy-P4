@@ -1594,3 +1594,58 @@ cJSON *bam_archives_delete_source_json(int64_t archive_id, int *status) {
   if (status != nullptr) *status = 200;
   return o;
 }
+
+cJSON *bam_archives_upload_source_by_name_json(const uint8_t *data, size_t len, const char *filename,
+                                               const char *print_name, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, "Archive storage not ready", status);
+  const std::string safe = source_basename(filename != nullptr ? filename : "");
+  if (safe.empty() || safe.size() < 4 || safe.compare(safe.size() - 4, 4, ".3mf") != 0) {
+    return status_error(400, "File must be a .3mf file", status);
+  }
+  std::string want = print_name != nullptr ? std::string(print_name) : std::string();
+  if (want.empty()) {
+    const size_t p = safe.rfind(".3mf");
+    want = p == std::string::npos ? safe : safe.substr(0, p);
+    if (want.size() >= 7 && want.compare(want.size() - 7, 7, "_source") == 0) want.resize(want.size() - 7);
+  }
+  int64_t found_id = 0;
+  std::string archive_name;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+    auto try_match = [&](const char *sql, bool prefix_after, bool surround) {
+      if (found_id != 0) return;
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return;
+      sqlite3_bind_text(st, 1, want.c_str(), -1, SQLITE_TRANSIENT);
+      if (prefix_after) sqlite3_bind_text(st, 2, want.c_str(), -1, SQLITE_TRANSIENT);
+      if (surround) sqlite3_bind_text(st, 2, want.c_str(), -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(st) == SQLITE_ROW) {
+        found_id = sqlite3_column_int64(st, 0);
+        const unsigned char *pn = sqlite3_column_text(st, 1);
+        const unsigned char *fn = sqlite3_column_text(st, 2);
+        const std::string pns = pn != nullptr ? reinterpret_cast<const char *>(pn) : "";
+        const std::string fns = fn != nullptr ? reinterpret_cast<const char *>(fn) : "";
+        archive_name = !pns.empty() ? pns : fns;
+      }
+      sqlite3_finalize(st);
+    };
+    try_match("SELECT id, print_name, filename FROM print_archives WHERE deleted_at IS NULL AND print_name = ?1 "
+              "ORDER BY created_at DESC LIMIT 1;", false, false);
+    try_match("SELECT id, print_name, filename FROM print_archives WHERE deleted_at IS NULL AND "
+              "filename LIKE ?1 || '%' ORDER BY created_at DESC LIMIT 1;", true, false);
+    try_match("SELECT id, print_name, filename FROM print_archives WHERE deleted_at IS NULL AND "
+              "print_name LIKE '%' || ?1 || '%' ORDER BY created_at DESC LIMIT 1;", false, true);
+  }
+  if (found_id == 0) {
+    const std::string detail = "No archive found matching '" + want + "'";
+    return status_error(404, detail.c_str(), status);
+  }
+  cJSON *resp = bam_archives_upload_source_json(found_id, data, len, filename, status);
+  if (resp == nullptr || status == nullptr || *status != 200) return resp;
+  cJSON_AddNumberToObject(resp, "archive_id", static_cast<double>(found_id));
+  cJSON_AddStringToObject(resp, "archive_name", archive_name.c_str());
+  return resp;
+}
