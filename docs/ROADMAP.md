@@ -248,6 +248,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       name+hash similar duplicates, similar comparison by print name/hash/filament type with
       scores, ordering, limits/dedupe, visibility scoping; simulator +
       `tests/test_simulator_archive_similar.py`.
+- [x] **Phase 2c: archive capabilities** (`GET /api/v1/archives/{id}/capabilities`,
+      `docs/ARCHIVES.md`): mesh/gcode member detection, slice-info filament and mixed-slot color
+      extraction with project-settings fallback, project-settings build volume (256 defaults),
+      invalid ZIP/missing file and visibility/read-scope paths; simulator +
+      `tests/test_simulator_archive_capabilities.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

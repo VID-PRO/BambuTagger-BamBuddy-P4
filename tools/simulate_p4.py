@@ -6729,6 +6729,76 @@ def archive_similar(archive_id: int, owner_user_id: int, limit: int) -> tuple[in
         con.close()
 
 
+def _archive_capabilities(content: bytes) -> dict:
+    result: dict = {"valid_zip": False, "has_model": False, "has_gcode": False,
+                    "build_volume": {"x": 256, "y": 256, "z": 256}, "filament_colors": []}
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content))
+    except Exception:
+        return result
+    result["valid_zip"] = True
+    try:
+        names = zf.namelist()
+        for n in names:
+            if not n.endswith(".model"):
+                continue
+            try:
+                txt = zf.read(n).decode("utf-8")
+            except Exception:
+                continue
+            if "<vertex" in txt or "<mesh" in txt:
+                result["has_model"] = True
+                break
+        result["has_gcode"] = any(n.endswith(".gcode") for n in names)
+        project = _read_project_settings(zf)
+        bv = _extract_build_volume(project)
+        if bv is not None:
+            result["build_volume"] = bv
+        slice_colors: list[str] = []
+        if "Metadata/slice_info.config" in names:
+            try:
+                root = ET.fromstring(zf.read("Metadata/slice_info.config").decode("utf-8"))
+            except Exception:
+                root = None
+            if root is not None:
+                by_tool: dict[int, str] = {}
+                for fe in root.findall(".//filament"):
+                    fid, color = fe.get("id"), fe.get("color")
+                    try:
+                        grams = float(fe.get("used_g", "0"))
+                    except (ValueError, TypeError):
+                        grams = 0.0
+                    if fid is not None and color:
+                        try:
+                            tool = int(fid) - 1
+                            if tool >= 0 and grams > 0:
+                                by_tool[tool] = color
+                        except ValueError:
+                            pass
+                for mf in root.findall(".//mixed_filament"):
+                    try:
+                        slot = int(mf.get("id", ""))
+                    except ValueError:
+                        continue
+                    mix_color = mf.get("color")
+                    if slot >= 1 and mix_color:
+                        by_tool.setdefault(slot - 1, mix_color)
+                if by_tool:
+                    slice_colors = [by_tool.get(i, "#00AE42") for i in range(max(by_tool) + 1)]
+        if slice_colors:
+            result["filament_colors"] = slice_colors
+        elif isinstance(project, dict):
+            raw_colors = project.get("filament_colour", [])
+            if isinstance(raw_colors, list):
+                result["filament_colors"] = [c for c in raw_colors if isinstance(c, str) and c]
+        return result
+    finally:
+        try:
+            zf.close()
+        except Exception:
+            pass
+
+
 def create_slicer_download_token(resource_type: str, resource_id: int) -> str:
     """Short-lived (5 min) resource-bound download token (upstream
     create_slicer_download_token; auth_ephemeral_tokens nonce=<type>:<id>)."""
@@ -12153,6 +12223,29 @@ class Handler(BaseHTTPRequestHandler):
                     "mixed_filaments": req["mixed_filaments"],
                     "variable_layer_height": req["variable_layer_height"],
                 })
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "capabilities":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                status, res = archives_read_file(archive_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found")
+                    return True
+                caps = _archive_capabilities(res["bytes"])
+                if not caps["valid_zip"]:
+                    self._error(400, "Invalid 3MF file")
+                    return True
+                self._result(200, {"has_model": caps["has_model"], "has_gcode": caps["has_gcode"],
+                                   "has_source": False, "build_volume": caps["build_volume"],
+                                   "filament_colors": caps["filament_colors"]})
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] in ("duplicates", "similar"):
                 archive_id = int(segs[0])

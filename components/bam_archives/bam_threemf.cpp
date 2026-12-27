@@ -1797,4 +1797,101 @@ FilamentRequirementsResult extract_filament_requirements(const uint8_t *data, si
 }
 
 
+
+ArchiveCapabilities extract_capabilities(const uint8_t *data, size_t len) {
+  ArchiveCapabilities out;
+  if (data == nullptr || len < 22) return out;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return out;
+  out.valid_zip = true;
+  cJSON *project = parse_project_settings(index);
+  // Mesh detection: any *.model member with <mesh or <vertex.
+  for (const auto &e : index.entries) {
+    if (!ends_with_str(e.first, ".model")) continue;
+    std::vector<uint8_t> bytes;
+    if (!extract_entry(index, e.second, kMaxEntrySize, bytes)) continue;
+    const std::string xml = text_of(bytes);
+    if (xml.find("<vertex") != std::string::npos || xml.find("<mesh") != std::string::npos) {
+      out.has_model = true;
+      break;
+    }
+  }
+  for (const auto &e : index.entries) {
+    if (ends_with_str(e.first, ".gcode")) {
+      out.has_gcode = true;
+      break;
+    }
+  }
+  if (project != nullptr) {
+    double x = 0.0, y = 0.0, z = 0.0;
+    if (compute_build_volume(project, &x, &y, &z)) {
+      out.build_volume_x = x;
+      out.build_volume_y = y;
+      out.build_volume_z = z;
+    }
+  }
+  // Sliced filament tool colors.
+  std::vector<std::string> slice_colors;
+  if (const ZipEntry *se = index.find("Metadata/slice_info.config")) {
+    std::vector<uint8_t> bytes;
+    if (extract_entry(index, *se, kMaxEntrySize, bytes)) {
+      const std::string xml = text_of(bytes);
+      if (xml_well_formed(xml)) {
+        std::map<int, std::string> by_tool;
+        size_t f = 0;
+        while ((f = find_xml_tag(xml, "<filament", f, xml.size())) != std::string::npos) {
+          const size_t fe = xml.find('>', f);
+          if (fe == std::string::npos) break;
+          const std::string fid = xml_unescape(xml_attr(xml, f, fe, "id"));
+          const std::string color = xml_unescape(xml_attr(xml, f, fe, "color"));
+          double grams = 0.0;
+          if (!parse_py_float(xml_attr(xml, f, fe, "used_g"), &grams)) grams = 0.0;
+          if (!fid.empty() && !color.empty()) {
+            int64_t id = 0;
+            if (parse_py_int(fid, &id) && id - 1 >= 0 && grams > 0.0) {
+              by_tool[static_cast<int>(id - 1)] = color;
+            }
+          }
+          f = fe + 1;
+        }
+        size_t m = 0;
+        while ((m = find_xml_tag(xml, "<mixed_filament", m, xml.size())) != std::string::npos) {
+          const size_t me = xml.find('>', m);
+          if (me == std::string::npos) break;
+          const std::string sid = xml_unescape(xml_attr(xml, m, me, "id"));
+          const std::string color = xml_unescape(xml_attr(xml, m, me, "color"));
+          int64_t slot = 0;
+          if (parse_py_int(sid, &slot) && slot >= 1 && !color.empty()) {
+            if (by_tool.find(static_cast<int>(slot - 1)) == by_tool.end()) by_tool[static_cast<int>(slot - 1)] = color;
+          }
+          m = me + 1;
+        }
+        if (!by_tool.empty()) {
+          const int max_tool = by_tool.rbegin()->first;
+          for (int i = 0; i <= max_tool; i++) {
+            auto it = by_tool.find(i);
+            slice_colors.push_back(it != by_tool.end() ? it->second : std::string("#00AE42"));
+          }
+        }
+      }
+    }
+  }
+  if (!slice_colors.empty()) {
+    out.filament_colors = slice_colors;
+  } else if (project != nullptr) {
+    const cJSON *arr = cJSON_GetObjectItemCaseSensitive(project, "filament_colour");
+    if (cJSON_IsArray(arr)) {
+      const cJSON *it = nullptr;
+      cJSON_ArrayForEach(it, arr) {
+        if (cJSON_IsString(it) && it->valuestring != nullptr && it->valuestring[0] != '\0') {
+          out.filament_colors.push_back(it->valuestring);
+        }
+      }
+    }
+  }
+  cJSON_Delete(project);
+  return out;
+}
+
+
 }  // namespace bamthreemf

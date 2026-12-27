@@ -412,6 +412,12 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   list ranked by same print name (100) / same content hash (95) / same filament type (50)
   deduplicated and limited (`limit` validation), own-only creator filtering for read_own,
   soft-deleted exclusion; simulator + `tests/test_simulator_archive_similar.py`
+- [x] Archive capabilities (`GET /api/v1/archives/{id}/capabilities`; schema stays v15 / 30
+  tables): `has_model` (`*.model` with `<mesh`/`<vertex`), `has_gcode` (`*.gcode` member),
+  `has_source` false, `build_volume` from project settings with 256 defaults, `filament_colors`
+  from used `slice_info.config` filaments/mixed slots (`#00AE42` gaps) or project settings
+  `filament_colour`, invalid ZIP 400/missing file 404/visibility scopes; simulator +
+  `tests/test_simulator_archive_capabilities.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

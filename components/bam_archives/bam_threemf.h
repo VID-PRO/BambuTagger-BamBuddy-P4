@@ -134,6 +134,20 @@ PlatesResult extract_plates(const uint8_t *data, size_t len);
 // Reads `Metadata/plate_<plate_index>.png` verbatim (2 MiB cap).
 bool extract_plate_thumbnail(const uint8_t *data, size_t len, int64_t plate_index, std::vector<uint8_t> *out);
 
+// GET /archives/{id}/capabilities: mesh presence in any *.model member
+// (contains <mesh or <vertex), any *.gcode member, project-settings build
+// volume (default 256 each side) and filament colors (used slice_info
+// filaments by tool id with #00AE42 gaps and mixed-slot defaults, else
+// project_settings filament_colour list).
+struct ArchiveCapabilities {
+  bool valid_zip = false;
+  bool has_model = false;
+  bool has_gcode = false;
+  double build_volume_x = 256.0, build_volume_y = 256.0, build_volume_z = 256.0;
+  std::vector<std::string> filament_colors;
+};
+ArchiveCapabilities extract_capabilities(const uint8_t *data, size_t len);
+
 // One filament-requirements row. Slice-info rows carry `tray_info_idx`
 // (`has_tray_info_idx`); project_settings fallback rows omit that key and use
 // zero usage. `used_in_plate` is true for consumed slots, false for unused

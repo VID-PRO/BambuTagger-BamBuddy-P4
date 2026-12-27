@@ -322,6 +322,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   unknown ids, non-pending/ownership skips, printer rebind/mismatch/same-printer/null-printer
   resolution clearing, message composition, review-gate and clears_plate pre-check permissions,
   own-only/update-all/API-key gates and SD-missing paths
+- `tests/test_simulator_archive_capabilities.py` - archive capabilities mesh/gcode detection,
+  slice filament/mixed color extraction (used_g filter, tool overwrite, #00AE42 gaps), project
+  color fallback, build volume default/custom, malformed config/XML, invalid ZIP/missing disk,
+  visibility/API-key scopes and SD-missing paths
 - `tests/test_simulator_archive_similar.py` - archive duplicates (exact hash ordering, name+hash
   similar, soft-deleted exclusion, empty reference) and similar (name/hash/filament score order,
   dedupe, limits including 0/negative/invalid, metadata shapes), visibility scoping for
