@@ -14,9 +14,10 @@ without a flashed ESP32-P4-NANO-WIFI6-DB, a host simulator is included in `tools
 ## Start
 
 ```powershell
+python scripts/build_spa.py          # once per upstream frontend change (npm ci && npm run build)
 python tools/simulate_p4.py
-# -> http://127.0.0.1:8080            fresh install (requires_setup: true)
-# -> http://127.0.0.1:8080/?demo=1    auto-login preview with admin / Admin123! (after setup)
+# -> http://127.0.0.1:8080            upstream Bambuddy SPA (admin / Admin123! in demo state)
+# -> http://127.0.0.1:8080/__preview__?demo=1  built-in status preview with demo auto-login
 ```
 
 Options:
@@ -28,6 +29,45 @@ Options:
 | `--ip` | `192.168.88.220` | Simulated Ethernet IPv4 reported by `/api/health` |
 | `--no-sd` | off | Simulate an unmounted/missing microSD card (safe-mode display, API routes answer 503) |
 | `--reset-sim-db` | off | Delete `.sim/bambuddy.db` before start (fresh install, `requires_setup: true`) |
+| `--spa-dir` | auto | Directory holding a built upstream SPA (default: `.upstream/bambuddy/static` when `index.html` exists); missing directory falls back to the built-in preview |
+| `--no-spa` | off | Force the built-in status preview at `/` instead of the upstream SPA |
+
+## Upstream Bambuddy SPA (host build)
+
+The real Bambuddy React SPA (React 19 + Vite) is built host-side and served by the simulator
+when present:
+
+```powershell
+python scripts/build_spa.py                # sparse-checkout frontend, npm ci, npm run build
+python scripts/build_spa.py --skip-install # rebuild only (node_modules already installed)
+node scripts/spa_smoke.mjs --base http://127.0.0.1:8080  # headless Chrome route smoke test
+python scripts/conformance_report.py --markdown docs/upstream/CONFORMANCE.md
+```
+
+- `scripts/apply_spa_branding.py` runs before every build: copies `Logo/klein.png` and
+  `Logo/bambutagger.png` into the SPA (`/img/bambutagger_logo.png` / `/img/bambutagger_mark.png`),
+  places the BambuTagger logo with a `Powered by` label below the Bambuddy logo in the sidebar
+  and on the login/setup pages, and points both sidebar-footer GitHub links to
+  `https://github.com/VID-PRO/BambuTagger-BamBuddy-P4`.
+- The upstream Vite config writes the bundle to `.upstream/bambuddy/static` (`outDir: '../static'`);
+  Node >= 22.12 is required (checked by the frontend `engines` field). `.upstream/` stays
+  git-ignored.
+- With `.upstream/bambuddy/static/index.html` present, `GET /` and deep client routes
+  (`/printers`, `/queue`, `/projects/12`, ...) serve the SPA with history fallback; hashed
+  assets are served with their MIME types and `Cache-Control: public, max-age=300` (index and
+  service-worker files use `no-store`). Requests are resolved inside the SPA directory only.
+  Missing assets and traversal attempts answer `404`.
+- `GET /__preview__` always serves the built-in status preview (`tools/sim_web/index.html`,
+  `?demo=1` fills in the demo admin). `--no-spa` disables the SPA and serves the preview at `/`;
+  `--spa-dir <dir>` points at another built SPA directory.
+- The SPA login works against the simulator's API subset (`admin / Admin123!` in the demo state)
+  and sidebars/cards for ported views such as printers, archives, queue, library, projects,
+  maintenance and settings load from the simulated API. Pages that call unported upstream
+  features (live MQTT telemetry, slicer jobs, cloud integrations, ...) show their normal empty/
+  error states.
+- For the ESP32-P4 copy the contents of `.upstream/bambuddy/static/` to
+  `/sdcard/bambuddy/static/`; the firmware serves that tree with SPA history fallback and keeps
+  its built-in placeholder when `index.html` is absent.
 
 The simulator uses only the Python standard library (`http.server`, `sqlite3`, `hashlib`,
 `hmac`, `struct`); no packages to install. It mirrors the firmware contract:
@@ -182,11 +222,14 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
     /api/v1/printer-locations/delete`, `POST /api/v1/printer-locations/assign`; union of rows
     and `printers.location` in natural order, gates `printers:read` / `printers:update`; group
     grants (`group_locations`) make grant-changing writes admin-only.
-- `GET /` — Web-UI preview (`tools/sim_web/index.html`) with the BambuTagger logo from `Logo/`,
-  live `/api/health` and `/api/v1/auth/status` data, SQLite status, SD layout preview, raw API
-  response, the login form and (after login or with `?demo=1`) the admin card (users, groups,
-  API keys, "API-Key erstellen") and the Phase-2 card (printers, storage locations, spools,
-  filament catalog, AMS assignments and printer locations).
+- `GET /` — built upstream Bambuddy SPA when `.upstream/bambuddy/static` (or `--spa-dir`)
+  exists, with SPA history fallback for extensionless client routes. Otherwise (or with
+  `--no-spa`) the built-in status preview (`tools/sim_web/index.html`) is served there and
+  always at `/__preview__`: BambuTagger logo from `Logo/`, live `/api/health` and
+  `/api/v1/auth/status` data, SQLite status, SD layout preview, raw API response, login form
+  and (after login or with `?demo=1`) the admin card (users, groups, API keys) and the Phase-2
+  card (printers, storage locations, spools, filament catalog, AMS assignments and printer
+  locations).
 
 The simulator DB (`.sim/bambuddy.db`) uses the same schema v25 as the firmware (42 tables), the
 seeded system groups (`components/bam_auth/default_groups.json`), the permission catalog and
@@ -320,6 +363,18 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
   per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
   cloning + candidate-file read gates, library-read ownership
+- `tests/test_simulator_spa.py` - built upstream SPA serving: index/assets MIME and cache
+  headers, history fallback for deep routes, HEAD, missing assets and traversal rejection,
+  `/__preview__` and `--no-spa` fallback
+- `tests/test_simulator_spa_api_compat.py` - SPA compatibility endpoints (advanced-auth/LDAP/
+  OIDC defaults, printer status/subresources/camera stream token, scope gates, archive list
+  limit 10000)
+- `tests/test_simulator_spa_smoke.py` - headless-Chrome smoke test of all 17 main SPA routes
+  via `scripts/spa_smoke.mjs` (no API >= 400, no JS errors, non-empty render)
+- `tests/test_conformance_fixtures.py` - fixture conformance harness replaying
+  `tests/fixtures/conformance/api_fixtures.json` against a fresh simulator and validating
+  upstream route mappings with `scripts/conformance_report.py` (report:
+  `docs/upstream/CONFORMANCE.md`)
 - `tests/test_simulator_printer_scope_library.py` - library folder archive-link visibility
   (incl. run-visible archives) and add-to-queue printer/model scope
 - `tests/test_simulator_printer_scope_projects.py` - project scope: archive previews, project
@@ -518,23 +573,24 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 | Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v25) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
-| Phase-1d/2 preview page (`?demo=1` fills in the demo admin) | Later: upstream React SPA built with `npm run build` and served from `/sdcard/bambuddy/static` |
+| Upstream Bambuddy React SPA branded by `scripts/apply_spa_branding.py` and built by `scripts/build_spa.py` (`/` + history fallback; `--spa-dir`/`--no-spa`) | Copy `.upstream/bambuddy/static/*` to `/sdcard/bambuddy/static/` on the P4 (built-in placeholder otherwise) |
+| Built-in status preview (`/__preview__`, `?demo=1` fills in the demo admin) | Built-in placeholder page when the SPA is not installed |
 | SD layout list (demo data) | Data directories created on microSD at boot |
 | TOTP QR PNG (`qr_code_b64`) | `components/bam_auth/bam_qr.cpp` (pure C++ byte-mode ECC-M encoder) + ROM miniz PNG writer, base64; simulator has the identical encoder |
 | Printers without MQTT/FTPS connection test; assignment responses report `configured=false` / `printer_offline=true` | Phase 2c adds the MQTT/FTPS client and live slot configuration |
 
-The simulator intentionally does **not** fake the full Bambuddy REST API; it verifies the access
-path, health contract, storage/auth/2FA/admin/domain APIs and network presentation while the
-native port grows. Email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived
-camera-stream tokens, the media-serving routes (ws/media token minters and verification helpers
-exist), MQTT/FTPS live printer telemetry, 3MF archives, queue toasts and printer-scope event
-filtering are not implemented yet (see [AUTH.md](AUTH.md), [DOMAIN.md](DOMAIN.md) and
+The simulator intentionally does **not** fake every upstream route; it verifies all ported
+Phase-2 APIs while the native port grows. Pages of the real SPA that need unported host/hardware
+features (MQTT/FTPS live telemetry, slicer jobs, cloud integrations, notifications, ...) show
+their empty/error states. Email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived
+camera-stream tokens, server-side slicing/geometry previews, background sweepers and queue
+toasts are not implemented yet (see [AUTH.md](AUTH.md), [DOMAIN.md](DOMAIN.md) and
 [REALTIME.md](REALTIME.md)).
 
 ## Screenshots
 
-The images in `docs/screenshots/` were captured from this simulator (headless Chrome,
-1280 px viewport, `?demo=1` auto-login):
+The images in `docs/screenshots/` show the built-in status preview (`/__preview__?demo=1`),
+captured from this simulator (headless Chrome, 1280 px viewport):
 
 - `simulation-overview.png` — dashboard viewport (board, storage, network, auth card with 2FA
   endpoints) — 1280×1120
@@ -566,9 +622,9 @@ Regenerate after UI changes:
 #   The 2FA flow was exercised via HTTP and TOTP disabled again before the screenshots (demo
 #   auto-login uses password only).
 chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,1120 `
-  --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-overview.png 'http://127.0.0.1:8080/?demo=1'
+  --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-overview.png 'http://127.0.0.1:8080/__preview__?demo=1'
 chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,2775 `
-  --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-full.png 'http://127.0.0.1:8080/?demo=1'
+  --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-full.png 'http://127.0.0.1:8080/__preview__?demo=1'
 ```
 
 The HTTP smoke scripts used during verification live outside the repository (temporary helper

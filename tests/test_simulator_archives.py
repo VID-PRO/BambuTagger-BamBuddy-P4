@@ -338,7 +338,7 @@ class ArchivesTestCase(unittest.TestCase):
         self.assertEqual((status, [i["id"] for i in items]), (200, [d["id"]]))
         status, items, _ = self.req("GET", f"/api/v1/archives?printer_id={printer['id']}")
         self.assertEqual((status, [i["id"] for i in items]), (200, [d["id"]]))
-        for query in ("limit=0", "limit=501", "limit=x", "offset=-1", "printer_id=0", "printer_id=abc"):
+        for query in ("limit=0", "limit=10001", "limit=x", "offset=-1", "printer_id=0", "printer_id=abc"):
             status, body, _ = self.req("GET", f"/api/v1/archives?{query}")
             self.assertEqual((status, body), (422, {"detail": "Invalid request"}), query)
 

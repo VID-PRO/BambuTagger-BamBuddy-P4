@@ -232,6 +232,14 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       add-to-queue `printer_id` scope `404 Printer not found` and restricted-API-key model rule
       `400 A caller limited to certain printers...`; simulator +
       `tests/test_simulator_printer_scope_library.py`.
+- [x] **Host SPA build + simulator serving** (`scripts/build_spa.py`, `docs/SIMULATION.md`):
+      builds the pinned upstream React/Vite SPA into `.upstream/bambuddy/static` (sparse-checkout
+      `frontend/`, `npm ci`, `npm run build`, Safari-16 baseline check); the host simulator
+      auto-serves it at `/` and deep routes (assets MIME/cache, traversal-safe file resolution,
+      SPA history fallback, `--spa-dir`/`--no-spa`, built-in preview always at `/__preview__`);
+      `scripts/apply_spa_branding.py` adds the BambuTagger logo with `Powered by` below the
+      Bambuddy logo in sidebar/login/setup and points the sidebar GitHub links to
+      `VID-PRO/BambuTagger-BamBuddy-P4`; simulator + `tests/test_simulator_spa.py`.
 - [x] **Phase 2c: printer scope for projects** (upstream #1727, `docs/PROJECTS.md`):
       scoped archive previews (strict archive printer scope; stats stay unscoped), project
       archive lists (by-run visibility + scoped archive views), queue lists and file-progress

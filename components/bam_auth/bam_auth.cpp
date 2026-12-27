@@ -402,6 +402,43 @@ cJSON *bam_auth_status_json(void) {
   return obj;
 }
 
+cJSON *bam_auth_advanced_status_json(void) {
+  bool advanced = false;
+  bool smtp_configured = false;
+  bool local_login_enabled = true;
+  if (s_initialized) {
+    DbLock lock;
+    advanced = advanced_auth_enabled_locked();
+    std::string host;
+    if (setting_get_locked("smtp_host", host)) smtp_configured = !trim_copy(host).empty();
+    local_login_enabled = setting_bool_locked("local_login_enabled", true);
+  }
+  cJSON *obj = cJSON_CreateObject();
+  if (obj == nullptr) return nullptr;
+  cJSON_AddBoolToObject(obj, "advanced_auth_enabled", advanced);
+  cJSON_AddBoolToObject(obj, "smtp_configured", smtp_configured);
+  cJSON_AddBoolToObject(obj, "local_login_enabled", local_login_enabled);
+  cJSON_AddNullToObject(obj, "autologin_provider_id");
+  cJSON_AddBoolToObject(obj, "autologin_remember", false);
+  return obj;
+}
+
+cJSON *bam_auth_ldap_status_json(void) {
+  bool enabled = false;
+  bool configured = false;
+  if (s_initialized) {
+    DbLock lock;
+    enabled = setting_bool_locked("ldap_enabled", false);
+    std::string url;
+    if (setting_get_locked("ldap_server_url", url)) configured = !trim_copy(url).empty();
+  }
+  cJSON *obj = cJSON_CreateObject();
+  if (obj == nullptr) return nullptr;
+  cJSON_AddBoolToObject(obj, "ldap_enabled", enabled);
+  cJSON_AddBoolToObject(obj, "ldap_configured", configured);
+  return obj;
+}
+
 cJSON *bam_auth_setup_json(const cJSON *request, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return error_body(503, kStorageNotReadyDetail, status, nullptr, false);

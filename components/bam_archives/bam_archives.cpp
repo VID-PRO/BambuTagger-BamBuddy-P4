@@ -1072,7 +1072,7 @@ cJSON *bam_archives_list_json(bool has_printer_filter, int64_t printer_id, int64
                               int offset, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
-  if (limit < 1 || limit > 500 || offset < 0) return status_error(422, "Invalid request", status);
+  if (limit < 1 || limit > 10000 || offset < 0) return status_error(422, "Invalid request", status);
   const bool owner_filter = owner_user_id > 0;
   cJSON *arr = nullptr;
   {

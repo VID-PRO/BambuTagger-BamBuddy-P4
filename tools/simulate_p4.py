@@ -54,6 +54,36 @@ from urllib.parse import quote, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 SIM_WEB = ROOT / "tools" / "sim_web"
+DEFAULT_SPA_DIR = ROOT / ".upstream" / "bambuddy" / "static"
+_SPA_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".eot": "application/vnd.ms-fontobject",
+    ".wasm": "application/wasm",
+    ".txt": "text/plain; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
+    ".pdf": "application/pdf",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".zip": "application/zip",
+}
 SIM_DATA = ROOT / ".sim"
 DEFAULT_GROUPS_PATH = ROOT / "components" / "bam_auth" / "default_groups.json"
 PERMISSIONS_PATH = ROOT / "components" / "bam_auth" / "permissions.json"
@@ -1331,6 +1361,71 @@ def auth_status() -> dict:
         return {"auth_enabled": _is_auth_enabled(con), "requires_setup": not _is_setup_completed(con)}
     finally:
         con.close()
+
+
+def auth_advanced_status() -> dict:
+    """GET /auth/advanced-auth/status: local login, SMTP and SSO autologin flags."""
+    defaults = {
+        "advanced_auth_enabled": False,
+        "smtp_configured": False,
+        "local_login_enabled": True,
+        "autologin_provider_id": None,
+        "autologin_remember": False,
+    }
+    if not STATE.get("sd_mounted"):
+        return defaults
+    con = db_connect()
+    try:
+        return {
+            "advanced_auth_enabled": _setting_bool(con, "advanced_auth_enabled", False),
+            "smtp_configured": bool((_setting_get(con, "smtp_host") or "").strip()),
+            "local_login_enabled": _setting_bool(con, "local_login_enabled", True),
+            "autologin_provider_id": None,
+            "autologin_remember": False,
+        }
+    finally:
+        con.close()
+
+
+def auth_ldap_status() -> dict:
+    """GET /auth/ldap/status: LDAP enabled/configured flags without secrets."""
+    if not STATE.get("sd_mounted"):
+        return {"ldap_enabled": False, "ldap_configured": False}
+    con = db_connect()
+    try:
+        return {
+            "ldap_enabled": _setting_bool(con, "ldap_enabled", False),
+            "ldap_configured": bool((_setting_get(con, "ldap_server_url") or "").strip()),
+        }
+    finally:
+        con.close()
+
+
+def _printer_status_stub(printer_id: int, name: str) -> dict:
+    """PrinterStatus with MQTT-less defaults (no telemetry client on the P4)."""
+    return {
+        "id": printer_id, "name": name, "connected": False, "state": None,
+        "current_print": None, "subtask_name": None, "gcode_file": None,
+        "progress": None, "remaining_time": None, "layer_num": None, "total_layers": None,
+        "temperatures": None, "cover_url": None, "hms_errors": [], "ams": [],
+        "ams_exists": False, "vt_tray": [], "sdcard": False, "store_to_sdcard": False,
+        "timelapse": False, "ipcam": False, "wifi_signal": None, "wired_network": False,
+        "door_open": False, "nozzles": [], "nozzle_rack": [], "print_options": None,
+        "stg_cur": -1, "stg_cur_name": None, "stg": [], "airduct_mode": 0,
+        "speed_level": 2, "chamber_light": False, "active_extruder": 0,
+        "ams_mapping": [], "ams_extruder_map": {}, "fila_switch": None,
+        "ams_switch_inlet": {}, "extruder_slots": {}, "tray_now": 255,
+        "tray_change_log": [], "expected_tray": None, "previous_tray": None,
+        "ams_status_main": 0, "ams_status_sub": 0, "mc_print_sub_stage": 0,
+        "last_ams_update": 0.0, "printable_objects_count": 0, "next_pause": None,
+        "cooling_fan_speed": None, "big_fan1_speed": None, "big_fan2_speed": None,
+        "heatbreak_fan_speed": None, "left_aux_fan_speed": None,
+        "exhaust_fan_present": False, "firmware_version": None, "developer_mode": None,
+        "ams_filament_backup": None, "awaiting_plate_clear": False, "queue_preheat": None,
+        "supports_drying": False, "supports_drying_while_printing": False,
+        "drying_screen_only": False, "supports_chamber_heater": False,
+        "current_archive_id": None, "current_plate_id": None, "panda_breath": None,
+    }
 
 
 def auth_setup(payload: object) -> tuple[int, dict]:
@@ -6684,7 +6779,7 @@ def archives_list(has_printer: bool, printer_id: int | None, owner_user_id: int 
                   limit: int, offset: int, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
-    if limit < 1 or limit > 500 or offset < 0:
+    if limit < 1 or limit > 10000 or offset < 0:
         return 422, {"detail": "Invalid request"}
     sql = f"SELECT {_ARCHIVE_COLUMNS} FROM print_archives WHERE deleted_at IS NULL"
     args: list[object] = []
@@ -18959,6 +19054,43 @@ def ws_broadcast_printer_plates_changed(printer_id: int, plates_remaining: int |
                   "data": {"plates_remaining": plates_remaining, "plate_capacity": plate_capacity}})
 
 
+def _spa_root() -> Path | None:
+    """Built upstream Bambuddy SPA directory, or None when absent/disabled."""
+    if "spa_dir" in STATE:
+        raw = STATE.get("spa_dir")
+        if not raw:
+            return None
+        root = Path(str(raw))
+    else:
+        root = DEFAULT_SPA_DIR
+    try:
+        return root.resolve() if (root / "index.html").is_file() else None
+    except OSError:
+        return None
+
+
+def _spa_file(root: Path, url_path: str) -> Path | None:
+    """Resolve a request path inside the built SPA directory (no traversal)."""
+    decoded = unquote(url_path).replace("\\", "/")
+    if "\x00" in decoded:
+        return None
+    parts = [part for part in decoded.split("/") if part]
+    if any(part in (".", "..") for part in parts):
+        return None
+    try:
+        resolved_root = root.resolve()
+        candidate = resolved_root.joinpath(*parts).resolve()
+    except OSError:
+        return None
+    if candidate != resolved_root and resolved_root not in candidate.parents:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def _spa_content_type(path: Path) -> str:
+    return _SPA_CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "BamBuddy-P4-Sim/0.1"
 
@@ -19043,6 +19175,22 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/v1/auth/2fa/status":
                 status, body, www = auth_2fa_status(auth)
                 self._json(status, body, www)
+                return True
+            if path == "/api/v1/auth/advanced-auth/status":
+                self._json(200, auth_advanced_status())
+                return True
+            if path == "/api/v1/auth/ldap/status":
+                self._json(200, auth_ldap_status())
+                return True
+            if path == "/api/v1/auth/oidc/providers":
+                self._json(200, [])
+                return True
+            if path == "/api/v1/auth/oidc/providers/all":
+                res = self._authorize(("settings:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._json(200, [])
                 return True
         if self.command == "DELETE":
             segs = [s for s in path.split("/") if s]
@@ -19348,6 +19496,32 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_gate_failure(res)
                     return True
                 self._result(200, {"cameras": []} if rest[0] == "usb-cameras" else [])
+                return True
+            if len(rest) == 2 and rest[0] == "camera" and rest[1] == "stream-token" and method == "POST":
+                res = self._authorize(("camera:view",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(200, {"token": secrets.token_urlsafe(32)})
+                return True
+            if (len(rest) == 2 and rest[0].isdigit() and method == "GET"
+                    and rest[1] in ("status", "ams-labels", "slot-presets", "external-slots",
+                                    "inventory-remain")):
+                res = self._authorize(("printers:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                printer_id = int(rest[0])
+                st, body = printers_get(printer_id, False, res["caller"])
+                if st != 200 or not isinstance(body, dict):
+                    self._result(st, body)
+                    return True
+                if rest[1] == "status":
+                    self._result(200, _printer_status_stub(printer_id, str(body.get("name") or "")))
+                elif rest[1] == "inventory-remain":
+                    self._result(200, {"inventory_remain_g": {}, "slot_materials": []})
+                else:
+                    self._result(200, {})
                 return True
             if len(rest) != 1 or not rest[0].isdigit():
                 self._error(404, "Not Found")
@@ -20805,7 +20979,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     self._error(422, "Invalid request")
                     return True
-                if limit < 1 or limit > 500 or offset < 0:
+                if limit < 1 or limit > 10000 or offset < 0:
                     self._error(422, "Invalid request")
                     return True
                 owner = None if read_all else archive_user(caller)
@@ -24540,6 +24714,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._domain_request(path, "GET", urlparse(self.path).query):
             return
+        if path in ("/__preview__", "/__preview__/", "/__preview__/index.html"):
+            self._serve_file(SIM_WEB / "index.html", "text/html; charset=utf-8", cache=False)
+            return
+        spa_root = _spa_root()
+        if spa_root is not None:
+            if path in ("/", "/index.html"):
+                self._serve_file(spa_root / "index.html", "text/html; charset=utf-8", cache=False)
+                return
+            spa_file = _spa_file(spa_root, path)
+            if spa_file is not None:
+                low = spa_file.name.lower()
+                cache = spa_file.suffix.lower() != ".html" and low not in ("sw.js", "sw-register.js")
+                self._serve_file(spa_file, _spa_content_type(spa_file), cache=cache)
+                return
         if path in ("/", "/index.html"):
             self._serve_file(SIM_WEB / "index.html", "text/html; charset=utf-8", cache=False)
             return
@@ -24563,6 +24751,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/assets/klein.png":
             self._serve_file(ROOT / "Logo" / "klein.png", "image/png")
             return
+        if spa_root is not None:
+            last = path.rstrip("/").rsplit("/", 1)[-1] if path.strip("/") else ""
+            asset_prefixes = ("/assets/", "/img/", "/fonts/", "/icons/")
+            if not any(path.startswith(prefix) for prefix in asset_prefixes) and "." not in last:
+                self._serve_file(spa_root / "index.html", "text/html; charset=utf-8", cache=False)
+                return
         self._error(404, "Not Found")
 
     def _handle_settings_update(self, method: str) -> None:
@@ -24680,7 +24874,22 @@ def main() -> int:
     parser.add_argument("--ip", default="192.168.88.220", help="simulated Ethernet IPv4 address")
     parser.add_argument("--no-sd", action="store_true", help="simulate a missing/unmounted microSD card")
     parser.add_argument("--reset-sim-db", action="store_true", help="delete .sim/bambuddy.db before start")
+    parser.add_argument("--spa-dir", default=None,
+                        help="directory with a built upstream SPA (default: auto-detect .upstream/bambuddy/static)")
+    parser.add_argument("--no-spa", action="store_true",
+                        help="serve the built-in status preview at / instead of the upstream SPA")
     args = parser.parse_args()
+
+    spa_dir: Path | None = None
+    if not args.no_spa:
+        candidate = Path(args.spa_dir).expanduser() if args.spa_dir else DEFAULT_SPA_DIR
+        try:
+            if (candidate / "index.html").is_file():
+                spa_dir = candidate.resolve()
+            elif args.spa_dir:
+                print(f"warning: --spa-dir {candidate} has no index.html; using built-in preview")
+        except OSError:
+            spa_dir = None
 
     if args.reset_sim_db and (SIM_DATA / "bambuddy.db").exists():
         (SIM_DATA / "bambuddy.db").unlink()
@@ -24690,6 +24899,7 @@ def main() -> int:
         sd_mounted=not args.no_sd,
         ip=args.ip,
         db_path=(SIM_DATA / "bambuddy.db"),
+        spa_dir=str(spa_dir) if spa_dir is not None else None,
     )
     STATE["default_groups"] = default_groups()
     if not args.no_sd:
@@ -24706,7 +24916,11 @@ def main() -> int:
     print("  /api/v1/api-keys, /api/v1/users, /api/v1/groups -> Phase-1c admin APIs (permission-gated)")
     print("  /api/v1/printers, /api/v1/inventory/locations|spools|assignments, /api/v1/filament-catalog")
     print("  GET  /api/v1/ws?token=<ws-token>       -> realtime WebSocket (domain broadcasts, ping/pong)")
-    print("  GET  /                                -> Phase-2b web UI preview")
+    if spa_dir is not None:
+        print(f"  GET  /                                -> upstream Bambuddy SPA ({spa_dir})")
+        print("  GET  /<spa-route>                     -> SPA history fallback (GET /__preview__ -> built-in preview)")
+    else:
+        print("  GET  /                                -> built-in simulation preview (no upstream SPA built)")
     print(f"  SD mount: {'disabled (--no-sd)' if args.no_sd else 'simulated mounted at /sdcard/bambuddy'}")
     print("Press Ctrl+C to stop.")
     try:

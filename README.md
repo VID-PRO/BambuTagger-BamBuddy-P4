@@ -47,9 +47,11 @@ Admin-APIs (API-Keys, Benutzer, Gruppen, Permission-Gate) und Domain-APIs (Druck
 Spulen-Inventar, Filament-Katalog, AMS-Slot-Zuweisungen und Drucker-Standorte):
 
 ```powershell
+python scripts/build_spa.py   # Upstream-SPA host-seitig bauen (npm ci + build -> .upstream/bambuddy/static)
 python tools/simulate_p4.py
-# -> http://127.0.0.1:8080  (--port, --ip, --no-sd, --reset-sim-db siehe docs/SIMULATION.md)
-# Demo-Login in der Vorschau: http://127.0.0.1:8080/?demo=1  (admin / Admin123!)
+# -> http://127.0.0.1:8080  echte Bambuddy-SPA (Login admin / Admin123! im Demo-Zustand)
+# -> http://127.0.0.1:8080/__preview__?demo=1  eingebaute Status-Vorschau (Demo-Login)
+# Optionen: --port, --ip, --no-sd, --reset-sim-db, --spa-dir, --no-spa (siehe docs/SIMULATION.md)
 ```
 
 Die Seite ruft `GET /api/health` und `GET /api/v1/auth/status` per `fetch()` ab (gleiches
@@ -57,10 +59,18 @@ JSON-Schema wie die Firmware) und zeigt Board, Speicher auf microSD (`/sdcard/ba
 SQLite-Status, Ethernet/C5-WLAN-Status, den Auth-Status mit Login-Testformular, nach dem Login
 Benutzer, Gruppen, API-Keys sowie Drucker, Lagerorte, Spulen, Filament-Katalog,
 AMS-Zuweisungen, Drucker-Standorte und Wartungsstand (inkl. „API-Key erstellen“),
-die rohe API-Antwort und das geplante SD-Kartenlayout. Die spätere echte Bambuddy-React-SPA
+die rohe API-Antwort und das geplante SD-Kartenlayout. Die echte Bambuddy-React-SPA wird
+mit `scripts/build_spa.py` host-seitig gebaut und vom Simulator automatisch unter `/`
+ausgeliefert (History-Fallback für tiefe Routen; `/__preview__` bleibt die Status-Vorschau;
+für das P4 werden die Dateien nach `/sdcard/bambuddy/static/` kopiert). Das Branding
+(BambuTagger-Logo mit `Powered by` unter dem Bambuddy-Logo in Sidebar, Login und Setup;
+GitHub-Links unten im Menü auf `VID-PRO/BambuTagger-BamBuddy-P4`) setzt
+`scripts/apply_spa_branding.py` vor jedem Build.
 wird von der SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
 
 #### Screenshots der Simulation
+
+Die Screenshots zeigen die eingebaute Status-Vorschau unter `/__preview__?demo=1`.
 
 ![BambuTagger-BamBuddy-P4 Simulation – Übersicht](docs/screenshots/simulation-overview.png)
 
@@ -558,6 +568,15 @@ batches implemented; library-file sources since the library slice)
 - [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
   client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
   file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
+- [x] Upstream Bambuddy React SPA (host-side build): `scripts/build_spa.py` builds the pinned
+  upstream `frontend/` into `.upstream/bambuddy/static`; the simulator auto-serves it at `/`
+  (assets MIME/cache, SPA history fallback, `--spa-dir`/`--no-spa`, built-in status preview at
+  `/__preview__`); BambuTagger branding overlay (`scripts/apply_spa_branding.py`: logo with
+  `Powered by` below the Bambuddy logo in sidebar/login/setup, favicons/PWA icons, sidebar
+  GitHub links to this repo); SPA compatibility stubs + archive limit 10000, headless-Chrome
+  route smoke test (`scripts/spa_smoke.mjs`), fixture conformance harness
+  (`scripts/conformance_report.py`, `docs/upstream/CONFORMANCE.md`); simulator +
+  `tests/test_simulator_spa*.py`, `tests/test_conformance_fixtures.py`
 - [x] Printer scope for library folder archive links + add-to-queue (#1727): hidden
   out-of-scope links/404s, run-visible archives, add-to-queue printer/model scope; simulator +
   `tests/test_simulator_printer_scope_library.py`

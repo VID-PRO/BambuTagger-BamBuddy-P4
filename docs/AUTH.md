@@ -249,6 +249,13 @@ with `401 Could not validate credentials`).
   version for the same URI) and URIs longer than 287 bytes (very long usernames after
   percent-encoding) exceed version 12-M, leaving `qr_code_b64` empty. The extra field
   `otpauth_uri` is always returned as a fallback.
+- **SPA compatibility defaults:** `GET /api/v1/auth/advanced-auth/status` returns
+  `{advanced_auth_enabled, smtp_configured, local_login_enabled, autologin_provider_id: null,
+  autologin_remember: false}` from the settings table; `GET /api/v1/auth/ldap/status` returns
+  `{ldap_enabled, ldap_configured}` (from `ldap_enabled`/`ldap_server_url`); and
+  `GET /api/v1/auth/oidc/providers` / `/oidc/providers/all` (the latter gated by
+  `settings:read`) return `[]` while no OIDC providers are configured. These keep the SPA
+  login/settings pages error-free without implementing the external login flows.
 - **Email OTP / OIDC / LDAP / WebAuthn** are not implemented; `email_otp_enabled` is always
   `false` and `/auth/2fa/verify` with `method=email` answers as above.
 - `/auth/2fa/email/*`, `/auth/oidc/*` are not ported.

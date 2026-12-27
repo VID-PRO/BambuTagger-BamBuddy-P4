@@ -32,6 +32,15 @@ void bam_auth_persist_clock(void);
 // GET /api/v1/auth/status (public)
 cJSON *bam_auth_status_json(void);
 
+// SPA compatibility defaults (public): advanced-auth status flags and LDAP
+// enabled/configured flags read from the settings table (no SMTP/LDAP/OIDC
+// login flow is implemented on the P4).
+cJSON *bam_auth_advanced_status_json(void);
+cJSON *bam_auth_ldap_status_json(void);
+// POST /api/v1/printers/camera/stream-token: opaque 60-minute token stored in
+// auth_ephemeral_tokens (camera stream routes themselves remain deferred).
+bool bam_auth_create_camera_stream_token(char *token_out, size_t token_len);
+
 // POST /api/v1/auth/setup
 cJSON *bam_auth_setup_json(const cJSON *request, int *status);
 

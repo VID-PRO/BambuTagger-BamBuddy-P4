@@ -285,6 +285,13 @@ Styled printer-location groups (#2962): the location name itself stays the free-
 
 - Printer communication: MQTT status/telemetry, FTPS file/print jobs, `/printers/{id}/status`,
   connect/disconnect, discovery, diagnostics, camera, WLED, plate detection, maintenance.
+- **SPA compatibility printer endpoints:** `GET /api/v1/printers/{id}/status` returns the
+  `PrinterStatus` schema with MQTT-less defaults (`connected: false`, empty AMS/vt_tray/HMS,
+  `tray_now: 255`, `awaiting_plate_clear: false`, ...); `/ams-labels`, `/slot-presets` and
+  `/external-slots` return `{}`; `/inventory-remain` returns
+  `{"inventory_remain_g": {}, "slot_materials": []}`; `POST /api/v1/printers/camera/stream-token`
+  (permission `camera:view`) mints an opaque 60-minute `camera_stream` token. All are printer
+  scope gated for the per-printer routes (out of scope -> 404 Printer not found).
 - **Printer-scope filtering is enforced across the ported route families**: the core
   (groups/API-key validation + persistence, `/printers`, `/printer-locations`, secret
   visibility, delete cleanup), print log, maintenance, inventory AMS assignments, the print

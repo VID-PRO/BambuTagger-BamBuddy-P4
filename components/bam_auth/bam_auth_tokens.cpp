@@ -263,6 +263,22 @@ int bam_auth_media_token_access(const char *token, const char *all_perm, const c
 }
 
 
+bool bam_auth_create_camera_stream_token(char *token_out, size_t token_len) {
+  if (token_out != nullptr && token_len > 0) token_out[0] = '\0';
+  if (!s_initialized || token_out == nullptr || token_len == 0) return false;
+  std::string token;
+  {
+    DbLock lock;
+    const int64_t now = now_utc();
+    if (!mint_ephemeral_token_locked("camera_stream", "", 0, "", now, now + kTokenTtlSeconds, token)) {
+      return false;
+    }
+  }
+  if (token.size() + 1 > token_len) return false;
+  memcpy(token_out, token.c_str(), token.size() + 1);
+  return true;
+}
+
 bool bam_auth_create_slicer_token(const char *resource_type, int64_t resource_id, char *token_out,
                                   size_t token_len) {
   if (token_out != nullptr && token_len > 0) token_out[0] = '\0';

@@ -325,6 +325,33 @@ esp_err_t auth_status_get_handler(httpd_req_t *req) {
   return send_json_obj(req, bam_auth_status_json());
 }
 
+esp_err_t auth_advanced_status_get_handler(httpd_req_t *req) {
+  cJSON *obj = bam_auth_advanced_status_json();
+  if (obj == nullptr) return send_error_json(req, 500, "out of memory");
+  return send_json_obj(req, obj, 200);
+}
+
+esp_err_t auth_ldap_status_get_handler(httpd_req_t *req) {
+  cJSON *obj = bam_auth_ldap_status_json();
+  if (obj == nullptr) return send_error_json(req, 500, "out of memory");
+  return send_json_obj(req, obj, 200);
+}
+
+esp_err_t auth_oidc_public_providers_get_handler(httpd_req_t *req) {
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return send_error_json(req, 500, "out of memory");
+  return send_json_obj(req, arr, 200);
+}
+
+esp_err_t auth_oidc_all_providers_get_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return send_error_json(req, 500, "out of memory");
+  return send_json_obj(req, arr, 200);
+}
+
 esp_err_t auth_setup_post_handler(httpd_req_t *req) {
   std::string body;
   if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
@@ -954,6 +981,95 @@ esp_err_t printers_create_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+cJSON *printer_status_stub_json(const cJSON *printer) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  const cJSON *id = cJSON_GetObjectItemCaseSensitive(printer, "id");
+  const cJSON *name = cJSON_GetObjectItemCaseSensitive(printer, "name");
+  cJSON_AddNumberToObject(o, "id", cJSON_IsNumber(id) ? id->valuedouble : 0);
+  cJSON_AddStringToObject(o, "name", cJSON_IsString(name) ? name->valuestring : "");
+  cJSON_AddBoolToObject(o, "connected", false);
+  cJSON_AddNullToObject(o, "state");
+  cJSON_AddNullToObject(o, "current_print");
+  cJSON_AddNullToObject(o, "subtask_name");
+  cJSON_AddNullToObject(o, "gcode_file");
+  cJSON_AddNullToObject(o, "progress");
+  cJSON_AddNullToObject(o, "remaining_time");
+  cJSON_AddNullToObject(o, "layer_num");
+  cJSON_AddNullToObject(o, "total_layers");
+  cJSON_AddNullToObject(o, "temperatures");
+  cJSON_AddNullToObject(o, "cover_url");
+  cJSON_AddItemToObject(o, "hms_errors", cJSON_CreateArray());
+  cJSON_AddItemToObject(o, "ams", cJSON_CreateArray());
+  cJSON_AddBoolToObject(o, "ams_exists", false);
+  cJSON_AddItemToObject(o, "vt_tray", cJSON_CreateArray());
+  cJSON_AddBoolToObject(o, "sdcard", false);
+  cJSON_AddBoolToObject(o, "store_to_sdcard", false);
+  cJSON_AddBoolToObject(o, "timelapse", false);
+  cJSON_AddBoolToObject(o, "ipcam", false);
+  cJSON_AddNullToObject(o, "wifi_signal");
+  cJSON_AddBoolToObject(o, "wired_network", false);
+  cJSON_AddBoolToObject(o, "door_open", false);
+  cJSON_AddItemToObject(o, "nozzles", cJSON_CreateArray());
+  cJSON_AddItemToObject(o, "nozzle_rack", cJSON_CreateArray());
+  cJSON_AddNullToObject(o, "print_options");
+  cJSON_AddNumberToObject(o, "stg_cur", -1);
+  cJSON_AddNullToObject(o, "stg_cur_name");
+  cJSON_AddItemToObject(o, "stg", cJSON_CreateArray());
+  cJSON_AddNumberToObject(o, "airduct_mode", 0);
+  cJSON_AddNumberToObject(o, "speed_level", 2);
+  cJSON_AddBoolToObject(o, "chamber_light", false);
+  cJSON_AddNumberToObject(o, "active_extruder", 0);
+  cJSON_AddItemToObject(o, "ams_mapping", cJSON_CreateArray());
+  cJSON_AddItemToObject(o, "ams_extruder_map", cJSON_CreateObject());
+  cJSON_AddNullToObject(o, "fila_switch");
+  cJSON_AddItemToObject(o, "ams_switch_inlet", cJSON_CreateObject());
+  cJSON_AddItemToObject(o, "extruder_slots", cJSON_CreateObject());
+  cJSON_AddNumberToObject(o, "tray_now", 255);
+  cJSON_AddItemToObject(o, "tray_change_log", cJSON_CreateArray());
+  cJSON_AddNullToObject(o, "expected_tray");
+  cJSON_AddNullToObject(o, "previous_tray");
+  cJSON_AddNumberToObject(o, "ams_status_main", 0);
+  cJSON_AddNumberToObject(o, "ams_status_sub", 0);
+  cJSON_AddNumberToObject(o, "mc_print_sub_stage", 0);
+  cJSON_AddNumberToObject(o, "last_ams_update", 0.0);
+  cJSON_AddNumberToObject(o, "printable_objects_count", 0);
+  cJSON_AddNullToObject(o, "next_pause");
+  cJSON_AddNullToObject(o, "cooling_fan_speed");
+  cJSON_AddNullToObject(o, "big_fan1_speed");
+  cJSON_AddNullToObject(o, "big_fan2_speed");
+  cJSON_AddNullToObject(o, "heatbreak_fan_speed");
+  cJSON_AddNullToObject(o, "left_aux_fan_speed");
+  cJSON_AddBoolToObject(o, "exhaust_fan_present", false);
+  cJSON_AddNullToObject(o, "firmware_version");
+  cJSON_AddNullToObject(o, "developer_mode");
+  cJSON_AddNullToObject(o, "ams_filament_backup");
+  cJSON_AddBoolToObject(o, "awaiting_plate_clear", false);
+  cJSON_AddNullToObject(o, "queue_preheat");
+  cJSON_AddBoolToObject(o, "supports_drying", false);
+  cJSON_AddBoolToObject(o, "supports_drying_while_printing", false);
+  cJSON_AddBoolToObject(o, "drying_screen_only", false);
+  cJSON_AddBoolToObject(o, "supports_chamber_heater", false);
+  cJSON_AddNullToObject(o, "current_archive_id");
+  cJSON_AddNullToObject(o, "current_plate_id");
+  cJSON_AddNullToObject(o, "panda_breath");
+  return o;
+}
+
+esp_err_t printer_camera_stream_token_post_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"camera:view"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  char token[128] = "";
+  if (!bam_auth_create_camera_stream_token(token, sizeof(token))) {
+    return send_error_json(req, 500, "Failed to create camera stream token");
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return send_error_json(req, 500, "out of memory");
+  cJSON_AddStringToObject(o, "token", token);
+  return send_json_obj(req, o, 200);
+}
+
 esp_err_t printers_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/printers");
   if (segs.size() == 1 && (segs[0] == "usb-cameras" || segs[0] == "developer-mode-warnings")) {
@@ -968,15 +1084,41 @@ esp_err_t printers_get_handler(httpd_req_t *req) {
     }
     return send_json_obj(req, cJSON_CreateArray(), 200);
   }
+  const bool subresource = segs.size() == 2 &&
+      (segs[1] == "status" || segs[1] == "ams-labels" || segs[1] == "slot-presets" ||
+       segs[1] == "external-slots" || segs[1] == "inventory-remain");
   int64_t id = 0;
   esp_err_t send_err = ESP_OK;
-  if (!printer_id_from_request(req, &id, &send_err)) return send_err;
+  if (subresource) {
+    if (!parse_positive_id(segs[0], &id)) return send_error_json(req, 404, "Not Found");
+  } else if (!printer_id_from_request(req, &id, &send_err)) {
+    return send_err;
+  }
   static const char *const perms[] = {"printers:read"};
   bam_auth_caller_t caller = {};
   if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_printers_get_json(id, &caller, caller_sees_printer_secrets(caller), &status);
-  return send_api_result(req, resp, status, false);
+  cJSON *resp = bam_printers_get_json(id, &caller, subresource ? false : caller_sees_printer_secrets(caller),
+                                      &status);
+  if (status != 200 || !subresource) return send_api_result(req, resp, status, false);
+  if (segs[1] == "status") {
+    cJSON *out = printer_status_stub_json(resp);
+    cJSON_Delete(resp);
+    if (out == nullptr) return send_error_json(req, 500, "out of memory");
+    return send_json_obj(req, out, 200);
+  }
+  cJSON_Delete(resp);
+  cJSON *out = nullptr;
+  if (segs[1] == "inventory-remain") {
+    out = cJSON_CreateObject();
+    if (out == nullptr) return send_error_json(req, 500, "out of memory");
+    cJSON_AddItemToObject(out, "inventory_remain_g", cJSON_CreateObject());
+    cJSON_AddItemToObject(out, "slot_materials", cJSON_CreateArray());
+  } else {
+    out = cJSON_CreateObject();
+  }
+  if (out == nullptr) return send_error_json(req, 500, "out of memory");
+  return send_json_obj(req, out, 200);
 }
 
 esp_err_t printers_patch_handler(httpd_req_t *req) {
@@ -6327,6 +6469,10 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/settings", HTTP_PATCH, settings_update_handler);
   register_uri(s_httpd, "/api/v1/settings/", HTTP_PATCH, settings_update_handler);
   register_uri(s_httpd, "/api/v1/auth/status", HTTP_GET, auth_status_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/advanced-auth/status", HTTP_GET, auth_advanced_status_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/ldap/status", HTTP_GET, auth_ldap_status_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/providers", HTTP_GET, auth_oidc_public_providers_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/providers/all", HTTP_GET, auth_oidc_all_providers_get_handler);
   register_uri(s_httpd, "/api/v1/auth/setup", HTTP_POST, auth_setup_post_handler);
   register_uri(s_httpd, "/api/v1/auth/login", HTTP_POST, auth_login_post_handler);
   register_uri(s_httpd, "/api/v1/auth/me", HTTP_GET, auth_me_get_handler);
@@ -6352,6 +6498,8 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/printers/", HTTP_GET, printers_list_handler);
   register_uri(s_httpd, "/api/v1/printers", HTTP_POST, printers_create_handler);
   register_uri(s_httpd, "/api/v1/printers/", HTTP_POST, printers_create_handler);
+  register_uri(s_httpd, "/api/v1/printers/camera/stream-token", HTTP_POST,
+               printer_camera_stream_token_post_handler);
   register_uri(s_httpd, "/api/v1/printers/*", HTTP_GET, printers_get_handler);
   register_uri(s_httpd, "/api/v1/printers/*", HTTP_PATCH, printers_patch_handler);
   register_uri(s_httpd, "/api/v1/printers/*", HTTP_DELETE, printers_delete_handler);
