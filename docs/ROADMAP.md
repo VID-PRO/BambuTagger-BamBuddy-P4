@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive CSV export** (`GET /archives/export`): validated CSV field
+      whitelist/labels/defaults, formulas safely quoted, search/printer/project/status/date
+      filters, one row per active archive (no print-log runs), xlsx missing-openpyxl error;
+      simulator + `tests/test_simulator_archive_export.py`.
 - [x] **Phase 2c: archive last-per-printer** (`GET /archives/last-per-printer`, no print-log
       table required): one latest active archive card per printer ordered by
       `COALESCE(started_at, created_at) DESC, id DESC` within ownership scope; simulator +

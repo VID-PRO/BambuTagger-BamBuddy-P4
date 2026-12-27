@@ -475,6 +475,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   latest active archive card per printer ordered by started_at/created_at/id within
   ownership scope (no print-log runs yet); simulator +
   `tests/test_simulator_archive_last_per_printer.py`
+- [x] Archive CSV export (`GET /api/v1/archives/export`): 34-column whitelist/labels/defaults,
+  formula-safe CSV cells, search/printer/project/status/date filters, ownership + API-key
+  gates, xlsx missing-openpyxl error; simulator +
+  `tests/test_simulator_archive_export.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

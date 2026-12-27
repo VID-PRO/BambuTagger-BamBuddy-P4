@@ -2494,6 +2494,61 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
+  if (segs.size() == 1 && segs[0] == "export") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    auto query_decoded = [&req](const char *name, bool *present) -> std::string {
+      std::string raw;
+      if (!query_value(req, name, raw)) {
+        *present = false;
+        return "";
+      }
+      *present = true;
+      return url_decode_path(raw);
+    };
+    auto query_int = [&](const char *name, bool *present, int64_t *out) -> bool {
+      std::string v;
+      if (!query_value(req, name, v)) {
+        *present = false;
+        return true;
+      }
+      *present = true;
+      v = bamauth::trim_copy(v);
+      if (!v.empty() && v[0] == '+') v.erase(0, 1);
+      return parse_signed_int_str(v, out);
+    };
+    bool has_format = false, has_fields = false, has_printer = false, has_project = false, has_status = false;
+    bool has_from = false, has_to = false, has_tz = false, has_search = false;
+    const std::string fmt = query_decoded("format", &has_format);
+    const std::string fields = query_decoded("fields", &has_fields);
+    int64_t printer_id = 0, project_id = 0;
+    if (!query_int("printer_id", &has_printer, &printer_id) ||
+        !query_int("project_id", &has_project, &project_id)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    const std::string status = query_decoded("status", &has_status);
+    const std::string date_from = query_decoded("date_from", &has_from);
+    const std::string date_to = query_decoded("date_to", &has_to);
+    const std::string tz = query_decoded("tz", &has_tz);
+    if (has_tz && tz.size() > 64) return send_error_json(req, 422, "Invalid request");
+    const std::string search = query_decoded("search", &has_search);
+    const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+    std::string csv, filename;
+    int status_code = 500;
+    cJSON *err = bam_archives_export_csv_json(has_format ? fmt.c_str() : "csv",
+                                              has_fields ? fields.c_str() : nullptr, has_printer, printer_id,
+                                              has_project, project_id, has_status ? status.c_str() : nullptr,
+                                              has_from ? date_from.c_str() : nullptr,
+                                              has_to ? date_to.c_str() : nullptr,
+                                              has_search ? search.c_str() : nullptr, owner, &csv, &filename,
+                                              &status_code);
+    if (status_code != 200) return send_api_result(req, err, status_code, false);
+    const std::string disp = content_disposition_header("attachment", filename);
+    httpd_resp_set_type(req, "text/csv");
+    httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+    return httpd_resp_send(req, csv.data(), csv.size());
+  }
   if (segs.size() == 1 && segs[0] == "last-per-printer") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

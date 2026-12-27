@@ -28,6 +28,7 @@ import argparse
 import base64
 import calendar
 import csv
+import datetime
 import email
 import hashlib
 import hmac
@@ -5804,6 +5805,184 @@ def archives_get(archive_id: int) -> tuple[int, object]:
         return 200, _archive_to_json(row)
     finally:
         con.close()
+
+
+_EXPORT_LABELS = {
+    "id": "ID", "run_id": "Print ID", "printer_name": "Printer", "plate_id": "Plate",
+    "user_verdict": "Outcome", "duration_seconds": "Duration (s)", "energy_kwh": "Energy (kWh)",
+    "print_name": "Print Name", "filename": "Filename", "status": "Status", "quantity": "Items Printed",
+    "printer_id": "Printer ID", "project_name": "Project", "filament_type": "Filament Type",
+    "filament_color": "Filament Colour", "filament_used_grams": "Filament (g)",
+    "print_time_seconds": "Print Time (s)", "layer_height": "Layer Height (mm)",
+    "nozzle_diameter": "Nozzle (mm)", "bed_temperature": "Bed Temp (\u00b0C)",
+    "nozzle_temperature": "Nozzle Temp (\u00b0C)", "total_layers": "Total Layers", "cost": "Cost",
+    "energy_cost": "Energy Cost", "wear_cost": "Wear Cost", "designer": "Designer", "tags": "Tags",
+    "notes": "Notes", "failure_reason": "Failure Reason", "started_at": "Started At",
+    "completed_at": "Completed At", "created_at": "Created At", "created_by_username": "Started By",
+    "queue_item_id": "Queue Item ID",
+}
+_EXPORT_DEFAULT_FIELDS = [
+    "id", "run_id", "print_name", "filename", "status", "quantity", "printer_id", "printer_name",
+    "plate_id", "project_name", "filament_type", "filament_color", "filament_used_grams",
+    "print_time_seconds", "layer_height", "nozzle_diameter", "bed_temperature", "nozzle_temperature",
+    "total_layers", "cost", "designer", "tags", "notes", "failure_reason", "user_verdict",
+    "duration_seconds", "started_at", "completed_at", "created_at", "created_by_username",
+    "queue_item_id",
+]
+_EXPORT_FORMULA_PREFIXES = ("=", "+", "-", "@", "\uff1d", "\uff0b", "\uff0d", "\uff20")
+
+
+def _export_spreadsheet_text(value: object) -> object:
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in "\t\r\n" or value.lstrip().startswith(_EXPORT_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def _export_parse_datetime(raw: str) -> tuple[datetime.datetime | None, bool]:
+    s = raw.strip()
+    try:
+        if len(s) == 10:
+            day = datetime.date.fromisoformat(s)
+            return datetime.datetime(day.year, day.month, day.day), False
+        text = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        value = datetime.datetime.fromisoformat(text)
+        if value.tzinfo is not None:
+            value = value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        return value, True
+    except (ValueError, OverflowError):
+        return None, False
+
+
+def _export_parse_sql_ts(value: object) -> datetime.datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        return value.replace(tzinfo=None)
+    try:
+        return datetime.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _export_row_values(row: sqlite3.Row) -> dict:
+    values: dict[str, object] = {
+        "id": row["id"], "run_id": None, "print_name": row["print_name"], "filename": row["filename"],
+        "status": row["status"], "quantity": row["quantity"], "printer_id": row["printer_id"],
+        "printer_name": row["printer_name"], "plate_id": None, "project_name": None,
+        "filament_type": row["filament_type"], "filament_color": row["filament_color"],
+        "filament_used_grams": row["filament_used_grams"], "print_time_seconds": row["print_time_seconds"],
+        "layer_height": row["layer_height"], "nozzle_diameter": row["nozzle_diameter"],
+        "bed_temperature": row["bed_temperature"], "nozzle_temperature": row["nozzle_temperature"],
+        "total_layers": row["total_layers"], "cost": row["cost"], "energy_kwh": None, "energy_cost": None,
+        "wear_cost": None, "designer": row["designer"], "tags": row["tags"], "notes": row["notes"],
+        "failure_reason": row["failure_reason"], "user_verdict": row["user_verdict"],
+        "started_at": row["started_at"], "completed_at": row["completed_at"], "created_at": row["created_at"],
+        "created_by_username": row["created_by_username"], "queue_item_id": None,
+    }
+    for key in ("started_at", "completed_at", "created_at"):
+        value = values[key]
+        if isinstance(value, datetime.datetime):
+            values[key] = value.replace(microsecond=0).isoformat()
+        elif isinstance(value, str):
+            values[key] = value.replace(" ", "T", 1)
+    started = _export_parse_sql_ts(row["started_at"])
+    completed = _export_parse_sql_ts(row["completed_at"])
+    values["duration_seconds"] = (int((completed - started).total_seconds())
+                                  if started and completed and completed > started else None)
+    return values
+
+
+def archives_export(format_: str | None, fields_csv: str | None, has_printer: bool, printer_id: int | None,
+                    has_project: bool, project_id: int | None, status_filter: str | None,
+                    date_from: str | None, date_to: str | None, search: str | None,
+                    owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    fmt = "csv" if format_ is None else format_
+    if fmt not in ("csv", "xlsx"):
+        return 400, {"detail": "Format must be 'csv' or 'xlsx'"}
+    fields: list[str] = []
+    if fields_csv:
+        parsed = [f.strip() for f in fields_csv.split(",") if f.strip()]
+        unknown = [f for f in parsed if f not in _EXPORT_LABELS]
+        if unknown:
+            return 400, {"detail": "Unknown export fields: " + ", ".join(unknown)}
+        fields = parsed
+    if not fields:
+        fields = list(_EXPORT_DEFAULT_FIELDS)
+    from_dt: datetime.datetime | None = None
+    to_dt: datetime.datetime | None = None
+    if date_from:
+        from_dt, _ = _export_parse_datetime(date_from)
+        if from_dt is None:
+            return 400, {"detail": "Invalid date_from format"}
+    if date_to:
+        to_dt, has_time = _export_parse_datetime(date_to)
+        if to_dt is None:
+            return 400, {"detail": "Invalid date_to format"}
+        if not has_time:
+            to_dt = to_dt + datetime.timedelta(days=1) - datetime.timedelta(microseconds=1)
+    if fmt == "xlsx":
+        return 500, {"detail": "openpyxl is required for Excel export. Install with: pip install openpyxl"}
+    sql = ("SELECT a.id, a.print_name, a.filename, a.status, a.quantity, a.printer_id, p.name AS printer_name, "
+           "a.filament_type, a.filament_color, a.filament_used_grams, a.print_time_seconds, a.layer_height, "
+           "a.nozzle_diameter, a.bed_temperature, a.nozzle_temperature, a.total_layers, a.cost, a.designer, "
+           "a.tags, a.notes, a.failure_reason, a.user_verdict, a.started_at, a.completed_at, a.created_at, "
+           "u.username AS created_by_username FROM print_archives a "
+           "LEFT JOIN printers p ON p.id = a.printer_id LEFT JOIN users u ON u.id = a.created_by_id "
+           "WHERE a.deleted_at IS NULL")
+    args: list[object] = []
+    if owner_user_id is not None and owner_user_id != 0:
+        sql += " AND a.created_by_id = ?"
+        args.append(owner_user_id)
+    if has_project and project_id:
+        sql += " AND a.project_id = ?"
+        args.append(project_id)
+    if has_printer and printer_id:
+        sql += " AND a.printer_id = ?"
+        args.append(printer_id)
+    if search:
+        like = f"%{search}%"
+        sql += (" AND (LOWER(COALESCE(a.print_name, '')) LIKE LOWER(?) OR "
+                "LOWER(COALESCE(a.filename, '')) LIKE LOWER(?) OR LOWER(COALESCE(a.tags, '')) LIKE LOWER(?) OR "
+                "LOWER(COALESCE(a.notes, '')) LIKE LOWER(?) OR LOWER(COALESCE(a.designer, '')) LIKE LOWER(?))")
+        args.extend([like] * 5)
+    tokens: list[str] = []
+    if status_filter:
+        for part in status_filter.split(","):
+            token = part.strip()
+            if token and token not in tokens:
+                tokens.append(token)
+    if tokens:
+        sql += " AND a.status IN (" + ",".join("?" for _ in tokens) + ")"
+        args.extend(tokens)
+    sql += " ORDER BY a.created_at DESC"
+    con = db_connect()
+    try:
+        rows = con.execute(sql, args).fetchall()
+    finally:
+        con.close()
+    out_rows: list[list[object]] = []
+    for row in rows:
+        if from_dt is not None or to_dt is not None:
+            when = _export_parse_sql_ts(row["created_at"])
+            if when is None:
+                continue
+            if from_dt is not None and when < from_dt:
+                continue
+            if to_dt is not None and when > to_dt:
+                continue
+        values = _export_row_values(row)
+        out_rows.append([_export_spreadsheet_text(values.get(f)) for f in fields])
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([_EXPORT_LABELS[f] for f in fields])
+    writer.writerows(out_rows)
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    return 200, {"bytes": output.getvalue().encode("utf-8"),
+                 "filename": f"archives_export_{timestamp}.csv"}
 
 
 def archives_last_per_printer(owner_user_id: int | None) -> tuple[int, object]:
@@ -12482,6 +12661,37 @@ class Handler(BaseHTTPRequestHandler):
             return not (value.isdigit() and int(value) > 0)
 
         if method == "GET":
+            if segs == ["export"]:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                try:
+                    has_printer = "printer_id" in params
+                    printer_id = int(params["printer_id"]) if has_printer else None
+                    has_project = "project_id" in params
+                    project_id = int(params["project_id"]) if has_project else None
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                if "tz" in params and len(params["tz"]) > 64:
+                    self._error(422, "Invalid request")
+                    return True
+                status, res = archives_export(
+                    params.get("format"), params.get("fields") if "fields" in params else None,
+                    has_printer, printer_id, has_project, project_id,
+                    params.get("status") if "status" in params else None,
+                    params.get("date_from") if "date_from" in params else None,
+                    params.get("date_to") if "date_to" in params else None,
+                    params.get("search") if "search" in params else None,
+                    None if read_all else (archive_user(caller) or -1))
+                if status != 200:
+                    self._result(status, res)
+                    return True
+                send_binary(res["bytes"], "text/csv", {
+                    "Content-Disposition": build_content_disposition("attachment", res["filename"]),
+                })
+                return True
             if segs == ["last-per-printer"]:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:

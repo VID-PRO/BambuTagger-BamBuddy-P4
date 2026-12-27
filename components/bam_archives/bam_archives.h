@@ -65,6 +65,16 @@ extern "C" {
 // 410 stored archive file missing.
 bool bam_archives_project_image(int64_t archive_id, const std::string &image_path, std::string *bytes,
                                 std::string *content_type, int *status);
+// GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
+// runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
+// upstream field whitelist/labels, formula-safe CSV and order created_at DESC.
+// Returns an error JSON when *status != 200; on CSV success returns nullptr and
+// fills csv_out + filename_out.
+cJSON *bam_archives_export_csv_json(const char *format, const char *fields_csv, bool has_printer, int64_t printer_id,
+                                    bool has_project, int64_t project_id, const char *status_filter,
+                                    const char *date_from, const char *date_to, const char *search,
+                                    int64_t owner_user_id, std::string *csv_out, std::string *filename_out,
+                                    int *status);
 // Creates an archive row + stored file from raw 3MF bytes. Returns the
 // ArchiveResponse JSON (status 200) or an error body (400/422/500).
 cJSON *bam_archives_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename,

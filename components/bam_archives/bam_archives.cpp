@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <set>
 #include <string>
 #include <vector>
@@ -535,6 +536,469 @@ cJSON *bam_archives_rebuild_search_index_json(int *status) {
   cJSON_AddStringToObject(o, "message", msg.c_str());
   if (status != nullptr) *status = 200;
   return o;
+}
+
+namespace {
+
+int64_t export_days_from_civil(int y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+bool export_parse_digits(const std::string &s, size_t pos, size_t count, int *out) {
+  if (pos + count > s.size()) return false;
+  int v = 0;
+  for (size_t i = 0; i < count; i++) {
+    const char c = s[pos + i];
+    if (c < '0' || c > '9') return false;
+    v = v * 10 + (c - '0');
+  }
+  *out = v;
+  return true;
+}
+
+// Parses `YYYY-MM-DD[ T]HH:MM[:SS[.frac]][Z|±HH:MM]` (or a bare date) into
+// naive-UTC epoch seconds; fractional seconds are ignored.
+bool export_parse_datetime(const std::string &raw, bool *has_time, int64_t *out) {
+  const std::string s = trim_copy(raw);
+  if (s.size() < 10) return false;
+  if (s[4] != '-' || s[7] != '-') return false;
+  int y = 0, mo = 0, d = 0;
+  if (!export_parse_digits(s, 0, 4, &y) || !export_parse_digits(s, 5, 2, &mo) || !export_parse_digits(s, 8, 2, &d)) {
+    return false;
+  }
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  int64_t sec = export_days_from_civil(y, static_cast<unsigned>(mo), static_cast<unsigned>(d)) * 86400;
+  *has_time = false;
+  if (s.size() == 10) {
+    *out = sec;
+    return true;
+  }
+  if (s[10] != 'T' && s[10] != 't' && s[10] != ' ') return false;
+  if (s.size() < 16 || s[13] != ':') return false;
+  int hh = 0, mm = 0, ss = 0;
+  if (!export_parse_digits(s, 11, 2, &hh) || !export_parse_digits(s, 14, 2, &mm)) return false;
+  if (hh > 23 || mm > 59) return false;
+  size_t pos = 16;
+  if (pos < s.size() && s[pos] == ':') {
+    if (!export_parse_digits(s, pos + 1, 2, &ss)) return false;
+    pos += 3;
+    if (ss > 59) return false;
+  }
+  if (pos < s.size() && s[pos] == '.') {
+    pos++;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') pos++;
+  }
+  int offset = 0;
+  if (pos < s.size()) {
+    if ((s[pos] == 'Z' || s[pos] == 'z') && pos + 1 == s.size()) {
+      pos++;
+    } else if ((s[pos] == '+' || s[pos] == '-') && pos + 6 == s.size() && s[pos + 3] == ':') {
+      int oh = 0, om = 0;
+      if (!export_parse_digits(s, pos + 1, 2, &oh) || !export_parse_digits(s, pos + 4, 2, &om) || oh > 23 ||
+          om > 59) {
+        return false;
+      }
+      offset = (oh * 3600 + om * 60) * (s[pos] == '+' ? 1 : -1);
+      pos += 6;
+    } else {
+      return false;
+    }
+  }
+  if (pos != s.size()) return false;
+  *has_time = true;
+  *out = sec + hh * 3600 + mm * 60 + ss - offset;
+  return true;
+}
+
+std::string export_timestamp_utc() {
+  const time_t now = time(nullptr);
+  struct tm tmv = {};
+  gmtime_r(&now, &tmv);
+  char buf[24];
+  strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tmv);
+  return buf;
+}
+
+std::string export_num_real(double v) {
+  if (!std::isfinite(v)) return "";
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%.15g", v);
+  std::string s = buf;
+  if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+    s += ".0";
+  }
+  return s;
+}
+
+bool export_starts_utf8(const std::string &s, size_t pos, const char *bytes, size_t n) {
+  return pos + n <= s.size() && s.compare(pos, n, bytes, n) == 0;
+}
+
+std::string export_spreadsheet_text(const std::string &value) {
+  if (value.empty()) return value;
+  if (value[0] == '\t' || value[0] == '\r' || value[0] == '\n') return "'" + value;
+  size_t p = 0;
+  while (p < value.size() && (value[p] == ' ' || value[p] == '\t' || value[p] == '\r' || value[p] == '\n' ||
+                              value[p] == '\v' || value[p] == '\f')) {
+    p++;
+  }
+  bool formula = false;
+  if (p < value.size()) {
+    const char c = value[p];
+    if (c == '=' || c == '+' || c == '-' || c == '@') formula = true;
+    else if (export_starts_utf8(value, p, "\xEF\xBC\x9D", 3)) formula = true;
+    else if (export_starts_utf8(value, p, "\xEF\xBC\x8B", 3)) formula = true;
+    else if (export_starts_utf8(value, p, "\xEF\xBC\x8D", 3)) formula = true;
+    else if (export_starts_utf8(value, p, "\xEF\xBC\xA0", 3)) formula = true;
+  }
+  return formula ? "'" + value : value;
+}
+
+std::string export_csv_cell(const std::string &value) {
+  bool quote = false;
+  for (char c : value) {
+    if (c == ',' || c == '"' || c == '\r' || c == '\n') {
+      quote = true;
+      break;
+    }
+  }
+  if (!quote) return value;
+  std::string out = "\"";
+  for (char c : value) {
+    if (c == '"') out += '"';
+    out += c;
+  }
+  out += '"';
+  return out;
+}
+
+std::string export_iso_text(const std::string &raw) {
+  std::string s = raw;
+  const size_t sp = s.find(' ');
+  if (sp != std::string::npos) s[sp] = 'T';
+  return s;
+}
+
+struct ExportFieldDef {
+  const char *name;
+  const char *label;
+};
+
+const ExportFieldDef kExportFields[] = {
+    {"id", "ID"},
+    {"run_id", "Print ID"},
+    {"print_name", "Print Name"},
+    {"filename", "Filename"},
+    {"status", "Status"},
+    {"quantity", "Items Printed"},
+    {"printer_id", "Printer ID"},
+    {"printer_name", "Printer"},
+    {"plate_id", "Plate"},
+    {"project_name", "Project"},
+    {"filament_type", "Filament Type"},
+    {"filament_color", "Filament Colour"},
+    {"filament_used_grams", "Filament (g)"},
+    {"print_time_seconds", "Print Time (s)"},
+    {"layer_height", "Layer Height (mm)"},
+    {"nozzle_diameter", "Nozzle (mm)"},
+    {"bed_temperature", "Bed Temp (\xC2\xB0" "C)"},
+    {"nozzle_temperature", "Nozzle Temp (\xC2\xB0" "C)"},
+    {"total_layers", "Total Layers"},
+    {"cost", "Cost"},
+    {"energy_kwh", "Energy (kWh)"},
+    {"energy_cost", "Energy Cost"},
+    {"wear_cost", "Wear Cost"},
+    {"designer", "Designer"},
+    {"tags", "Tags"},
+    {"notes", "Notes"},
+    {"failure_reason", "Failure Reason"},
+    {"user_verdict", "Outcome"},
+    {"duration_seconds", "Duration (s)"},
+    {"started_at", "Started At"},
+    {"completed_at", "Completed At"},
+    {"created_at", "Created At"},
+    {"created_by_username", "Started By"},
+    {"queue_item_id", "Queue Item ID"},
+};
+
+const ExportFieldDef kExportDefaultFields[] = {
+    {"id", ""}, {"run_id", ""}, {"print_name", ""}, {"filename", ""}, {"status", ""}, {"quantity", ""},
+    {"printer_id", ""}, {"printer_name", ""}, {"plate_id", ""}, {"project_name", ""}, {"filament_type", ""},
+    {"filament_color", ""}, {"filament_used_grams", ""}, {"print_time_seconds", ""}, {"layer_height", ""},
+    {"nozzle_diameter", ""}, {"bed_temperature", ""}, {"nozzle_temperature", ""}, {"total_layers", ""},
+    {"cost", ""}, {"designer", ""}, {"tags", ""}, {"notes", ""}, {"failure_reason", ""}, {"user_verdict", ""},
+    {"duration_seconds", ""}, {"started_at", ""}, {"completed_at", ""}, {"created_at", ""},
+    {"created_by_username", ""}, {"queue_item_id", ""},
+};
+
+const ExportFieldDef *export_find_field(const std::string &name) {
+  for (const auto &f : kExportFields) {
+    if (name == f.name) return &f;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+cJSON *bam_archives_export_csv_json(const char *format, const char *fields_csv, bool has_printer, int64_t printer_id,
+                                    bool has_project, int64_t project_id, const char *status_filter,
+                                    const char *date_from, const char *date_to, const char *search,
+                                    int64_t owner_user_id, std::string *csv_out, std::string *filename_out,
+                                    int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string fmt = format != nullptr ? format : "csv";
+  if (fmt != "csv" && fmt != "xlsx") return status_error(400, "Format must be 'csv' or 'xlsx'", status);
+  std::vector<const ExportFieldDef *> fields;
+  if (fields_csv != nullptr && fields_csv[0] != '\0') {
+    size_t pos = 0;
+    const std::string raw(fields_csv);
+    std::vector<std::string> unknown;
+    while (pos <= raw.size()) {
+      const size_t comma = raw.find(',', pos);
+      const std::string part = trim_copy(raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+      if (!part.empty()) {
+        const ExportFieldDef *def = export_find_field(part);
+        if (def == nullptr) unknown.push_back(part);
+        else fields.push_back(def);
+      }
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    if (!unknown.empty()) {
+      std::string detail = "Unknown export fields: ";
+      for (size_t i = 0; i < unknown.size(); i++) {
+        if (i > 0) detail += ", ";
+        detail += unknown[i];
+      }
+      return status_error(400, detail.c_str(), status);
+    }
+  }
+  if (fields.empty()) {
+    for (const auto &f : kExportDefaultFields) {
+      const ExportFieldDef *def = export_find_field(f.name);
+      if (def != nullptr) fields.push_back(def);
+    }
+  }
+  bool has_from = false, has_to = false;
+  int64_t from_sec = 0, to_sec = 0;
+  const std::string df = date_from != nullptr ? date_from : "";
+  const std::string dt = date_to != nullptr ? date_to : "";
+  if (!df.empty()) {
+    bool has_time = false;
+    if (!export_parse_datetime(df, &has_time, &from_sec)) {
+      return status_error(400, "Invalid date_from format", status);
+    }
+    has_from = true;
+  }
+  if (!dt.empty()) {
+    bool has_time = false;
+    if (!export_parse_datetime(dt, &has_time, &to_sec)) {
+      return status_error(400, "Invalid date_to format", status);
+    }
+    if (!has_time) to_sec += 86399;
+    has_to = true;
+  }
+  if (fmt == "xlsx") {
+    return status_error(500, "openpyxl is required for Excel export. Install with: pip install openpyxl", status);
+  }
+  struct Bind {
+    bool is_int;
+    int64_t i;
+    std::string s;
+  };
+  std::vector<Bind> binds;
+  std::string sql =
+      "SELECT a.id, a.print_name, a.filename, a.status, a.quantity, a.printer_id, p.name, "
+      "a.filament_type, a.filament_color, a.filament_used_grams, a.print_time_seconds, a.layer_height, "
+      "a.nozzle_diameter, a.bed_temperature, a.nozzle_temperature, a.total_layers, a.cost, a.designer, "
+      "a.tags, a.notes, a.failure_reason, a.user_verdict, a.started_at, a.completed_at, a.created_at, "
+      "u.username FROM print_archives a LEFT JOIN printers p ON p.id = a.printer_id "
+      "LEFT JOIN users u ON u.id = a.created_by_id WHERE a.deleted_at IS NULL";
+  if (owner_user_id != 0) {
+    sql += " AND a.created_by_id = ?";
+    binds.push_back({true, owner_user_id, ""});
+  }
+  if (has_project && project_id != 0) {
+    sql += " AND a.project_id = ?";
+    binds.push_back({true, project_id, ""});
+  }
+  if (has_printer && printer_id != 0) {
+    sql += " AND a.printer_id = ?";
+    binds.push_back({true, printer_id, ""});
+  }
+  if (search != nullptr && search[0] != '\0') {
+    sql += " AND (LOWER(COALESCE(a.print_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(a.filename, '')) LIKE LOWER(?) "
+           "OR LOWER(COALESCE(a.tags, '')) LIKE LOWER(?) OR LOWER(COALESCE(a.notes, '')) LIKE LOWER(?) "
+           "OR LOWER(COALESCE(a.designer, '')) LIKE LOWER(?))";
+    const std::string pattern = "%" + std::string(search) + "%";
+    for (int i = 0; i < 5; i++) binds.push_back({false, 0, pattern});
+  }
+  if (status_filter != nullptr && status_filter[0] != '\0') {
+    std::vector<std::string> tokens;
+    const std::string raw(status_filter);
+    size_t pos = 0;
+    while (pos <= raw.size()) {
+      const size_t comma = raw.find(',', pos);
+      const std::string part = trim_copy(raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+      if (!part.empty() && std::find(tokens.begin(), tokens.end(), part) == tokens.end()) tokens.push_back(part);
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    if (!tokens.empty()) {
+      sql += " AND a.status IN (";
+      for (size_t i = 0; i < tokens.size(); i++) {
+        if (i > 0) sql += ",";
+        sql += "?";
+        binds.push_back({false, 0, tokens[i]});
+      }
+      sql += ")";
+    }
+  }
+  sql += " ORDER BY a.created_at DESC;";
+  std::string out;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    for (const auto &f : fields) {
+      if (!out.empty()) out += ",";
+      out += export_csv_cell(f->label);
+    }
+    out += "\r\n";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to export archives", status);
+    }
+    for (size_t i = 0; i < binds.size(); i++) {
+      const int idx = static_cast<int>(i) + 1;
+      if (binds[i].is_int) sqlite3_bind_int64(st, idx, binds[i].i);
+      else sqlite3_bind_text(st, idx, binds[i].s.c_str(), static_cast<int>(binds[i].s.size()), SQLITE_TRANSIENT);
+    }
+    auto col_text = [st](int i, bool *present) -> std::string {
+      if (sqlite3_column_type(st, i) == SQLITE_NULL) {
+        *present = false;
+        return "";
+      }
+      *present = true;
+      const unsigned char *t = sqlite3_column_text(st, i);
+      return t != nullptr ? std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, i)))
+                          : std::string();
+    };
+    auto col_int = [st](int i, bool *present) -> int64_t {
+      if (sqlite3_column_type(st, i) == SQLITE_NULL) {
+        *present = false;
+        return 0;
+      }
+      *present = true;
+      return sqlite3_column_int64(st, i);
+    };
+    auto col_real = [st](int i, bool *present) -> double {
+      if (sqlite3_column_type(st, i) == SQLITE_NULL) {
+        *present = false;
+        return 0.0;
+      }
+      *present = true;
+      return sqlite3_column_double(st, i);
+    };
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      bool present = false;
+      const std::string created_raw = col_text(24, &present);
+      if (has_from || has_to) {
+        int64_t when = 0;
+        bool has_time = false;
+        if (!present || !export_parse_datetime(created_raw, &has_time, &when)) continue;
+        if (has_from && when < from_sec) continue;
+        if (has_to && when > to_sec) continue;
+      }
+      std::string line;
+      for (size_t fi = 0; fi < fields.size(); fi++) {
+        if (fi > 0) line += ",";
+        const std::string fname = fields[fi]->name;
+        bool is_string = true;
+        std::string value;
+        auto assign_text = [&](int i) {
+          bool p = false;
+          value = col_text(i, &p);
+          if (!p) value.clear();
+        };
+        auto assign_int = [&](int i) {
+          bool p = false;
+          const int64_t v = col_int(i, &p);
+          value = p ? std::to_string(v) : "";
+          is_string = false;
+        };
+        auto assign_real = [&](int i) {
+          bool p = false;
+          const double v = col_real(i, &p);
+          value = p ? export_num_real(v) : "";
+          is_string = false;
+        };
+        auto assign_ts = [&](int i) {
+          bool p = false;
+          const std::string raw = col_text(i, &p);
+          value = p ? export_iso_text(raw) : "";
+        };
+        if (fname == "id") assign_int(0);
+        else if (fname == "print_name") assign_text(1);
+        else if (fname == "filename") assign_text(2);
+        else if (fname == "status") assign_text(3);
+        else if (fname == "quantity") assign_int(4);
+        else if (fname == "printer_id") assign_int(5);
+        else if (fname == "printer_name") assign_text(6);
+        else if (fname == "filament_type") assign_text(7);
+        else if (fname == "filament_color") assign_text(8);
+        else if (fname == "filament_used_grams") assign_real(9);
+        else if (fname == "print_time_seconds") assign_int(10);
+        else if (fname == "layer_height") assign_real(11);
+        else if (fname == "nozzle_diameter") assign_real(12);
+        else if (fname == "bed_temperature") assign_int(13);
+        else if (fname == "nozzle_temperature") assign_int(14);
+        else if (fname == "total_layers") assign_int(15);
+        else if (fname == "cost") assign_real(16);
+        else if (fname == "designer") assign_text(17);
+        else if (fname == "tags") assign_text(18);
+        else if (fname == "notes") assign_text(19);
+        else if (fname == "failure_reason") assign_text(20);
+        else if (fname == "user_verdict") assign_text(21);
+        else if (fname == "started_at") assign_ts(22);
+        else if (fname == "completed_at") assign_ts(23);
+        else if (fname == "created_at") assign_ts(24);
+        else if (fname == "created_by_username") assign_text(25);
+        else if (fname == "duration_seconds") {
+          bool ps = false, pc = false;
+          const std::string s_raw = col_text(22, &ps);
+          const std::string c_raw = col_text(23, &pc);
+          int64_t s_sec = 0, c_sec = 0;
+          bool st = false, ct = false;
+          if (ps && pc && export_parse_datetime(s_raw, &st, &s_sec) && export_parse_datetime(c_raw, &ct, &c_sec) &&
+              c_sec > s_sec) {
+            value = std::to_string(c_sec - s_sec);
+          } else {
+            value.clear();
+          }
+          is_string = false;
+        } else {
+          value.clear();  // run_id, plate_id, project_name, energy_*, queue_item_id
+          is_string = fname == "project_name";
+        }
+        if (is_string) value = export_spreadsheet_text(value);
+        line += export_csv_cell(value);
+      }
+      out += line;
+      out += "\r\n";
+    }
+    sqlite3_finalize(st);
+  }
+  if (csv_out != nullptr) *csv_out = out;
+  if (filename_out != nullptr) *filename_out = "archives_export_" + export_timestamp_utc() + ".csv";
+  if (status != nullptr) *status = 200;
+  return nullptr;
 }
 
 namespace {
