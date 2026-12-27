@@ -103,6 +103,14 @@ struct PlateInfo {
   bool has_bed_type = false;
   std::string bed_type;
 };
+// One process setting the 3MF designer changed away from the system preset
+// (`project_settings.config` `different_settings_to_system[0]`).
+struct PlateDesignOverride {
+  std::string key;
+  std::string value_json;  // raw JSON of project_settings.config[key]
+  bool printer_coupled = false;
+  bool preset_defining = false;
+};
 struct PlatesResult {
   bool has_gcode = false;
   bool valid_zip = false;
@@ -111,6 +119,15 @@ struct PlatesResult {
   // build_volume} in that case (invalid zips return the full shape).
   bool early_minimal = false;
   bool has_mixed_filaments = false;
+  bool has_embedded_printer = false;
+  std::string embedded_printer;  // project_settings.config printer_settings_id
+  bool has_embedded_process = false;
+  std::string embedded_process;  // project_settings.config print_settings_id
+  bool has_build_volume = false;
+  double build_volume_x = 0.0, build_volume_y = 0.0, build_volume_z = 0.0;
+  std::vector<PlateDesignOverride> design_overrides;
+  // Per filament slot: the carryable changed setting values (strings).
+  std::vector<std::vector<std::pair<std::string, std::string>>> design_filament_setting_overrides;
   std::vector<PlateInfo> plates;
 };
 PlatesResult extract_plates(const uint8_t *data, size_t len);

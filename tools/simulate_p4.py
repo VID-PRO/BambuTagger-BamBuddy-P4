@@ -6182,13 +6182,204 @@ def _filament_requirements_from_bytes(content: bytes, plate_id: int | None,
             pass
 
 
+_PRINTER_COUPLED_EXACT = frozenset({
+    "default_acceleration", "independent_support_layer_height", "precise_z_height",
+    "travel_acceleration", "enable_wrapping_detection",
+})
+_PRINTER_COUPLED_SUBSTRINGS = (
+    "prime_tower", "_speed", "speed_", "acceleration", "_accel", "jerk", "fan_speed",
+    "_temperature", "temperature_",
+)
+_PRESET_DEFINING = frozenset({"layer_height", "initial_layer_print_height"})
+FILAMENT_SETTING_KEYS: dict[str, tuple[bool, float, float, bool]] = {
+    "nozzle_temperature": (True, 165, 360, False),
+    "nozzle_temperature_initial_layer": (True, 165, 360, False),
+    "filament_flow_ratio": (False, 0, 2, True),
+    "filament_retraction_length": (False, 0, 20, False),
+    "filament_max_volumetric_speed": (False, 0, 200, True),
+}
+_FILAMENT_DECIMAL = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?", re.ASCII)
+
+
+def _first_settings_id(value: object) -> str | None:
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+    return None
+
+
+def _extract_embedded_presets(project: dict | None) -> dict:
+    if not isinstance(project, dict):
+        return {"printer": None, "process": None}
+    return {"printer": _first_settings_id(project.get("printer_settings_id")),
+            "process": _first_settings_id(project.get("print_settings_id"))}
+
+
+def _extract_build_volume(project: dict | None) -> dict | None:
+    if not isinstance(project, dict):
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    area = project.get("printable_area")
+    for corner in area if isinstance(area, list) else []:
+        parts = corner.split("x") if isinstance(corner, str) else []
+        if len(parts) != 2:
+            continue
+        try:
+            x, y = float(parts[0]), float(parts[1])
+        except ValueError:
+            continue
+        if math.isfinite(x) and math.isfinite(y):
+            xs.append(x)
+            ys.append(y)
+    width = max(xs) - min(xs) if xs else 0.0
+    depth = max(ys) - min(ys) if ys else 0.0
+    has_area = width > 0 and depth > 0
+    height = project.get("printable_height")
+    if isinstance(height, list):
+        height = height[0] if height else None
+    try:
+        z = float(str(height))
+    except (TypeError, ValueError):
+        z = 0.0
+    has_height = math.isfinite(z) and z > 0
+    if not has_area and not has_height:
+        return None
+    return {"x": width if has_area else 256.0, "y": depth if has_area else 256.0,
+            "z": z if has_height else 256.0}
+
+
+def _is_printer_coupled(key: str) -> bool:
+    if key in _PRINTER_COUPLED_EXACT:
+        return True
+    lowered = key.lower()
+    return any(token in lowered for token in _PRINTER_COUPLED_SUBSTRINGS)
+
+
+def _split_changed_keys(entry: object) -> list[str]:
+    if not isinstance(entry, str):
+        return []
+    return [part.strip() for part in entry.split(";") if part.strip()]
+
+
+def _overrides_from_config(config: object) -> list[dict]:
+    if not isinstance(config, dict):
+        return []
+    changed = config.get("different_settings_to_system")
+    if not isinstance(changed, list) or not changed:
+        return []
+    filaments = config.get("filament_settings_id")
+    if isinstance(filaments, list) and len(changed) != len(filaments) + 2:
+        return []
+    out = []
+    for key in _split_changed_keys(changed[0]):
+        if key not in config:
+            continue
+        out.append({"key": key, "value": config[key],
+                    "printer_coupled": _is_printer_coupled(key),
+                    "preset_defining": key in _PRESET_DEFINING})
+    out.sort(key=lambda o: o["key"])
+    return out
+
+
+def _filament_number(value: object) -> int | float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not _FILAMENT_DECIMAL.fullmatch(text):
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            value = float(text)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return None
+
+
+def _normalise_filament_setting(key: str, value: object) -> str:
+    spec = FILAMENT_SETTING_KEYS[key]
+    number = _filament_number(value)
+    if number is None:
+        raise ValueError("not a number")
+    integer, minimum, maximum, min_excl = spec
+    if integer:
+        if isinstance(number, float) and not number.is_integer():
+            raise ValueError("not whole")
+        number = int(number)
+    too_low = number <= minimum if min_excl else number < minimum
+    if too_low or number > maximum:
+        raise ValueError("range")
+    return str(number)
+
+
+def _config_slot_entries(config: dict, key: str, slot: int, count: int) -> list[tuple[str | None, object]]:
+    values = config.get(key)
+    if not isinstance(values, list):
+        return []
+    names = config.get("filament_extruder_variant")
+    if not isinstance(names, list) or len(names) != len(values):
+        names = [None] * len(values)
+
+    def vname(name: object) -> str | None:
+        return name if isinstance(name, str) and name else None
+
+    if len(values) == count:
+        return [(vname(names[slot]), values[slot])]
+    owners = config.get("filament_self_index")
+    if isinstance(owners, list) and len(owners) == len(values):
+        return [(vname(name), value)
+                for owner, name, value in zip(owners, names, values) if str(owner) == str(slot + 1)]
+    return []
+
+
+def _file_filament_setting_overrides(config: object) -> list[dict[str, str]]:
+    if not isinstance(config, dict):
+        return []
+    changed = config.get("different_settings_to_system")
+    filaments = config.get("filament_settings_id")
+    if not isinstance(changed, list) or not isinstance(filaments, list) or len(changed) != len(filaments) + 2:
+        return []
+    count = len(filaments)
+    slots: list[dict[str, str]] = []
+    for slot in range(count):
+        values: dict[str, str] = {}
+        for key in _split_changed_keys(changed[slot + 1]):
+            if key not in FILAMENT_SETTING_KEYS:
+                continue
+            entries = _config_slot_entries(config, key, slot, count)
+            if not entries:
+                continue
+            usable: list[tuple[str | None, str]] = []
+            for name, raw in entries:
+                if raw == "nil":
+                    continue
+                try:
+                    usable.append((name, _normalise_filament_setting(key, raw)))
+                except ValueError:
+                    pass
+            if usable:
+                values[key] = usable[0][1]
+        slots.append(values)
+    return slots
+
+
 def _3mf_plates(content: bytes) -> dict:
     """Core plate metadata (mirrors upstream get_archive_plates /
     get_library_file_plates; mixed filaments, presets, design overrides and
     build volume are not parsed). `early_minimal` marks the upstream early
     return when a readable zip carries no plate metadata at all."""
     result: dict = {"valid_zip": False, "has_gcode": False, "early_minimal": False,
-                    "has_mixed_filaments": False, "plates": []}
+                    "has_mixed_filaments": False, "embedded_printer": None,
+                    "embedded_process": None, "build_volume": None,
+                    "design_overrides": [], "design_filament_setting_overrides": [],
+                    "plates": []}
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))
     except (zipfile.BadZipFile, OSError, ValueError):
@@ -6200,6 +6391,12 @@ def _3mf_plates(content: bytes) -> dict:
         names = zf.namelist()
         project = _read_project_settings(zf)
         result["has_mixed_filaments"] = bool(_proj_mixed_slot_ids(project))
+        presets = _extract_embedded_presets(project)
+        result["embedded_printer"] = presets["printer"]
+        result["embedded_process"] = presets["process"]
+        result["build_volume"] = _extract_build_volume(project)
+        result["design_overrides"] = _overrides_from_config(project)
+        result["design_filament_setting_overrides"] = _file_filament_setting_overrides(project)
         gcode_files = [n for n in names if n.startswith("Metadata/plate_") and n.endswith(".gcode")]
         result["has_gcode"] = bool(gcode_files)
         indices: list[int] = []
@@ -6406,7 +6603,7 @@ def _plates_response(kind: str, owner_id: int, filename: str, content: bytes, ar
     parsed = _3mf_plates(content)
     if parsed.get("early_minimal"):
         return {"archive_id" if archive_style else "file_id": owner_id, "filename": filename,
-                "plates": [], "is_multi_plate": False, "build_volume": None}
+                "plates": [], "is_multi_plate": False, "build_volume": parsed["build_volume"]}
     prefix = f"/api/v1/archives/{owner_id}" if archive_style else f"/api/v1/library/files/{owner_id}"
     plates = []
     for p in parsed["plates"]:
@@ -6431,8 +6628,10 @@ def _plates_response(kind: str, owner_id: int, filename: str, content: bytes, ar
     if archive_style:
         out["has_gcode"] = parsed["has_gcode"]
     out.update({
-        "embedded_printer": None, "embedded_process": None, "design_overrides": [],
-        "design_filament_setting_overrides": [], "build_volume": None,
+        "embedded_printer": parsed["embedded_printer"], "embedded_process": parsed["embedded_process"],
+        "design_overrides": parsed["design_overrides"],
+        "design_filament_setting_overrides": parsed["design_filament_setting_overrides"],
+        "build_volume": parsed["build_volume"],
     })
     return out
 

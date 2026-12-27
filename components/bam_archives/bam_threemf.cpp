@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -990,6 +991,359 @@ std::vector<FilamentReq> expand_to_project_slots(const cJSON *proj, const std::v
   return out;
 }
 
+
+// ---- plate metadata extras: presets, build volume, design overrides --------
+
+std::string lower_ascii_copy(const std::string &s) {
+  std::string out = s;
+  for (auto &c : out) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return out;
+}
+
+bool first_settings_id(const cJSON *value, std::string *out) {
+  if (value == nullptr) return false;
+  if (cJSON_IsString(value) && value->valuestring != nullptr) {
+    const std::string t = trim_ws(value->valuestring);
+    if (!t.empty()) {
+      *out = t;
+      return true;
+    }
+    return false;
+  }
+  if (cJSON_IsArray(value)) {
+    const cJSON *item = nullptr;
+    cJSON_ArrayForEach(item, value) {
+      if (cJSON_IsString(item) && item->valuestring != nullptr) {
+        const std::string t = trim_ws(item->valuestring);
+        if (!t.empty()) {
+          *out = t;
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool compute_build_volume(const cJSON *project, double *ox, double *oy, double *oz) {
+  if (project == nullptr) return false;
+  std::vector<double> xs, ys;
+  const cJSON *area = cJSON_GetObjectItemCaseSensitive(project, "printable_area");
+  if (cJSON_IsArray(area)) {
+    const cJSON *corner = nullptr;
+    cJSON_ArrayForEach(corner, area) {
+      if (!cJSON_IsString(corner) || corner->valuestring == nullptr) continue;
+      const std::string s = corner->valuestring;
+      const size_t xpos = s.find('x');
+      if (xpos == std::string::npos || s.find('x', xpos + 1) != std::string::npos) continue;
+      double x = 0.0, y = 0.0;
+      if (!parse_py_float(s.substr(0, xpos), &x) || !parse_py_float(s.substr(xpos + 1), &y)) continue;
+      if (!std::isfinite(x) || !std::isfinite(y)) continue;
+      xs.push_back(x);
+      ys.push_back(y);
+    }
+  }
+  double width = 0.0, depth = 0.0;
+  bool has_area = false;
+  if (!xs.empty()) {
+    const auto xr = std::minmax_element(xs.begin(), xs.end());
+    const auto yr = std::minmax_element(ys.begin(), ys.end());
+    width = *xr.second - *xr.first;
+    depth = *yr.second - *yr.first;
+    has_area = width > 0.0 && depth > 0.0;
+  }
+  const cJSON *height = cJSON_GetObjectItemCaseSensitive(project, "printable_height");
+  if (cJSON_IsArray(height)) {
+    height = cJSON_GetArraySize(height) > 0 ? cJSON_GetArrayItem(height, 0) : nullptr;
+  }
+  double z = 0.0;
+  bool has_height = false;
+  if (cJSON_IsNumber(height)) {
+    z = height->valuedouble;
+    has_height = std::isfinite(z) && z > 0.0;
+  } else if (cJSON_IsString(height) && height->valuestring != nullptr) {
+    double parsed = 0.0;
+    if (parse_py_float(height->valuestring, &parsed)) {
+      z = parsed;
+      has_height = std::isfinite(z) && z > 0.0;
+    }
+  }
+  if (!has_area && !has_height) return false;
+  *ox = has_area ? width : 256.0;
+  *oy = has_area ? depth : 256.0;
+  *oz = has_height ? z : 256.0;
+  return true;
+}
+
+bool is_printer_coupled(const std::string &key) {
+  static const char *const kExact[] = {
+      "default_acceleration", "independent_support_layer_height", "precise_z_height",
+      "travel_acceleration", "enable_wrapping_detection"};
+  for (const char *e : kExact) {
+    if (key == e) return true;
+  }
+  static const char *const kSubstrings[] = {
+      "prime_tower", "_speed", "speed_", "acceleration", "_accel", "jerk", "fan_speed", "_temperature",
+      "temperature_"};
+  const std::string lower = lower_ascii_copy(key);
+  for (const char *token : kSubstrings) {
+    if (lower.find(token) != std::string::npos) return true;
+  }
+  return false;
+}
+
+bool is_preset_defining(const std::string &key) {
+  return key == "layer_height" || key == "initial_layer_print_height";
+}
+
+void split_changed_keys(const cJSON *item, std::vector<std::string> *out) {
+  out->clear();
+  if (!cJSON_IsString(item) || item->valuestring == nullptr) return;
+  const std::string s = item->valuestring;
+  size_t start = 0;
+  while (start <= s.size()) {
+    const size_t semi = s.find(';', start);
+    const std::string part = semi == std::string::npos ? s.substr(start) : s.substr(start, semi - start);
+    const std::string t = trim_ws(part);
+    if (!t.empty()) out->push_back(t);
+    if (semi == std::string::npos) break;
+    start = semi + 1;
+  }
+}
+
+void extract_design_overrides(const cJSON *project, std::vector<PlateDesignOverride> *out) {
+  out->clear();
+  if (project == nullptr) return;
+  const cJSON *changed = cJSON_GetObjectItemCaseSensitive(project, "different_settings_to_system");
+  if (!cJSON_IsArray(changed) || cJSON_GetArraySize(changed) == 0) return;
+  const cJSON *filaments = cJSON_GetObjectItemCaseSensitive(project, "filament_settings_id");
+  if (cJSON_IsArray(filaments) && cJSON_GetArraySize(changed) != cJSON_GetArraySize(filaments) + 2) return;
+  std::vector<std::string> keys;
+  split_changed_keys(cJSON_GetArrayItem(changed, 0), &keys);
+  for (const auto &key : keys) {
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(project, key.c_str());
+    if (value == nullptr) continue;
+    char *raw = cJSON_PrintUnformatted(value);
+    if (raw == nullptr) continue;
+    PlateDesignOverride o;
+    o.key = key;
+    o.value_json = raw;
+    cJSON_free(raw);
+    o.printer_coupled = is_printer_coupled(key);
+    o.preset_defining = is_preset_defining(key);
+    out->push_back(o);
+  }
+  std::stable_sort(out->begin(), out->end(),
+                   [](const PlateDesignOverride &a, const PlateDesignOverride &b) { return a.key < b.key; });
+}
+
+std::string format_py_float(double d) {
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%.15g", d);
+  std::string s(buf);
+  if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+      s.find('E') == std::string::npos) {
+    s += ".0";
+  }
+  return s;
+}
+
+bool is_filament_setting_key(const std::string &key) {
+  return key == "nozzle_temperature" || key == "nozzle_temperature_initial_layer" ||
+         key == "filament_flow_ratio" || key == "filament_retraction_length" ||
+         key == "filament_max_volumetric_speed";
+}
+
+// Python `_DECIMAL` from filament_setting_overrides.py (ASCII plain decimal).
+bool match_plain_decimal(const std::string &s) {
+  size_t i = 0;
+  if (i < s.size() && (s[i] == '+' || s[i] == '-')) i++;
+  size_t n1 = 0;
+  while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+    i++;
+    n1++;
+  }
+  if (i < s.size() && s[i] == '.') {
+    i++;
+    size_t n2 = 0;
+    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+      i++;
+      n2++;
+    }
+    if (n1 == 0 && n2 == 0) return false;
+  } else if (n1 == 0) {
+    return false;
+  }
+  if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+    i++;
+    if (i < s.size() && (s[i] == '+' || s[i] == '-')) i++;
+    size_t ne = 0;
+    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+      i++;
+      ne++;
+    }
+    if (ne == 0) return false;
+  }
+  return i == s.size();
+}
+
+bool normalise_filament_setting(const std::string &key, const cJSON *raw, std::string *out) {
+  bool integer = false;
+  double minv = 0.0, maxv = 0.0;
+  bool min_excl = false;
+  if (key == "nozzle_temperature" || key == "nozzle_temperature_initial_layer") {
+    integer = true;
+    minv = 165.0;
+    maxv = 360.0;
+  } else if (key == "filament_flow_ratio") {
+    minv = 0.0;
+    maxv = 2.0;
+    min_excl = true;
+  } else if (key == "filament_retraction_length") {
+    minv = 0.0;
+    maxv = 20.0;
+  } else if (key == "filament_max_volumetric_speed") {
+    minv = 0.0;
+    maxv = 200.0;
+    min_excl = true;
+  } else {
+    return false;
+  }
+  if (raw == nullptr || cJSON_IsBool(raw)) return false;
+  double number = 0.0;
+  bool is_float = false;
+  if (cJSON_IsString(raw)) {
+    const std::string text = trim_ws(raw->valuestring != nullptr ? raw->valuestring : "");
+    if (!match_plain_decimal(text)) return false;
+    const bool has_dot_or_exp = text.find('.') != std::string::npos || text.find('e') != std::string::npos ||
+                                text.find('E') != std::string::npos;
+    if (!has_dot_or_exp) {
+      errno = 0;
+      char *endp = nullptr;
+      const long long iv = strtoll(text.c_str(), &endp, 10);
+      if (errno == ERANGE || endp == text.c_str()) return false;
+      number = static_cast<double>(iv);
+      is_float = false;
+    } else {
+      char *endp = nullptr;
+      const double d = strtod(text.c_str(), &endp);
+      if (endp == text.c_str() || !std::isfinite(d)) return false;
+      number = d;
+      is_float = true;
+    }
+  } else if (cJSON_IsNumber(raw)) {
+    number = raw->valuedouble;
+    if (!std::isfinite(number)) return false;
+    // cJSON does not keep int vs float lexical type; integral numbers behave as ints.
+    is_float = !(std::floor(number) == number && std::fabs(number) < 9e15);
+  } else {
+    return false;
+  }
+  if (integer) {
+    if (is_float && std::floor(number) != number) return false;
+    const double iv = std::floor(number);
+    if (iv < minv || iv > maxv) return false;
+    *out = std::to_string(static_cast<long long>(iv));
+    return true;
+  }
+  if (min_excl) {
+    if (!(number > minv) || number > maxv) return false;
+  } else {
+    if (number < minv || number > maxv) return false;
+  }
+  *out = is_float ? format_py_float(number) : std::to_string(static_cast<long long>(number));
+  return true;
+}
+
+bool json_owner_matches(const cJSON *owner, int slot1) {
+  const std::string want = std::to_string(slot1);
+  if (cJSON_IsString(owner) && owner->valuestring != nullptr) return std::string(owner->valuestring) == want;
+  if (cJSON_IsNumber(owner)) {
+    const double d = owner->valuedouble;
+    if (std::floor(d) == d && std::fabs(d) < 9e15) return std::to_string(static_cast<long long>(d)) == want;
+    return format_py_float(d) == want;
+  }
+  if (cJSON_IsBool(owner)) return std::string(cJSON_IsTrue(owner) ? "True" : "False") == want;
+  return false;
+}
+
+void config_slot_entries(const cJSON *config, const std::string &key, int slot, int count,
+                         std::vector<std::pair<std::string, const cJSON *>> *out) {
+  out->clear();
+  const cJSON *values = cJSON_GetObjectItemCaseSensitive(config, key.c_str());
+  if (!cJSON_IsArray(values)) return;
+  const int n = cJSON_GetArraySize(values);
+  const cJSON *names = cJSON_GetObjectItemCaseSensitive(config, "filament_extruder_variant");
+  if (!cJSON_IsArray(names) || cJSON_GetArraySize(names) != n) names = nullptr;
+  auto variant_name = [&](int i) -> std::string {
+    if (names == nullptr || i < 0 || i >= n) return "";
+    const cJSON *nm = cJSON_GetArrayItem(names, i);
+    if (cJSON_IsString(nm) && nm->valuestring != nullptr && nm->valuestring[0] != '\0') {
+      return nm->valuestring;
+    }
+    return "";
+  };
+  if (n == count) {
+    out->emplace_back(variant_name(slot), cJSON_GetArrayItem(values, slot));
+    return;
+  }
+  const cJSON *owners = cJSON_GetObjectItemCaseSensitive(config, "filament_self_index");
+  if (cJSON_IsArray(owners) && cJSON_GetArraySize(owners) == n) {
+    for (int i = 0; i < n; i++) {
+      if (json_owner_matches(cJSON_GetArrayItem(owners, i), slot + 1)) {
+        out->emplace_back(variant_name(i), cJSON_GetArrayItem(values, i));
+      }
+    }
+  }
+}
+
+void extract_file_filament_overrides(
+    const cJSON *project, std::vector<std::vector<std::pair<std::string, std::string>>> *out) {
+  out->clear();
+  if (project == nullptr) return;
+  const cJSON *changed = cJSON_GetObjectItemCaseSensitive(project, "different_settings_to_system");
+  const cJSON *filaments = cJSON_GetObjectItemCaseSensitive(project, "filament_settings_id");
+  if (!cJSON_IsArray(changed) || !cJSON_IsArray(filaments)) return;
+  if (cJSON_GetArraySize(changed) != cJSON_GetArraySize(filaments) + 2) return;
+  const int count = cJSON_GetArraySize(filaments);
+  for (int slot = 0; slot < count; slot++) {
+    std::vector<std::pair<std::string, std::string>> values;
+    std::vector<std::string> keys;
+    split_changed_keys(cJSON_GetArrayItem(changed, slot + 1), &keys);
+    for (const auto &key : keys) {
+      if (!is_filament_setting_key(key)) continue;
+      std::vector<std::pair<std::string, const cJSON *>> entries;
+      config_slot_entries(project, key, slot, count, &entries);
+      if (entries.empty()) continue;
+      bool any_usable = false;
+      std::string first_value;
+      for (const auto &en : entries) {
+        const cJSON *raw = en.second;
+        if (cJSON_IsString(raw) && raw->valuestring != nullptr && std::string(raw->valuestring) == "nil") continue;
+        std::string norm;
+        if (normalise_filament_setting(key, raw, &norm)) {
+          any_usable = true;
+          first_value = norm;
+          break;
+        }
+      }
+      if (!any_usable) continue;
+      bool updated = false;
+      for (auto &kv : values) {
+        if (kv.first == key) {
+          kv.second = first_value;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) values.emplace_back(key, first_value);
+    }
+    out->push_back(values);
+  }
+}
+
 }  // namespace
 
 PlatesResult extract_plates(const uint8_t *data, size_t len) {
@@ -1000,6 +1354,21 @@ PlatesResult extract_plates(const uint8_t *data, size_t len) {
   result.valid_zip = true;
   cJSON *project = parse_project_settings(index);
   result.has_mixed_filaments = !mixed_slot_ids(project).empty();
+  if (project != nullptr) {
+    std::string v;
+    if (first_settings_id(cJSON_GetObjectItemCaseSensitive(project, "printer_settings_id"), &v)) {
+      result.has_embedded_printer = true;
+      result.embedded_printer = v;
+    }
+    if (first_settings_id(cJSON_GetObjectItemCaseSensitive(project, "print_settings_id"), &v)) {
+      result.has_embedded_process = true;
+      result.embedded_process = v;
+    }
+    result.has_build_volume = compute_build_volume(project, &result.build_volume_x, &result.build_volume_y,
+                                                   &result.build_volume_z);
+    extract_design_overrides(project, &result.design_overrides);
+    extract_file_filament_overrides(project, &result.design_filament_setting_overrides);
+  }
 
   // Plate index discovery: numbered plate G-code members first; only when the
   // archive holds no `Metadata/plate_*.gcode` at all falls back to plate JSON/PNG.

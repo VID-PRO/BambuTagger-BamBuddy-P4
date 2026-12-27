@@ -341,9 +341,9 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   shape when a readable ZIP has no plate metadata or library filename isn't `.3mf`; malformed
   `slice_info.config` / bad filament id or `used_m` abort to full empty-plate shape; signed
   plate-thumbnail index serving `Metadata/plate_<n>.png` via the existing media-token/header
-  ownership gate; plates now also compute `mixed_filaments`/`has_mixed_filaments` (sliced
-  per-plate entries with sublayer ratio/gradient recipes, unsliced all project mixes), while
-  embedded presets, design overrides and build volume stay empty/null; simulator +
+  ownership gate; plates also compute `mixed_filaments`/`has_mixed_filaments` (sliced
+  per-plate entries with sublayer ratio/gradient recipes, unsliced all project mixes),
+  embedded presets, build volume and design/filament-setting overrides; simulator +
   `tests/test_simulator_plates.py`
 - [x] Filament requirements + mixed filaments (`GET /api/v1/archives/{id}/filament-requirements`,
   `GET /api/v1/library/files/{id}/filament-requirements`; schema stays v15 / 30 tables):
@@ -358,11 +358,26 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   used_m keep partial rows (mixed + layer flag survive); query validation + ownership/API-key
   gates; simulator + `tests/test_simulator_filament_requirements.py` (slicer sidecar preview,
   3MF geometry slot scoping and nozzle/rack annotations deferred)
+- [x] Plate metadata extras (archives/library `/plates`; schema stays v15 / 30 tables):
+  `embedded_printer`/`embedded_process` from `printer_settings_id`/`print_settings_id`
+  (string or first non-empty list entry, trimmed); `build_volume` `{x, y, z}` from
+  `printable_area` `"XxY"` corner spans + `printable_height` (256 defaults per missing side,
+  `null` without area or positive height, also carried in the early-minimal no-plate shape);
+  `design_overrides` from `different_settings_to_system[0]` sorted by key with raw values,
+  printer-coupled exact/substring rules and preset-defining flags; per-slot
+  `design_filament_setting_overrides` for `nozzle_temperature[_initial_layer]` (int 165..360),
+  `filament_flow_ratio` (>0..2), `filament_retraction_length` (0..20),
+  `filament_max_volumetric_speed` (>0..200) normalised as numeric strings (string/number
+  inputs, plain decimals, `nil`/out-of-range/invalid skipped, first usable value, per-slot or
+  dual-nozzle `filament_self_index` layout, `{}` for slots without values; wrong
+  `different_settings_to_system` length disables both override lists); extras stay on
+  malformed `slice_info.config` full-shape aborts; simulator +
+  `tests/test_simulator_plate_extras.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
-  `get_status` replies, assignment auto-configure), archive merge/search/stats + plate
-  preset/override/build-volume extras + `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
+  `get_status` replies, assignment auto-configure), archive merge/search/stats +
+  `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
   batches/cross-model variants/history/todo (+ toasts), library variant-group queue matching,
   external folders/sweeper/non-3MF files, remaining media/print routes, filament-requirements
   slicer preview/geometry/additive-nozzle extras, printer/filament scope enforcement including

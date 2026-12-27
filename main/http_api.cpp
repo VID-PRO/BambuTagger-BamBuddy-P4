@@ -2007,14 +2007,29 @@ bool parse_plate_query(httpd_req_t *req, int64_t *plate_out, bool *has_plate) {
   return true;
 }
 
-cJSON *plates_minimal_json(const char *id_key, int64_t id, const std::string &filename) {
+cJSON *build_volume_json(bool has, double x, double y, double z) {
+  if (!has) return nullptr;
+  cJSON *bv = cJSON_CreateObject();
+  if (bv == nullptr) return nullptr;
+  cJSON_AddNumberToObject(bv, "x", x);
+  cJSON_AddNumberToObject(bv, "y", y);
+  cJSON_AddNumberToObject(bv, "z", z);
+  return bv;
+}
+
+cJSON *plates_minimal_json(const char *id_key, int64_t id, const std::string &filename,
+                           const bamthreemf::PlatesResult *pr) {
   cJSON *o = cJSON_CreateObject();
   if (o == nullptr) return nullptr;
   cJSON_AddNumberToObject(o, id_key, static_cast<double>(id));
   cJSON_AddStringToObject(o, "filename", filename.c_str());
   cJSON_AddItemToObject(o, "plates", cJSON_CreateArray());
   cJSON_AddBoolToObject(o, "is_multi_plate", false);
-  cJSON_AddNullToObject(o, "build_volume");
+  cJSON *bv = pr != nullptr ? build_volume_json(pr->has_build_volume, pr->build_volume_x, pr->build_volume_y,
+                                                pr->build_volume_z)
+                            : nullptr;
+  if (bv != nullptr) cJSON_AddItemToObject(o, "build_volume", bv);
+  else cJSON_AddNullToObject(o, "build_volume");
   return o;
 }
 
@@ -2084,7 +2099,7 @@ cJSON *filament_requirements_to_json(const bamthreemf::FilamentRequirementsResul
 
 cJSON *plates_result_to_json(const bamthreemf::PlatesResult &pr, const char *id_key, int64_t id,
                              const std::string &filename, const std::string &thumb_prefix, bool archive_style) {
-  if (pr.early_minimal) return plates_minimal_json(id_key, id, filename);
+  if (pr.early_minimal) return plates_minimal_json(id_key, id, filename, &pr);
   cJSON *o = cJSON_CreateObject();
   if (o == nullptr) return nullptr;
   cJSON_AddNumberToObject(o, id_key, static_cast<double>(id));
@@ -2133,13 +2148,32 @@ cJSON *plates_result_to_json(const bamthreemf::PlatesResult &pr, const char *id_
   cJSON_AddBoolToObject(o, "is_multi_plate", pr.plates.size() > 1);
   cJSON_AddBoolToObject(o, "has_mixed_filaments", pr.has_mixed_filaments);
   if (archive_style) cJSON_AddBoolToObject(o, "has_gcode", pr.has_gcode);
-  cJSON_AddNullToObject(o, "embedded_printer");
-  cJSON_AddNullToObject(o, "embedded_process");
-  cJSON *empty_over = cJSON_CreateArray();
-  cJSON_AddItemToObject(o, "design_overrides", empty_over);
-  cJSON *empty_fil = cJSON_CreateArray();
-  cJSON_AddItemToObject(o, "design_filament_setting_overrides", empty_fil);
-  cJSON_AddNullToObject(o, "build_volume");
+  if (pr.has_embedded_printer) cJSON_AddStringToObject(o, "embedded_printer", pr.embedded_printer.c_str());
+  else cJSON_AddNullToObject(o, "embedded_printer");
+  if (pr.has_embedded_process) cJSON_AddStringToObject(o, "embedded_process", pr.embedded_process.c_str());
+  else cJSON_AddNullToObject(o, "embedded_process");
+  cJSON *overrides = cJSON_CreateArray();
+  for (const auto &d : pr.design_overrides) {
+    cJSON *do_obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(do_obj, "key", d.key.c_str());
+    cJSON *val = cJSON_Parse(d.value_json.c_str());
+    if (val != nullptr) cJSON_AddItemToObject(do_obj, "value", val);
+    else cJSON_AddNullToObject(do_obj, "value");
+    cJSON_AddBoolToObject(do_obj, "printer_coupled", d.printer_coupled);
+    cJSON_AddBoolToObject(do_obj, "preset_defining", d.preset_defining);
+    cJSON_AddItemToArray(overrides, do_obj);
+  }
+  cJSON_AddItemToObject(o, "design_overrides", overrides);
+  cJSON *fil_overrides = cJSON_CreateArray();
+  for (const auto &slot : pr.design_filament_setting_overrides) {
+    cJSON *slot_obj = cJSON_CreateObject();
+    for (const auto &kv : slot) cJSON_AddStringToObject(slot_obj, kv.first.c_str(), kv.second.c_str());
+    cJSON_AddItemToArray(fil_overrides, slot_obj);
+  }
+  cJSON_AddItemToObject(o, "design_filament_setting_overrides", fil_overrides);
+  cJSON *bv = build_volume_json(pr.has_build_volume, pr.build_volume_x, pr.build_volume_y, pr.build_volume_z);
+  if (bv != nullptr) cJSON_AddItemToObject(o, "build_volume", bv);
+  else cJSON_AddNullToObject(o, "build_volume");
   return o;
 }
 
@@ -3001,7 +3035,7 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
     }
     const std::string lower_name = archive_lower(fname);
     if (lower_name.size() < 4 || lower_name.compare(lower_name.size() - 4, 4, ".3mf") != 0) {
-      cJSON *resp = plates_minimal_json("file_id", id, fname);
+      cJSON *resp = plates_minimal_json("file_id", id, fname, nullptr);
       return send_api_result(req, resp, 200, false);
     }
     const bamthreemf::PlatesResult pr =

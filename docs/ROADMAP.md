@@ -204,6 +204,18 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       gates; plate `mixed_filaments`/`has_mixed_filaments` populated (sliced per-plate,
       unsliced all project mixes, geometry scoping + sidecar preview + nozzle/rack annotations
       deferred); simulator + `tests/test_simulator_filament_requirements.py`.
+- [x] **Phase 2c: plate metadata extras** (archives/library `/plates`,
+      `docs/ARCHIVES.md` + `docs/LIBRARY.md`): `embedded_printer` / `embedded_process` from
+      `printer_settings_id` / `print_settings_id` (string or first non-empty list entry),
+      `build_volume` from `printable_area` spans + `printable_height` (256 defaults when only
+      one side is stated, `null` without either; carried into the early-minimal no-plate
+      shape), `design_overrides` from `different_settings_to_system[0]` sorted by key with
+      `printer_coupled`/`preset_defining` classification and raw values, per-slot
+      `design_filament_setting_overrides` for temperature/flow/retraction/volumetric-speed keys
+      (numeric string normalisation, ranges, `nil` skip, single-value-per-slot and dual-nozzle
+      `filament_self_index` layouts, first usable value, empty object for empty slots; layout
+      length guard disables both override lists); project-settings extras survive malformed
+      `slice_info.config` aborts; simulator + `tests/test_simulator_plate_extras.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

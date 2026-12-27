@@ -313,6 +313,13 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   invalid UTF-8 / bad filament id / bad used_m partial rows, query validation, ownership +
   API-key scopes, SD-missing, plates `mixed_filaments`/`has_mixed_filaments` for sliced,
   unsliced, malformed and no-mix files
+- `tests/test_simulator_plate_extras.py` - embedded preset names (string/list/fallback/invalid),
+  build volume rules (areas, decimals/negative corners, height defaults, invalid/NaN/bool,
+  early-minimal shape carrying computed build volume), project-settings design overrides
+  (layout mismatch, missing `filament_settings_id`, classification edge cases), per-slot
+  filament setting overrides (validation matrix, integer/float/string/bool/nil/number inputs,
+  slot layouts, dual-nozzle `filament_self_index` + `filament_extruder_variant`, first usable
+  value), malformed `slice_info` keeping extras, invalid ZIP defaults and non-3MF library shape
 - `tests/test_simulator_plates.py` - archive + library multi-plate responses (gcode discovery,
   JSON/PNG fallback, `model_settings`/`slice_info`/`plate_*.json` name/object precedence,
   filaments sorting/rounding/used flags, thumbnails, archive-only `bed_type`/`has_gcode`),
