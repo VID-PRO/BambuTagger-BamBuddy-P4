@@ -320,6 +320,9 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
   per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
   cloning + candidate-file read gates, library-read ownership
+- `tests/test_simulator_projects_export.py` - project JSON/ZIP export with linked folder/file
+  visibility scopes, JSON import validation and folder linking, ZIP/JSON file import, path
+  traversal rejection, auth gates
 - `tests/test_simulator_projects_activity.py` - project archive/queue listings with owner
   scopes, file-progress run/queue counters and scope rules, timeline events (runs, legacy
   archives, queue items, ordering/limit, scope)

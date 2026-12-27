@@ -2481,6 +2481,83 @@ bool rewrite_zip_replace_entry(const uint8_t *data, size_t len, const std::strin
   return true;
 }
 
+bool build_zip_store(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &entries,
+                     std::vector<uint8_t> *out) {
+  if (out == nullptr || entries.size() > 0xFFFF) return false;
+  struct Written {
+    std::string name;
+    uint32_t crc = 0;
+    uint32_t size = 0;
+    uint32_t offset = 0;
+  };
+  std::vector<Written> written;
+  written.reserve(entries.size());
+  std::vector<uint8_t> buf;
+  auto fail = [&buf]() {
+    buf.clear();
+    buf.shrink_to_fit();
+    return false;
+  };
+  for (const auto &entry : entries) {
+    const std::string &name = entry.first;
+    const std::vector<uint8_t> &content = entry.second;
+    if (content.size() > 0xFFFFFFFFu || name.size() > 0xFFFF) return fail();
+    Written w;
+    w.name = name;
+    w.size = static_cast<uint32_t>(content.size());
+    w.crc = crc32_bytes(content.data(), content.size());
+    w.offset = static_cast<uint32_t>(buf.size());
+    if (buf.size() + 30 + name.size() + content.size() > 0xFFFFFFFFu) return fail();
+    append_u32(buf, kSigLocal);
+    append_u16(buf, 20);
+    append_u16(buf, 0x0800);
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u16(buf, 0x21);
+    append_u32(buf, w.crc);
+    append_u32(buf, w.size);
+    append_u32(buf, w.size);
+    append_u16(buf, static_cast<uint16_t>(name.size()));
+    append_u16(buf, 0);
+    buf.insert(buf.end(), name.begin(), name.end());
+    buf.insert(buf.end(), content.begin(), content.end());
+    written.push_back(std::move(w));
+  }
+  const uint32_t cd_offset = static_cast<uint32_t>(buf.size());
+  for (const auto &w : written) {
+    if (buf.size() + 46 + w.name.size() > 0xFFFFFFFFu) return fail();
+    append_u32(buf, kSigCentral);
+    append_u16(buf, 20);
+    append_u16(buf, 20);
+    append_u16(buf, 0x0800);
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u16(buf, 0x21);
+    append_u32(buf, w.crc);
+    append_u32(buf, w.size);
+    append_u32(buf, w.size);
+    append_u16(buf, static_cast<uint16_t>(w.name.size()));
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u32(buf, 0);
+    append_u32(buf, w.offset);
+    buf.insert(buf.end(), w.name.begin(), w.name.end());
+  }
+  const uint32_t cd_size = static_cast<uint32_t>(buf.size()) - cd_offset;
+  append_u32(buf, kSigEocd);
+  append_u16(buf, 0);
+  append_u16(buf, 0);
+  append_u16(buf, static_cast<uint16_t>(written.size()));
+  append_u16(buf, static_cast<uint16_t>(written.size()));
+  append_u32(buf, cd_size);
+  append_u32(buf, cd_offset);
+  append_u16(buf, 0);
+  *out = std::move(buf);
+  return true;
+}
+
 bool update_project_page_xml(const std::string &xml, const cJSON *updates, std::string *out) {
   if (updates == nullptr || !cJSON_IsObject(updates) || out == nullptr) return false;
   struct UpdateMap {

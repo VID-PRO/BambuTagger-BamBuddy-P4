@@ -5463,11 +5463,15 @@ esp_err_t library_files_add_to_queue_handler(httpd_req_t *req) {
 // ---- /api/v1/projects (Phase 2c: schema v23) --------------------------------
 
 void projects_actor_fill(httpd_req_t *req, const bam_auth_caller_t &caller, bam_projects_actor_t *actor) {
-  (void)req;
   *actor = {};
   actor->auth_enabled = caller.auth_enabled;
   actor->has_user = caller.has_user;
   actor->user_id = caller.has_user ? caller.user_id : 0;
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  actor->library_read_all = request_caller_can(authorization, api_key, "library:read_all");
+  actor->library_read_own = request_caller_can(authorization, api_key, "library:read_own");
+  actor->library_update_all = request_caller_can(authorization, api_key, "library:update_all");
   if (!caller.auth_enabled || !caller.has_user) {
     actor->archives_read_all = actor->archives_read_own = true;
     actor->archives_update_all = actor->archives_update_own = true;
@@ -5524,8 +5528,12 @@ esp_err_t projects_read_handler(httpd_req_t *req) {
     mode = 4;
   } else if (segs.size() == 2 && parse_positive_id(segs[0], &id) &&
              (segs[1] == "archives" || segs[1] == "queue" || segs[1] == "file-progress" ||
-              segs[1] == "timeline")) {
-    mode = segs[1] == "archives" ? 5 : segs[1] == "queue" ? 6 : segs[1] == "file-progress" ? 7 : 8;
+              segs[1] == "timeline" || segs[1] == "export")) {
+    mode = segs[1] == "archives" ? 5
+         : segs[1] == "queue" ? 6
+         : segs[1] == "file-progress" ? 7
+         : segs[1] == "timeline" ? 8
+         : 9;
   } else {
     return send_error_json(req, 404, "Not Found");
   }
@@ -5590,6 +5598,22 @@ esp_err_t projects_read_handler(httpd_req_t *req) {
     bam_projects_actor_t actor = {};
     projects_actor_fill(req, caller, &actor);
     resp = bam_projects_timeline_json(id, limit, &actor, &status);
+  } else if (mode == 9) {
+    std::string fmt = "zip";
+    query_value(req, "format", fmt);
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    if (fmt == "json") {
+      resp = bam_projects_export_json(id, &actor, &status);
+    } else {
+      std::string zip, filename;
+      cJSON *err = bam_projects_export_zip_json(id, &actor, &zip, &filename, &status);
+      if (err != nullptr) return send_api_result(req, err, status, false);
+      const std::string disp = content_disposition_header("attachment", filename);
+      httpd_resp_set_type(req, "application/zip");
+      httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+      return httpd_resp_send(req, zip.empty() ? "" : zip.data(), zip.size());
+    }
   }
   return send_api_result(req, resp, status, false);
 }
@@ -5600,6 +5624,41 @@ esp_err_t projects_create_handler(httpd_req_t *req) {
   int mode = 0;  // 0 create, 1 from-template, 2 create-template, 3 bom, 4 cover, 5 add-archives,
                  // 6 remove-archives, 7 add-queue
   int64_t template_id = 0;
+  if (!segs.empty() && segs[0] == "import") {
+    if (!(segs.size() == 1 || (segs.size() == 2 && segs[1] == "file"))) {
+      return send_error_json(req, 404, "Not Found");
+    }
+    static const char *const import_perms[] = {"projects:create"};
+    bam_auth_caller_t import_caller = {};
+    esp_err_t import_err = ESP_OK;
+    if (!gate_or_respond(req, import_perms, 1, false, false, &import_caller, &import_err)) return import_err;
+    bam_projects_actor_t import_actor = {};
+    projects_actor_fill(req, import_caller, &import_actor);
+    int status = 500;
+    cJSON *resp = nullptr;
+    if (segs.size() == 1) {
+      cJSON *doc = nullptr;
+      if (!read_json_object(req, &doc, &import_err)) return import_err;
+      resp = bam_projects_import_json(doc, &import_actor, &status);
+      cJSON_Delete(doc);
+    } else {
+      if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+      if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
+        return send_error_json(req, 413, "File too large");
+      }
+      std::string body;
+      if (!read_body_limit(req, kMaxArchiveUploadBytes, body)) {
+        return send_error_json(req, 400, "Invalid request body");
+      }
+      MultipartFile part;
+      if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part) || !part.found) {
+        return send_error_json(req, 400, "Invalid request body");
+      }
+      resp = bam_projects_import_file_json(reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                           part.filename.c_str(), &import_actor, &status);
+    }
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.empty()) {
     mode = 0;
   } else if (segs.size() == 2 && segs[0] == "from-template" && parse_positive_id(segs[1], &template_id)) {

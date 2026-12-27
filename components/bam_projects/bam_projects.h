@@ -26,6 +26,9 @@ typedef struct {
   bool queue_update_own;
   bool queue_read_all;
   bool queue_read_own;
+  bool library_read_all;
+  bool library_read_own;
+  bool library_update_all;
 } bam_projects_actor_t;
 
 esp_err_t bam_projects_init(const char *data_dir);
@@ -61,9 +64,15 @@ cJSON *bam_projects_queue_json(int64_t project_id, const bam_projects_actor_t *a
 cJSON *bam_projects_file_progress_json(int64_t project_id, const bam_projects_actor_t *actor, int *status);
 cJSON *bam_projects_timeline_json(int64_t project_id, int64_t limit, const bam_projects_actor_t *actor,
                                   int *status);
+cJSON *bam_projects_export_json(int64_t project_id, const bam_projects_actor_t *actor, int *status);
+cJSON *bam_projects_import_json(const cJSON *body, const bam_projects_actor_t *actor, int *status);
+cJSON *bam_projects_import_file_json(const uint8_t *data, size_t len, const char *filename,
+                                     const bam_projects_actor_t *actor, int *status);
 
 #ifdef __cplusplus
 }
 #include <string>
 cJSON *bam_projects_get_cover(int64_t project_id, std::string *bytes, std::string *content_type, int *status);
+cJSON *bam_projects_export_zip_json(int64_t project_id, const bam_projects_actor_t *actor, std::string *zip_bytes,
+                                    std::string *filename, int *status);
 #endif

@@ -558,6 +558,9 @@ batches implemented; library-file sources since the library slice)
 - [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
   client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
   file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
+- [x] Project export/import: `/projects/{id}/export?format=json|zip`, `/projects/import`,
+  `/projects/import/file` (JSON/ZIP, linked library files, path safety, scopes); simulator +
+  `tests/test_simulator_projects_export.py`
 - [x] Project activity: `/projects/{id}/archives`, `/projects/{id}/queue` (owner-scoped),
   `/projects/{id}/file-progress`, `/projects/{id}/timeline`; simulator +
   `tests/test_simulator_projects_activity.py`

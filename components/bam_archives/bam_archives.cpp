@@ -1874,7 +1874,7 @@ cJSON *print_log_entry_json_from_stmt(sqlite3_stmt *st) {
 }
 
 void print_log_mirror_latest(sqlite3 *db, int64_t archive_id) {
-  bool has_printer = false, has_verdict = false, has_source = false;
+  bool has_verdict = false, has_source = false;
   int64_t archive_printer = 0;
   std::string archive_verdict, archive_source;
   {
@@ -1886,7 +1886,6 @@ void print_log_mirror_latest(sqlite3 *db, int64_t archive_id) {
       sqlite3_finalize(st);
       return;
     }
-    has_printer = sqlite3_column_type(st, 0) != SQLITE_NULL;
     archive_printer = sqlite3_column_int64(st, 0);
     has_verdict = sqlite3_column_type(st, 1) != SQLITE_NULL;
     if (has_verdict) {

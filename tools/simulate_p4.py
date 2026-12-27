@@ -11906,6 +11906,389 @@ def projects_timeline(project_id: int, limit: int, actor: dict | None) -> tuple[
     finally:
         con.close()
 
+
+# ---- project export / import -------------------------------------------------
+
+def _project_lib_actor_from_caller(caller: dict | None, read_all: bool, read_own: bool,
+                                   update_all: bool) -> dict:
+    auth = bool(caller and caller.get("auth_enabled"))
+    has_user = bool(caller and caller.get("has_user"))
+    uid = int(caller.get("user_id") or 0) if (auth and has_user) else 0
+    return {"auth_enabled": auth, "has_user": has_user, "user_id": uid, "read_all": read_all,
+            "read_own": read_own, "update_all": update_all}
+
+
+def _project_safe_import_path(*parts: str) -> bool:
+    parent = (SIM_DATA / "library").resolve()
+    for part in parts:
+        if not isinstance(part, str) or not part or "\x00" in part:
+            return False
+        if part.startswith("/") or part.startswith("\\"):
+            return False
+    candidate = parent
+    for part in parts:
+        candidate = candidate / part
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return resolved == parent or parent in resolved.parents
+
+
+def projects_export(project_id: int, fmt: str, lib_actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        project = _project_row(con, project_id)
+        if project is None:
+            return 404, {"detail": "Project not found"}
+        bom_rows = con.execute(
+            "SELECT name, quantity_needed, quantity_acquired, unit_price, sourcing_url, stl_filename, remarks "
+            "FROM project_bom_items WHERE project_id = ? ORDER BY sort_order, id", (project_id,)).fetchall()
+        bom_export = [{
+            "name": r["name"], "quantity_needed": int(r["quantity_needed"]),
+            "quantity_acquired": int(r["quantity_acquired"]), "unit_price": r["unit_price"],
+            "sourcing_url": r["sourcing_url"], "stl_filename": r["stl_filename"], "remarks": r["remarks"],
+        } for r in bom_rows]
+        folders = con.execute(
+            "SELECT * FROM library_folders WHERE project_id = ? ORDER BY name, id", (project_id,)).fetchall()
+        auth = bool(lib_actor and lib_actor.get("auth_enabled"))
+        reads_all = (not auth) or bool(lib_actor and lib_actor.get("read_all"))
+        if auth and not reads_all:
+            if lib_actor.get("read_own"):
+                vis = _folder_visibility(con, lib_actor)
+                if vis is not None:
+                    folders = [f for f in folders if int(f["id"]) in vis]
+            else:
+                folders = []
+        folders_export = []
+        files_to_include: list[tuple[Path, str]] = []
+        uid = int(lib_actor.get("user_id") or 0) if auth else 0
+        for folder in folders:
+            if auth and not reads_all:
+                if uid > 0:
+                    file_rows = con.execute(
+                        "SELECT * FROM library_files WHERE folder_id = ? AND deleted_at IS NULL "
+                        "AND created_by_id = ? ORDER BY filename, id", (int(folder["id"]), uid)).fetchall()
+                else:
+                    file_rows = con.execute(
+                        "SELECT * FROM library_files WHERE folder_id = ? AND deleted_at IS NULL "
+                        "AND created_by_id IS NULL ORDER BY filename, id", (int(folder["id"]),)).fetchall()
+            else:
+                file_rows = con.execute(
+                    "SELECT * FROM library_files WHERE folder_id = ? AND deleted_at IS NULL "
+                    "ORDER BY filename, id", (int(folder["id"]),)).fetchall()
+            folder_files = []
+            for f in file_rows:
+                folder_files.append({"filename": f["filename"], "file_type": f["file_type"],
+                                     "notes": f["notes"]})
+                if f["file_path"]:
+                    fp = SIM_DATA / str(f["file_path"])
+                    if fp.is_file():
+                        zip_path = f"files/{folder['name']}/{f['filename']}"
+                        files_to_include.append((fp, zip_path))
+                        if f["thumbnail_path"]:
+                            tp = SIM_DATA / str(f["thumbnail_path"])
+                            if tp.is_file():
+                                files_to_include.append(
+                                    (tp, f"files/{folder['name']}/.thumbnails/{f['filename']}.png"))
+            folders_export.append({"name": folder["name"], "files": folder_files})
+        due = project["due_date"]
+        project_data = {
+            "name": project["name"], "description": project["description"], "color": project["color"],
+            "status": project["status"], "target_count": project["target_count"],
+            "target_parts_count": project["target_parts_count"], "target_sets": project["target_sets"],
+            "notes": project["notes"], "tags": project["tags"],
+            "due_date": _iso(due) if due else None, "priority": project["priority"],
+            "budget": project["budget"], "bom_items": bom_export, "linked_folders": folders_export,
+        }
+        if fmt == "json":
+            return 200, project_data
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("project.json", json.dumps(project_data, indent=2))
+            for fp, zip_path in files_to_include:
+                zf.write(fp, zip_path)
+        safe_name = "".join(c if (c.isalnum() or c in "-_ ") else "_" for c in str(project["name"]))
+        filename = f"{safe_name}_{time.strftime('%Y-%m-%d')}.zip"
+        return 200, {"__zip_bytes": buf.getvalue(), "filename": filename}
+    finally:
+        con.close()
+
+
+def _project_import_validate(payload: object) -> tuple[dict | None, tuple[int, object] | None]:
+    if not isinstance(payload, dict):
+        return None, (422, {"detail": "Invalid request"})
+    name = payload.get("name")
+    if not isinstance(name, str):
+        return None, (422, {"detail": "Invalid request"})
+    vals: dict[str, object] = {
+        "description": None, "color": None, "status": "active", "target_count": None,
+        "target_parts_count": None, "target_sets": None, "notes": None, "tags": None,
+        "due_date": None, "priority": "normal", "budget": None, "bom_items": [], "linked_folders": [],
+    }
+    for key in ("description", "color", "notes", "tags"):
+        if key in payload:
+            v = payload[key]
+            if v is not None and not isinstance(v, str):
+                return None, (422, {"detail": "Invalid request"})
+            vals[key] = v
+    if "status" in payload:
+        if not isinstance(payload["status"], str):
+            return None, (422, {"detail": "Invalid request"})
+        vals["status"] = payload["status"] if payload["status"] in _PROJECT_STATUSES else "active"
+    if "priority" in payload:
+        if not isinstance(payload["priority"], str):
+            return None, (422, {"detail": "Invalid request"})
+        vals["priority"] = payload["priority"] if payload["priority"] in _PROJECT_PRIORITIES else "normal"
+    for key in ("target_count", "target_parts_count", "target_sets"):
+        if key in payload:
+            v = payload[key]
+            if v is not None and not _is_int(v):
+                return None, (422, {"detail": "Invalid request"})
+            vals[key] = v
+    if "budget" in payload and payload["budget"] is not None:
+        v = payload["budget"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None, (422, {"detail": "Invalid request"})
+        vals["budget"] = float(v)
+    if "due_date" in payload and payload["due_date"] is not None:
+        v = payload["due_date"]
+        if not isinstance(v, str):
+            return None, (422, {"detail": "Invalid request"})
+        parsed = _parse_dt_input(v)
+        if parsed is None:
+            return None, (422, {"detail": "Invalid request"})
+        vals["due_date"] = parsed
+    if "bom_items" in payload:
+        raw_items = payload["bom_items"]
+        if not isinstance(raw_items, list):
+            return None, (422, {"detail": "Invalid request"})
+        items = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                return None, (422, {"detail": "Invalid request"})
+            if not isinstance(item.get("name"), str):
+                return None, (422, {"detail": "Invalid request"})
+            if not _is_int(item.get("quantity_needed")) or not _is_int(item.get("quantity_acquired")):
+                return None, (422, {"detail": "Invalid request"})
+            for key in ("unit_price", "sourcing_url", "stl_filename", "remarks"):
+                if key not in item:
+                    return None, (422, {"detail": "Invalid request"})
+            if item["unit_price"] is not None and (isinstance(item["unit_price"], bool)
+                                                   or not isinstance(item["unit_price"], (int, float))):
+                return None, (422, {"detail": "Invalid request"})
+            for key in ("sourcing_url", "stl_filename", "remarks"):
+                if item[key] is not None and not isinstance(item[key], str):
+                    return None, (422, {"detail": "Invalid request"})
+            items.append({
+                "name": item["name"], "quantity_needed": int(item["quantity_needed"]),
+                "quantity_acquired": int(item["quantity_acquired"]),
+                "unit_price": None if item["unit_price"] is None else float(item["unit_price"]),
+                "sourcing_url": item["sourcing_url"], "stl_filename": item["stl_filename"],
+                "remarks": item["remarks"],
+            })
+        vals["bom_items"] = items
+    if "linked_folders" in payload:
+        raw_folders = payload["linked_folders"]
+        if not isinstance(raw_folders, list):
+            return None, (422, {"detail": "Invalid request"})
+        folders = []
+        for folder in raw_folders:
+            if not isinstance(folder, dict) or not isinstance(folder.get("name"), str):
+                return None, (422, {"detail": "Invalid request"})
+            folders.append({"name": folder["name"]})
+        vals["linked_folders"] = folders
+    return {"name": name, **vals}, None
+
+
+def _project_import_folder(con: sqlite3.Connection, name: str, project_id: int,
+                           lib_actor: dict | None) -> int:
+    candidates = con.execute(
+        "SELECT id FROM library_folders WHERE name = ? AND parent_id IS NULL AND is_external = 0 "
+        "ORDER BY id", (name,)).fetchall()
+    can_link_all = (lib_actor is None or not lib_actor.get("auth_enabled") or bool(lib_actor.get("update_all")))
+    if can_link_all:
+        for c in candidates:
+            con.execute("UPDATE library_folders SET project_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (project_id, int(c["id"])))
+            return int(c["id"])
+    uid = int(lib_actor.get("user_id") or 0) if (lib_actor and lib_actor.get("auth_enabled")) else 0
+    cur = con.execute(
+        "INSERT INTO library_folders (name, project_id, is_external, external_readonly, "
+        "external_show_hidden, created_by_id, shared) VALUES (?, ?, 0, 0, 0, ?, 1)",
+        (name, project_id, uid if uid > 0 else None))
+    return int(cur.lastrowid)
+
+
+def _project_import_classify(filename: str, content: bytes) -> str:
+    lower = filename.lower()
+    if lower.endswith(".3mf"):
+        meta = _archive_parse_3mf(content)
+        return "gcode.3mf" if (meta is not None and meta.get("has_gcode")) else "3mf"
+    if lower.endswith(".gcode"):
+        return "gcode"
+    dot = lower.rfind(".")
+    return lower[dot + 1:] if dot >= 0 else "unknown"
+
+
+def _project_import_create(con: sqlite3.Connection, data: dict, lib_actor: dict | None) -> int:
+    name = data.get("name", "Imported Project")
+    if not isinstance(name, str):
+        name = "Imported Project"
+    status_raw = data.get("status")
+    status = status_raw if isinstance(status_raw, str) and status_raw in _PROJECT_STATUSES else "active"
+    pri_raw = data.get("priority")
+    priority = pri_raw if isinstance(pri_raw, str) and pri_raw in _PROJECT_PRIORITIES else "normal"
+    due_raw = data.get("due_date")
+    due = _parse_dt_input(due_raw) if isinstance(due_raw, str) and due_raw else None
+    budget_raw = data.get("budget")
+    budget = float(budget_raw) if isinstance(budget_raw, (int, float)) and not isinstance(budget_raw, bool) else None
+    description = data.get("description") if isinstance(data.get("description"), str) else None
+    color = data.get("color") if isinstance(data.get("color"), str) else None
+    notes = data.get("notes") if isinstance(data.get("notes"), str) else None
+    tags = data.get("tags") if isinstance(data.get("tags"), str) else None
+    target_count = data.get("target_count") if _is_int(data.get("target_count")) else None
+    target_parts = data.get("target_parts_count") if _is_int(data.get("target_parts_count")) else None
+    target_sets = data.get("target_sets") if _is_int(data.get("target_sets")) else None
+    cur = con.execute(
+        "INSERT INTO projects (name, description, color, status, target_count, target_parts_count, "
+        "target_sets, notes, tags, due_date, priority, budget) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (name, description, color, status, target_count, target_parts, target_sets, notes, tags,
+         due, priority, budget))
+    new_id = int(cur.lastrowid)
+    for idx, item in enumerate(data.get("bom_items") or []):
+        if not isinstance(item, dict):
+            continue
+        iname = item.get("name", "Unnamed")
+        if not isinstance(iname, str):
+            iname = "Unnamed"
+        qn = item.get("quantity_needed", 1)
+        qn = int(qn) if _is_int(qn) else 1
+        qa = item.get("quantity_acquired", 0)
+        qa = int(qa) if _is_int(qa) else 0
+        up = item.get("unit_price")
+        up = float(up) if isinstance(up, (int, float)) and not isinstance(up, bool) else None
+        def opt_s(key):
+            v = item.get(key)
+            return v if isinstance(v, str) else None
+        con.execute(
+            "INSERT INTO project_bom_items (project_id, name, quantity_needed, quantity_acquired, unit_price, "
+            "sourcing_url, stl_filename, remarks, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (new_id, iname, qn, qa, up, opt_s("sourcing_url"), opt_s("stl_filename"), opt_s("remarks"), idx))
+    return new_id
+
+
+def _project_import_linked(con: sqlite3.Connection, project_id: int, data: dict,
+                           zip_files: dict[str, bytes], lib_actor: dict | None) -> tuple[bool, str]:
+    uid = int(lib_actor.get("user_id") or 0) if (lib_actor and lib_actor.get("auth_enabled")) else 0
+    for folder_data in data.get("linked_folders") or []:
+        if not isinstance(folder_data, dict):
+            continue
+        folder_name = folder_data.get("name")
+        if not folder_name:
+            continue
+        if not _project_safe_import_path(str(folder_name)):
+            return False, "Invalid path in upload"
+        folder_id = _project_import_folder(con, str(folder_name), project_id, lib_actor)
+        prefix = f"files/{folder_name}/"
+        for zip_path, content in zip_files.items():
+            if not zip_path.startswith(prefix):
+                continue
+            if "/.thumbnails/" in zip_path:
+                continue
+            relative_path = zip_path[len(prefix):]
+            if not relative_path:
+                continue
+            parts = [p for p in relative_path.replace("\\", "/").split("/") if p != ""]
+            if not parts or not _project_safe_import_path(str(folder_name), *parts):
+                return False, "Invalid path in upload"
+            suffix = ".gcode.3mf" if relative_path.lower().endswith(".gcode.3mf") else (
+                "." + parts[-1].rsplit(".", 1)[1].lower() if "." in parts[-1] else "")
+            rel_file = f"library/library_{secrets.token_hex(16)}{suffix}"
+            try:
+                (SIM_DATA / rel_file).parent.mkdir(parents=True, exist_ok=True)
+                (SIM_DATA / rel_file).write_bytes(content)
+            except OSError:
+                return False, "Invalid path in upload"
+            file_type = _project_import_classify(relative_path, content)
+            con.execute(
+                "INSERT INTO library_files (folder_id, filename, file_path, file_type, file_size, created_by_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (folder_id, relative_path, rel_file, file_type, len(content), uid if uid > 0 else None))
+    return True, ""
+
+
+def projects_import(payload: object, lib_actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    vals, err = _project_import_validate(payload)
+    if err is not None:
+        return err
+    con = db_connect()
+    try:
+        new_id = _project_import_create(con, vals, lib_actor)
+        ok, problem = _project_import_linked(con, new_id, vals, {}, lib_actor)
+        if not ok:
+            con.rollback()
+            return 400, {"detail": problem}
+        con.commit()
+        row = _project_row(con, new_id)
+        return 200, _project_full_response(con, row)
+    finally:
+        con.close()
+
+
+def projects_import_file(content: bytes, filename: str | None, lib_actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not filename:
+        return 400, {"detail": "No filename provided"}
+    lower = filename.lower()
+    zip_files: dict[str, bytes] = {}
+    if lower.endswith(".zip"):
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(content))
+        except zipfile.BadZipFile:
+            return 400, {"detail": "Invalid ZIP file"}
+        try:
+            names = zf.namelist()
+            if "project.json" not in names:
+                return 400, {"detail": "ZIP must contain project.json"}
+            try:
+                data = json.loads(zf.read("project.json").decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return 400, {"detail": "Invalid JSON file"}
+            zip_files = {name: zf.read(name) for name in names if name.startswith("files/")}
+        finally:
+            zf.close()
+    elif lower.endswith(".json"):
+        try:
+            data = json.loads(content.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return 400, {"detail": "Invalid JSON file"}
+    else:
+        return 400, {"detail": "File must be .zip or .json"}
+    if not isinstance(data, dict):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        try:
+            new_id = _project_import_create(con, data, lib_actor)
+            ok, problem = _project_import_linked(con, new_id, data, zip_files, lib_actor)
+        except (ValueError, sqlite3.Error):
+            con.rollback()
+            return 400, {"detail": "Invalid request"}
+        if not ok:
+            con.rollback()
+            return 400, {"detail": problem}
+        con.commit()
+        row = _project_row(con, new_id)
+        return 200, _project_full_response(con, row)
+    finally:
+        con.close()
+
 def _lib_find_writable_folder(con: sqlite3.Connection, name: str, parent_id: int | None,
                                   actor: dict | None) -> int | None:
     if parent_id is None:
@@ -21213,6 +21596,26 @@ class Handler(BaseHTTPRequestHandler):
             if len(segs) == 2 and numeric(segs[0]) is not None and segs[1] == "bom":
                 self._result(*projects_bom_list(int(segs[0]), res["caller"]))
                 return True
+            if len(segs) == 2 and numeric(segs[0]) is not None and segs[1] == "export":
+                lib_actor = _project_lib_actor_from_caller(
+                    res["caller"],
+                    bool(self._authorize(("library:read_all",))["allowed"]),
+                    bool(self._authorize(("library:read_own",))["allowed"]),
+                    bool(self._authorize(("library:update_all",))["allowed"]))
+                result = projects_export(int(segs[0]), params.get("format", "zip"), lib_actor)
+                if result[0] == 200 and isinstance(result[1], dict) and "__zip_bytes" in result[1]:
+                    payload = result[1]["__zip_bytes"]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Content-Disposition",
+                                     build_content_disposition("attachment", result[1]["filename"]))
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(payload)
+                else:
+                    self._result(*result)
+                return True
             if len(segs) == 2 and numeric(segs[0]) is not None and segs[1] in (
                     "archives", "queue", "file-progress", "timeline"):
                 pid = int(segs[0])
@@ -21262,6 +21665,60 @@ class Handler(BaseHTTPRequestHandler):
                 if payload is None:
                     return True
                 self._result(*projects_create(payload))
+                return True
+            if segs == ["import"]:
+                res = self._authorize(("projects:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                lib_actor = _project_lib_actor_from_caller(
+                    res["caller"],
+                    bool(self._authorize(("library:read_all",))["allowed"]),
+                    bool(self._authorize(("library:read_own",))["allowed"]),
+                    bool(self._authorize(("library:update_all",))["allowed"]))
+                self._result(*projects_import(payload, lib_actor))
+                return True
+            if segs == ["import", "file"]:
+                res = self._authorize(("projects:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                if length > _ARCHIVE_MAX_UPLOAD:
+                    self._error(413, "File too large")
+                    return True
+                raw = self.rfile.read(length)
+                upload = None
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " +
+                        self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                        b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                    if message.is_multipart():
+                        for part in message.get_payload():
+                            if part.get_param("name", header="content-disposition") == "file":
+                                upload = (part.get_filename(), part.get_payload(decode=True))
+                                break
+                except Exception:
+                    upload = None
+                if upload is None or upload[1] is None:
+                    self._error(400, "Invalid request body")
+                    return True
+                lib_actor = _project_lib_actor_from_caller(
+                    res["caller"],
+                    bool(self._authorize(("library:read_all",))["allowed"]),
+                    bool(self._authorize(("library:read_own",))["allowed"]),
+                    bool(self._authorize(("library:update_all",))["allowed"]))
+                self._result(*projects_import_file(upload[1], upload[0], lib_actor))
                 return True
             if len(segs) == 2 and segs[0] == "from-template" and numeric(segs[1]) is not None:
                 res = self._authorize(("projects:create",))

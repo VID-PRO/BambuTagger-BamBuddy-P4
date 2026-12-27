@@ -49,6 +49,10 @@ struct ZipMember {
 // `max_entry_size`, or the total uncompressed bytes exceed `max_total_size`.
 bool zip_read_all(const uint8_t *data, size_t len, size_t max_entry_size, size_t max_total_size,
                   std::vector<ZipMember> *out);
+// Builds a fresh ZIP archive with uncompressed (STORE) entries; used by
+// GET /projects/{id}/export (project.json + linked library files).
+bool build_zip_store(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &entries,
+                     std::vector<uint8_t> *out);
 
 // Selection of a `*.gcode` plate member for the gcode download routes.
 // `plate == 0`: no explicit plate (lowest numbered plate_N.gcode, else the

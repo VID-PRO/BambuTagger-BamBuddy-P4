@@ -19,6 +19,7 @@
 #include "bam_auth_internal.h"
 #include "bam_queue.h"
 #include "bam_storage.h"
+#include "bam_threemf.h"
 
 using namespace bamauth;
 
@@ -1091,6 +1092,621 @@ bool queue_item_display_name_locked(sqlite3 *db, int64_t archive_id, int64_t lib
     sqlite3_finalize(st);
   }
   return false;
+}
+
+
+// ---- export / import helpers ------------------------------------------------
+
+bool import_safe_path_part(const std::string &part) {
+  if (part.empty()) return false;
+  if (part.find('\0') != std::string::npos) return false;
+  if (part[0] == '/' || part[0] == '\\') return false;
+  // Reject any path component that walks up.
+  size_t pos = 0;
+  while (pos <= part.size()) {
+    size_t next = part.find_first_of("/\\", pos);
+    const std::string comp = next == std::string::npos ? part.substr(pos) : part.substr(pos, next - pos);
+    if (comp == "..") return false;
+    if (next == std::string::npos) break;
+    pos = next + 1;
+  }
+  return true;
+}
+
+bool library_folder_visible_locked(sqlite3 *db, int64_t folder_id, const bam_projects_actor_t *actor) {
+  if (actor == nullptr || !actor->auth_enabled || actor->library_read_all) return true;
+  if (!actor->library_read_own) return false;
+  const int64_t uid = actor->has_user ? actor->user_id : 0;
+  struct FInfo {
+    int64_t id = 0, parent = 0;
+    bool has_parent = false, shared = false, has_creator = false;
+    int64_t creator = 0;
+  };
+  std::map<int64_t, FInfo> all;
+  sqlite3_stmt *st = nullptr;
+  const char *sql =
+      "SELECT id, parent_id, created_by_id, shared FROM library_folders ORDER BY id;";
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    FInfo f;
+    f.id = sqlite3_column_int64(st, 0);
+    f.has_parent = col_has(st, 1);
+    f.parent = sqlite3_column_int64(st, 1);
+    f.has_creator = col_has(st, 2);
+    f.creator = sqlite3_column_int64(st, 2);
+    f.shared = sqlite3_column_int(st, 3) != 0;
+    all[f.id] = f;
+  }
+  sqlite3_finalize(st);
+  std::set<int64_t> reachable;
+  for (const auto &kv : all) {
+    const FInfo &f = kv.second;
+    if ((f.has_creator && f.creator == uid) || f.shared) {
+      reachable.insert(f.id);
+      continue;
+    }
+    if (uid > 0) {
+      sqlite3_stmt *qs = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT 1 FROM library_files WHERE folder_id = ?1 AND deleted_at IS NULL "
+                                 "AND created_by_id = ?2 LIMIT 1;", -1, &qs, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(qs, 1, f.id);
+        sqlite3_bind_int64(qs, 2, uid);
+        if (sqlite3_step(qs) == SQLITE_ROW) reachable.insert(f.id);
+        sqlite3_finalize(qs);
+      }
+    } else {
+      sqlite3_stmt *qs = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT 1 FROM library_files WHERE folder_id = ?1 AND deleted_at IS NULL "
+                                 "AND created_by_id IS NULL LIMIT 1;", -1, &qs, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(qs, 1, f.id);
+        if (sqlite3_step(qs) == SQLITE_ROW) reachable.insert(f.id);
+        sqlite3_finalize(qs);
+      }
+    }
+    if (f.has_parent && all.count(f.parent) != 0) all[f.id].parent = f.parent;
+  }
+  // Add ancestors of reachable folders using the original parent map.
+  std::map<int64_t, int64_t> parent_of;
+  std::map<int64_t, bool> has_parent_of;
+  sqlite3_stmt *ps = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT id, parent_id FROM library_folders;", -1, &ps, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(ps) == SQLITE_ROW) {
+      const int64_t id = sqlite3_column_int64(ps, 0);
+      has_parent_of[id] = col_has(ps, 1);
+      parent_of[id] = sqlite3_column_int64(ps, 1);
+    }
+    sqlite3_finalize(ps);
+  }
+  std::vector<int64_t> seed(reachable.begin(), reachable.end());
+  for (int64_t fid : seed) {
+    int guard = 0;
+    while (has_parent_of.count(fid) != 0 && has_parent_of[fid] && guard++ < 1000) {
+      const int64_t parent = parent_of[fid];
+      if (parent <= 0) break;
+      reachable.insert(parent);
+      fid = parent;
+    }
+  }
+  return reachable.count(folder_id) != 0;
+}
+
+cJSON *build_project_export_data_locked(sqlite3 *db, const ProjectRow &p, const bam_projects_actor_t *actor,
+                                        std::vector<std::pair<std::string, std::vector<uint8_t>>> *files_out,
+                                        int *status) {
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) return status_error(500, "out of memory", status);
+  cJSON_AddStringToObject(root, "name", p.name.c_str());
+  add_nullable_str(root, "description", p.has_description, p.description);
+  add_nullable_str(root, "color", p.has_color, p.color);
+  cJSON_AddStringToObject(root, "status", p.status.c_str());
+  add_nullable_int(root, "target_count", p.has_target_count, p.target_count);
+  add_nullable_int(root, "target_parts_count", p.has_target_parts, p.target_parts_count);
+  add_nullable_int(root, "target_sets", p.has_target_sets, p.target_sets);
+  add_nullable_str(root, "notes", p.has_notes, p.notes);
+  add_nullable_str(root, "tags", p.has_tags, p.tags);
+  if (p.has_due_date && !p.due_date.empty()) cJSON_AddStringToObject(root, "due_date", to_iso_datetime(p.due_date).c_str());
+  else cJSON_AddNullToObject(root, "due_date");
+  cJSON_AddStringToObject(root, "priority", p.priority.c_str());
+  add_nullable_num(root, "budget", p.has_budget, p.budget);
+  cJSON *bom_arr = cJSON_CreateArray();
+  cJSON_AddItemToObject(root, "bom_items", bom_arr);
+  {
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "SELECT name, quantity_needed, quantity_acquired, unit_price, sourcing_url, stl_filename, remarks "
+        "FROM project_bom_items WHERE project_id = ?1 ORDER BY sort_order, id;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, p.id);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        cJSON *o = cJSON_CreateObject();
+        if (o == nullptr) continue;
+        cJSON_AddStringToObject(o, "name", col_text(st, 0).c_str());
+        cJSON_AddNumberToObject(o, "quantity_needed", sqlite3_column_int64(st, 1));
+        cJSON_AddNumberToObject(o, "quantity_acquired", sqlite3_column_int64(st, 2));
+        add_nullable_num(o, "unit_price", col_has(st, 3), sqlite3_column_double(st, 3));
+        add_nullable_str(o, "sourcing_url", col_has(st, 4), col_text(st, 4));
+        add_nullable_str(o, "stl_filename", col_has(st, 5), col_text(st, 5));
+        add_nullable_str(o, "remarks", col_has(st, 6), col_text(st, 6));
+        cJSON_AddItemToArray(bom_arr, o);
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *folders_arr = cJSON_CreateArray();
+  cJSON_AddItemToObject(root, "linked_folders", folders_arr);
+  {
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "SELECT id, name FROM library_folders WHERE project_id = ?1 ORDER BY name, id;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, p.id);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const int64_t folder_id = sqlite3_column_int64(st, 0);
+        const std::string folder_name = col_text(st, 1);
+        if (!library_folder_visible_locked(db, folder_id, actor)) continue;
+        cJSON *fo = cJSON_CreateObject();
+        if (fo == nullptr) continue;
+        cJSON_AddStringToObject(fo, "name", folder_name.c_str());
+        cJSON *fa = cJSON_CreateArray();
+        cJSON_AddItemToObject(fo, "files", fa);
+        const bool reads_all = actor == nullptr || !actor->auth_enabled || actor->library_read_all;
+        const int64_t uid = (actor != nullptr && actor->has_user) ? actor->user_id : 0;
+        std::string fsql =
+            "SELECT filename, file_type, notes, file_path, thumbnail_path FROM library_files "
+            "WHERE folder_id = ?1 AND deleted_at IS NULL";
+        if (!reads_all) {
+          fsql += uid > 0 ? " AND created_by_id = ?2" : " AND created_by_id IS NULL";
+        }
+        fsql += " ORDER BY filename, id;";
+        sqlite3_stmt *fs = nullptr;
+        if (sqlite3_prepare_v2(db, fsql.c_str(), -1, &fs, nullptr) == SQLITE_OK) {
+          sqlite3_bind_int64(fs, 1, folder_id);
+          if (!reads_all && uid > 0) sqlite3_bind_int64(fs, 2, uid);
+          while (sqlite3_step(fs) == SQLITE_ROW) {
+            const std::string fname = col_text(fs, 0);
+            const std::string ftype = col_text(fs, 1);
+            const bool has_notes = col_has(fs, 2);
+            const std::string notes = col_text(fs, 2);
+            const std::string fpath = col_has(fs, 3) ? col_text(fs, 3) : "";
+            const std::string tpath = col_has(fs, 4) ? col_text(fs, 4) : "";
+            cJSON *fobj = cJSON_CreateObject();
+            if (fobj != nullptr) {
+              cJSON_AddStringToObject(fobj, "filename", fname.c_str());
+              cJSON_AddStringToObject(fobj, "file_type", ftype.c_str());
+              add_nullable_str(fobj, "notes", has_notes, notes);
+              cJSON_AddItemToArray(fa, fobj);
+            }
+            if (files_out != nullptr && !fpath.empty()) {
+              std::string bytes;
+              if (project_read_file(s_data_dir + "/" + fpath, &bytes)) {
+                files_out->push_back({"files/" + folder_name + "/" + fname,
+                                      std::vector<uint8_t>(bytes.begin(), bytes.end())});
+                if (!tpath.empty()) {
+                  std::string tbytes;
+                  if (project_read_file(s_data_dir + "/" + tpath, &tbytes)) {
+                    files_out->push_back({"files/" + folder_name + "/.thumbnails/" + fname + ".png",
+                                          std::vector<uint8_t>(tbytes.begin(), tbytes.end())});
+                  }
+                }
+              }
+            }
+          }
+          sqlite3_finalize(fs);
+        }
+        cJSON_AddItemToArray(folders_arr, fo);
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  return root;
+}
+
+struct ImportBom {
+  std::string name;
+  int64_t quantity_needed = 1, quantity_acquired = 0;
+  bool has_price = false, has_src = false, has_stl = false, has_rem = false;
+  double price = 0;
+  std::string src, stl, rem;
+};
+
+bool import_parse_strict(const cJSON *body, ProjectRow *p, std::vector<ImportBom> *bom,
+                         std::vector<std::string> *folders) {
+  if (body == nullptr || !cJSON_IsObject(body)) return false;
+  const cJSON *name_j = field(body, "name");
+  if (name_j == nullptr || !cJSON_IsString(name_j) || name_j->valuestring == nullptr) return false;
+  *p = ProjectRow{};
+  p->name = name_j->valuestring;
+  p->status = "active";
+  p->priority = "normal";
+  if (!parse_opt_str(body, "description", &p->has_description, &p->description) ||
+      !parse_opt_str(body, "color", &p->has_color, &p->color) ||
+      !parse_opt_str(body, "notes", &p->has_notes, &p->notes) ||
+      !parse_opt_str(body, "tags", &p->has_tags, &p->tags) ||
+      !parse_opt_int(body, "target_count", &p->has_target_count, &p->target_count) ||
+      !parse_opt_int(body, "target_parts_count", &p->has_target_parts, &p->target_parts_count) ||
+      !parse_opt_int(body, "target_sets", &p->has_target_sets, &p->target_sets) ||
+      !parse_opt_double(body, "budget", &p->has_budget, &p->budget)) {
+    return false;
+  }
+  const cJSON *st = field(body, "status");
+  if (st != nullptr) {
+    if (!cJSON_IsString(st) || st->valuestring == nullptr) return false;
+    p->status = is_status(st->valuestring) ? st->valuestring : "active";
+  }
+  const cJSON *pr = field(body, "priority");
+  if (pr != nullptr) {
+    if (!cJSON_IsString(pr) || pr->valuestring == nullptr) return false;
+    p->priority = is_priority(pr->valuestring) ? pr->valuestring : "normal";
+  }
+  const cJSON *due = field(body, "due_date");
+  if (due != nullptr && !cJSON_IsNull(due)) {
+    if (!cJSON_IsString(due) || due->valuestring == nullptr ||
+        !parse_due_date(due->valuestring, &p->due_date)) return false;
+    p->has_due_date = true;
+  }
+  bom->clear();
+  const cJSON *bom_j = field(body, "bom_items");
+  if (bom_j != nullptr) {
+    if (!cJSON_IsArray(bom_j)) return false;
+    const cJSON *it = nullptr;
+    cJSON_ArrayForEach(it, bom_j) {
+      if (!cJSON_IsObject(it)) return false;
+      const cJSON *bn = field(it, "name");
+      const cJSON *qn = field(it, "quantity_needed");
+      const cJSON *qa = field(it, "quantity_acquired");
+      if (bn == nullptr || !cJSON_IsString(bn) || bn->valuestring == nullptr) return false;
+      if (qn == nullptr || !json_is_int(qn) || qa == nullptr || !json_is_int(qa)) return false;
+      ImportBom b;
+      b.name = bn->valuestring;
+      b.quantity_needed = static_cast<int64_t>(qn->valuedouble);
+      b.quantity_acquired = static_cast<int64_t>(qa->valuedouble);
+      const cJSON *up = field(it, "unit_price");
+      const cJSON *su = field(it, "sourcing_url");
+      const cJSON *sf = field(it, "stl_filename");
+      const cJSON *rm = field(it, "remarks");
+      if (up == nullptr || su == nullptr || sf == nullptr || rm == nullptr) return false;
+      if (!cJSON_IsNull(up)) {
+        if (!cJSON_IsNumber(up)) return false;
+        b.has_price = true;
+        b.price = up->valuedouble;
+      }
+      if (!cJSON_IsNull(su)) {
+        if (!cJSON_IsString(su) || su->valuestring == nullptr) return false;
+        b.has_src = true;
+        b.src = su->valuestring;
+      }
+      if (!cJSON_IsNull(sf)) {
+        if (!cJSON_IsString(sf) || sf->valuestring == nullptr) return false;
+        b.has_stl = true;
+        b.stl = sf->valuestring;
+      }
+      if (!cJSON_IsNull(rm)) {
+        if (!cJSON_IsString(rm) || rm->valuestring == nullptr) return false;
+        b.has_rem = true;
+        b.rem = rm->valuestring;
+      }
+      bom->push_back(b);
+    }
+  }
+  folders->clear();
+  const cJSON *lf_j = field(body, "linked_folders");
+  if (lf_j != nullptr) {
+    if (!cJSON_IsArray(lf_j)) return false;
+    const cJSON *it = nullptr;
+    cJSON_ArrayForEach(it, lf_j) {
+      if (!cJSON_IsObject(it)) return false;
+      const cJSON *fn = field(it, "name");
+      if (fn == nullptr || !cJSON_IsString(fn) || fn->valuestring == nullptr) return false;
+      folders->push_back(fn->valuestring);
+    }
+  }
+  return true;
+}
+
+void import_parse_lenient(const cJSON *data, ProjectRow *p, std::vector<ImportBom> *bom,
+                          std::vector<std::string> *folders) {
+  *p = ProjectRow{};
+  const cJSON *name_j = field(data, "name");
+  p->name = (name_j != nullptr && cJSON_IsString(name_j) && name_j->valuestring != nullptr)
+                ? name_j->valuestring
+                : "Imported Project";
+  const cJSON *st = field(data, "status");
+  p->status = (st != nullptr && cJSON_IsString(st) && st->valuestring != nullptr && is_status(st->valuestring))
+                  ? st->valuestring
+                  : "active";
+  const cJSON *pr = field(data, "priority");
+  p->priority = (pr != nullptr && cJSON_IsString(pr) && pr->valuestring != nullptr &&
+                 is_priority(pr->valuestring))
+                    ? pr->valuestring
+                    : "normal";
+  const cJSON *it = field(data, "description");
+  if (it != nullptr && cJSON_IsString(it) && it->valuestring != nullptr) {
+    p->has_description = true;
+    p->description = it->valuestring;
+  }
+  it = field(data, "color");
+  if (it != nullptr && cJSON_IsString(it) && it->valuestring != nullptr) {
+    p->has_color = true;
+    p->color = it->valuestring;
+  }
+  it = field(data, "notes");
+  if (it != nullptr && cJSON_IsString(it) && it->valuestring != nullptr) {
+    p->has_notes = true;
+    p->notes = it->valuestring;
+  }
+  it = field(data, "tags");
+  if (it != nullptr && cJSON_IsString(it) && it->valuestring != nullptr) {
+    p->has_tags = true;
+    p->tags = it->valuestring;
+  }
+  for (const auto &kv : std::vector<std::pair<const char *, std::pair<bool *, int64_t *>>>{
+           {"target_count", {&p->has_target_count, &p->target_count}},
+           {"target_parts_count", {&p->has_target_parts, &p->target_parts_count}},
+           {"target_sets", {&p->has_target_sets, &p->target_sets}}}) {
+    it = field(data, kv.first);
+    if (it != nullptr && json_is_int(it)) {
+      *kv.second.first = true;
+      *kv.second.second = static_cast<int64_t>(it->valuedouble);
+    }
+  }
+  it = field(data, "budget");
+  if (it != nullptr && cJSON_IsNumber(it)) {
+    p->has_budget = true;
+    p->budget = it->valuedouble;
+  }
+  it = field(data, "due_date");
+  if (it != nullptr && cJSON_IsString(it) && it->valuestring != nullptr && it->valuestring[0] != '\0' &&
+      parse_due_date(it->valuestring, &p->due_date)) {
+    p->has_due_date = true;
+  }
+  bom->clear();
+  const cJSON *bom_j = field(data, "bom_items");
+  if (bom_j != nullptr && cJSON_IsArray(bom_j)) {
+    const cJSON *bi = nullptr;
+    cJSON_ArrayForEach(bi, bom_j) {
+      if (!cJSON_IsObject(bi)) continue;
+      ImportBom b;
+      const cJSON *bn = field(bi, "name");
+      b.name = (bn != nullptr && cJSON_IsString(bn) && bn->valuestring != nullptr) ? bn->valuestring : "Unnamed";
+      const cJSON *qn = field(bi, "quantity_needed");
+      if (qn != nullptr && json_is_int(qn)) b.quantity_needed = static_cast<int64_t>(qn->valuedouble);
+      const cJSON *qa = field(bi, "quantity_acquired");
+      if (qa != nullptr && json_is_int(qa)) b.quantity_acquired = static_cast<int64_t>(qa->valuedouble);
+      const cJSON *up = field(bi, "unit_price");
+      if (up != nullptr && cJSON_IsNumber(up)) { b.has_price = true; b.price = up->valuedouble; }
+      auto opt = [&bi](const char *k, bool *has, std::string *out) {
+        const cJSON *v = field(bi, k);
+        if (v != nullptr && cJSON_IsString(v) && v->valuestring != nullptr) {
+          *has = true;
+          *out = v->valuestring;
+        }
+      };
+      opt("sourcing_url", &b.has_src, &b.src);
+      opt("stl_filename", &b.has_stl, &b.stl);
+      opt("remarks", &b.has_rem, &b.rem);
+      bom->push_back(b);
+    }
+  }
+  folders->clear();
+  const cJSON *lf_j = field(data, "linked_folders");
+  if (lf_j != nullptr && cJSON_IsArray(lf_j)) {
+    const cJSON *fi = nullptr;
+    cJSON_ArrayForEach(fi, lf_j) {
+      if (!cJSON_IsObject(fi)) continue;
+      const cJSON *fn = field(fi, "name");
+      if (fn != nullptr && cJSON_IsString(fn) && fn->valuestring != nullptr && fn->valuestring[0] != '\0') {
+        folders->push_back(fn->valuestring);
+      }
+    }
+  }
+}
+
+int64_t import_create_project_locked(sqlite3 *db, const ProjectRow &p, const std::vector<ImportBom> &bom) {
+  sqlite3_stmt *st = nullptr;
+  const char *sql =
+      "INSERT INTO projects (name, description, color, status, target_count, target_parts_count, target_sets, "
+      "notes, tags, due_date, priority, budget, created_at, updated_at) "
+      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);";
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
+  sqlite3_bind_text(st, 1, p.name.c_str(), -1, SQLITE_TRANSIENT);
+  bind_opt_text(st, 2, p.has_description, p.description);
+  bind_opt_text(st, 3, p.has_color, p.color);
+  sqlite3_bind_text(st, 4, p.status.c_str(), -1, SQLITE_TRANSIENT);
+  bind_opt_int(st, 5, p.has_target_count, p.target_count);
+  bind_opt_int(st, 6, p.has_target_parts, p.target_parts_count);
+  bind_opt_int(st, 7, p.has_target_sets, p.target_sets);
+  bind_opt_text(st, 8, p.has_notes, p.notes);
+  bind_opt_text(st, 9, p.has_tags, p.tags);
+  bind_opt_text(st, 10, p.has_due_date, p.due_date);
+  sqlite3_bind_text(st, 11, p.priority.c_str(), -1, SQLITE_TRANSIENT);
+  if (p.has_budget) sqlite3_bind_double(st, 12, p.budget); else sqlite3_bind_null(st, 12);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) return 0;
+  const int64_t new_id = sqlite3_last_insert_rowid(db);
+  for (size_t i = 0; i < bom.size(); i++) {
+    const auto &b = bom[i];
+    st = nullptr;
+    const char *bsql =
+        "INSERT INTO project_bom_items (project_id, name, quantity_needed, quantity_acquired, unit_price, "
+        "sourcing_url, stl_filename, remarks, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);";
+    if (sqlite3_prepare_v2(db, bsql, -1, &st, nullptr) != SQLITE_OK) return 0;
+    sqlite3_bind_int64(st, 1, new_id);
+    sqlite3_bind_text(st, 2, b.name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, b.quantity_needed);
+    sqlite3_bind_int64(st, 4, b.quantity_acquired);
+    if (b.has_price) sqlite3_bind_double(st, 5, b.price); else sqlite3_bind_null(st, 5);
+    if (b.has_src) sqlite3_bind_text(st, 6, b.src.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 6);
+    if (b.has_stl) sqlite3_bind_text(st, 7, b.stl.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 7);
+    if (b.has_rem) sqlite3_bind_text(st, 8, b.rem.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 8);
+    sqlite3_bind_int64(st, 9, static_cast<int64_t>(i));
+    const bool bok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!bok) return 0;
+  }
+  return new_id;
+}
+
+int64_t import_link_folder_locked(sqlite3 *db, const std::string &name, int64_t project_id,
+                                  const bam_projects_actor_t *actor) {
+  const bool can_link_all = actor == nullptr || !actor->auth_enabled || actor->library_update_all;
+  if (can_link_all) {
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "SELECT id FROM library_folders WHERE name = ?1 AND parent_id IS NULL AND is_external = 0 "
+                      "ORDER BY id;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+      bool found = false;
+      int64_t fid = 0;
+      if (sqlite3_step(st) == SQLITE_ROW) {
+        found = true;
+        fid = sqlite3_column_int64(st, 0);
+      }
+      sqlite3_finalize(st);
+      if (found) {
+        sqlite3_stmt *up = nullptr;
+        if (sqlite3_prepare_v2(db, "UPDATE library_folders SET project_id = ?1, updated_at = CURRENT_TIMESTAMP "
+                                   "WHERE id = ?2;", -1, &up, nullptr) == SQLITE_OK) {
+          sqlite3_bind_int64(up, 1, project_id);
+          sqlite3_bind_int64(up, 2, fid);
+          sqlite3_step(up);
+          sqlite3_finalize(up);
+        }
+        return fid;
+      }
+    }
+  }
+  const int64_t uid = (actor != nullptr && actor->auth_enabled && actor->has_user) ? actor->user_id : 0;
+  sqlite3_stmt *st = nullptr;
+  const char *ins =
+      "INSERT INTO library_folders (name, project_id, is_external, external_readonly, external_show_hidden, "
+      "created_by_id, shared, created_at, updated_at) VALUES (?1, ?2, 0, 0, 0, ?3, 1, CURRENT_TIMESTAMP, "
+      "CURRENT_TIMESTAMP);";
+  if (sqlite3_prepare_v2(db, ins, -1, &st, nullptr) != SQLITE_OK) return 0;
+  sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(st, 2, project_id);
+  if (uid > 0) sqlite3_bind_int64(st, 3, uid); else sqlite3_bind_null(st, 3);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok ? sqlite3_last_insert_rowid(db) : 0;
+}
+
+std::string import_classify_file(const std::string &filename, const uint8_t *data, size_t len) {
+  std::string lower = filename;
+  for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".3mf") == 0) {
+    bamthreemf::Metadata meta;
+    const bool ok = bamthreemf::parse(data, len, &meta);
+    return ok && meta.has_gcode ? "gcode.3mf" : "3mf";
+  }
+  if (lower.size() >= 6 && lower.compare(lower.size() - 6, 6, ".gcode") == 0) return "gcode";
+  const size_t slash = filename.find_last_of("/\\");
+  const std::string base = slash == std::string::npos ? filename : filename.substr(slash + 1);
+  const size_t dot = base.find_last_of('.');
+  if (dot == std::string::npos || dot == 0) return "unknown";
+  std::string ext = base.substr(dot + 1);
+  for (char &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext.empty() ? "unknown" : ext;
+}
+
+bool import_linked_files_locked(sqlite3 *db, int64_t project_id, const std::vector<std::string> &folders,
+                                const std::vector<std::pair<std::string, std::vector<uint8_t>>> &zip_files,
+                                const bam_projects_actor_t *actor, std::string *error) {
+  const int64_t uid = (actor != nullptr && actor->auth_enabled && actor->has_user) ? actor->user_id : 0;
+  for (const std::string &folder_name : folders) {
+    if (folder_name.empty()) continue;
+    if (!import_safe_path_part(folder_name)) {
+      *error = "Invalid path in upload";
+      return false;
+    }
+    const int64_t folder_id = import_link_folder_locked(db, folder_name, project_id, actor);
+    if (folder_id <= 0) {
+      *error = "Invalid path in upload";
+      return false;
+    }
+    const std::string prefix = "files/" + folder_name + "/";
+    for (const auto &zf : zip_files) {
+      const std::string &zip_path = zf.first;
+      if (zip_path.compare(0, prefix.size(), prefix) != 0) continue;
+      if (zip_path.find("/.thumbnails/") != std::string::npos) continue;
+      const std::string rel = zip_path.substr(prefix.size());
+      if (rel.empty()) continue;
+      // Split path on '/' and validate every part.
+      std::vector<std::string> parts;
+      size_t pos = 0;
+      bool bad_part = false;
+      while (pos <= rel.size()) {
+        const size_t next = rel.find('/', pos);
+        const std::string part = next == std::string::npos ? rel.substr(pos) : rel.substr(pos, next - pos);
+        if (!part.empty()) {
+          if (!import_safe_path_part(part)) { bad_part = true; break; }
+          parts.push_back(part);
+        }
+        if (next == std::string::npos) break;
+        pos = next + 1;
+      }
+      if (bad_part || parts.empty() || !import_safe_path_part(folder_name)) {
+        *error = "Invalid path in upload";
+        return false;
+      }
+      std::string suffix;
+      std::string lower = rel;
+      for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (lower.size() >= 10 && lower.compare(lower.size() - 10, 10, ".gcode.3mf") == 0) {
+        suffix = ".gcode.3mf";
+      } else {
+        const std::string &last = parts.back();
+        const size_t dot = last.find_last_of('.');
+        if (dot != std::string::npos && dot != 0) suffix = "." + last.substr(dot + 1);
+        for (char &c : suffix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      const std::string rel_file = "library/library_" + random_hex(16) + suffix;
+      if (!project_write_file(s_data_dir + "/" + rel_file, zf.second.data(), zf.second.size())) {
+        *error = "Invalid path in upload";
+        return false;
+      }
+      const std::string file_type = import_classify_file(rel, zf.second.data(), zf.second.size());
+      sqlite3_stmt *ins = nullptr;
+      const char *sql =
+          "INSERT INTO library_files (folder_id, filename, file_path, file_type, file_size, created_by_id, "
+          "created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);";
+      if (sqlite3_prepare_v2(db, sql, -1, &ins, nullptr) != SQLITE_OK) {
+        *error = "Invalid request";
+        return false;
+      }
+      sqlite3_bind_int64(ins, 1, folder_id);
+      sqlite3_bind_text(ins, 2, rel.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(ins, 3, rel_file.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(ins, 4, file_type.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(ins, 5, static_cast<int64_t>(zf.second.size()));
+      if (uid > 0) sqlite3_bind_int64(ins, 6, uid); else sqlite3_bind_null(ins, 6);
+      const bool ok = sqlite3_step(ins) == SQLITE_DONE;
+      sqlite3_finalize(ins);
+      if (!ok) {
+        *error = "Invalid request";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+cJSON *import_commit_locked(sqlite3 *db, const ProjectRow &p, const std::vector<ImportBom> &bom,
+                            const std::vector<std::string> &folders,
+                            const std::vector<std::pair<std::string, std::vector<uint8_t>>> &zip_files,
+                            const bam_projects_actor_t *actor, int *status) {
+  const int64_t new_id = import_create_project_locked(db, p, bom);
+  if (new_id <= 0) return status_error(500, "Project creation failed", status);
+  std::string problem;
+  if (!import_linked_files_locked(db, new_id, folders, zip_files, actor, &problem)) {
+    sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return status_error(400, problem.c_str(), status);
+  }
+  sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+  ProjectRow fresh;
+  if (!fetch_project_locked(db, new_id, &fresh)) return status_error(500, "Project creation failed", status);
+  cJSON *resp = full_json_locked(db, fresh);
+  if (resp != nullptr && status != nullptr) *status = 200;
+  return resp;
 }
 
 }  // namespace
@@ -2482,4 +3098,120 @@ cJSON *bam_projects_timeline_json(int64_t project_id, int64_t limit, const bam_p
   }
   if (status != nullptr) *status = 200;
   return arr;
+}
+
+cJSON *bam_projects_export_json(int64_t project_id, const bam_projects_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Storage not ready", status);
+  ProjectRow p;
+  if (!fetch_project_locked(db, project_id, &p)) return status_error(404, "Project not found", status);
+  cJSON *resp = build_project_export_data_locked(db, p, actor, nullptr, status);
+  if (resp != nullptr && status != nullptr) *status = 200;
+  return resp;
+}
+
+cJSON *bam_projects_export_zip_json(int64_t project_id, const bam_projects_actor_t *actor, std::string *zip_bytes,
+                                    std::string *filename, int *status) {
+  if (status != nullptr) *status = 500;
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+  cJSON *data = nullptr;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, "Storage not ready", status);
+    ProjectRow p;
+    if (!fetch_project_locked(db, project_id, &p)) return status_error(404, "Project not found", status);
+    data = build_project_export_data_locked(db, p, actor, &files, status);
+    if (data == nullptr) return nullptr;
+    char *printed = cJSON_PrintUnformatted(data);
+    if (printed == nullptr) {
+      cJSON_Delete(data);
+      return status_error(500, "out of memory", status);
+    }
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
+    entries.push_back({"project.json", std::vector<uint8_t>(printed, printed + std::strlen(printed))});
+    cJSON_free(printed);
+    for (auto &f : files) entries.push_back(std::move(f));
+    std::string safe;
+    for (unsigned char c : p.name) {
+      if (std::isalnum(c) || c == '-' || c == '_' || c == ' ') safe += static_cast<char>(c);
+      else safe += '_';
+    }
+    const time_t now = time(nullptr);
+    struct tm tmv = {};
+    gmtime_r(&now, &tmv);
+    char date_buf[16];
+    std::strftime(date_buf, sizeof(date_buf), "%Y-%m-%d", &tmv);
+    if (filename != nullptr) *filename = safe + "_" + date_buf + ".zip";
+    std::vector<uint8_t> zip;
+    if (!bamthreemf::build_zip_store(entries, &zip)) {
+      cJSON_Delete(data);
+      return status_error(500, "Export failed", status);
+    }
+    if (zip_bytes != nullptr) zip_bytes->assign(zip.begin(), zip.end());
+  }
+  cJSON_Delete(data);
+  if (status != nullptr) *status = 200;
+  return nullptr;
+}
+
+cJSON *bam_projects_import_json(const cJSON *body, const bam_projects_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  ProjectRow p;
+  std::vector<ImportBom> bom;
+  std::vector<std::string> folders;
+  if (!import_parse_strict(body, &p, &bom, &folders)) return status_error(422, "Invalid request", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Storage not ready", status);
+  sqlite3_exec(db, "BEGIN;", nullptr, nullptr, nullptr);
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> no_files;
+  return import_commit_locked(db, p, bom, folders, no_files, actor, status);
+}
+
+cJSON *bam_projects_import_file_json(const uint8_t *data, size_t len, const char *filename,
+                                     const bam_projects_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (filename == nullptr || filename[0] == '\0') return status_error(400, "No filename provided", status);
+  std::string lower = filename;
+  for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> zip_files;
+  cJSON *parsed = nullptr;
+  if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".zip") == 0) {
+    std::vector<bamthreemf::ZipMember> members;
+    if (!bamthreemf::zip_read_all(data, len, 16UL * 1024UL * 1024UL, 32UL * 1024UL * 1024UL, &members)) {
+      return status_error(400, "Invalid ZIP file", status);
+    }
+    const bamthreemf::ZipMember *pj = nullptr;
+    for (const auto &m : members) {
+      if (!m.is_directory && m.name == "project.json") pj = &m;
+    }
+    if (pj == nullptr) return status_error(400, "ZIP must contain project.json", status);
+    parsed = cJSON_ParseWithLength(reinterpret_cast<const char *>(pj->data.data()), pj->data.size());
+    if (parsed == nullptr) return status_error(400, "Invalid JSON file", status);
+    for (const auto &m : members) {
+      if (!m.is_directory && m.name.compare(0, 6, "files/") == 0) zip_files.push_back({m.name, m.data});
+    }
+  } else if (lower.size() >= 5 && lower.compare(lower.size() - 5, 5, ".json") == 0) {
+    parsed = cJSON_ParseWithLength(reinterpret_cast<const char *>(data), len);
+    if (parsed == nullptr) return status_error(400, "Invalid JSON file", status);
+  } else {
+    return status_error(400, "File must be .zip or .json", status);
+  }
+  if (!cJSON_IsObject(parsed)) {
+    cJSON_Delete(parsed);
+    return status_error(422, "Invalid request", status);
+  }
+  ProjectRow p;
+  std::vector<ImportBom> bom;
+  std::vector<std::string> folders;
+  import_parse_lenient(parsed, &p, &bom, &folders);
+  cJSON_Delete(parsed);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Storage not ready", status);
+  sqlite3_exec(db, "BEGIN;", nullptr, nullptr, nullptr);
+  return import_commit_locked(db, p, bom, folders, zip_files, actor, status);
 }
