@@ -8868,7 +8868,10 @@ def library_stats(actor: dict | None) -> tuple[int, object]:
         lib_dir = SIM_DATA / "library"
         try:
             du = shutil.disk_usage(lib_dir if lib_dir.exists() else SIM_DATA)
-            disk_free, disk_total, disk_used = int(du.free), int(du.total), int(du.used)
+            disk_free, disk_total = int(du.free), int(du.total)
+            # Match the firmware (esp_vfs_fat_info total - free): on POSIX
+            # shutil's `used` excludes reserved blocks and breaks total-free.
+            disk_used = max(0, disk_total - disk_free)
         except OSError:
             disk_free = disk_total = disk_used = 0
         return 200, {
