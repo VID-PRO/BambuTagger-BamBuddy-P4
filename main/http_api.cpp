@@ -2360,6 +2360,47 @@ cJSON *plates_result_to_json(const bamthreemf::PlatesResult &pr, const char *id_
 esp_err_t archives_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
+  if (segs.size() == 5 && parse_positive_id(segs[0], &id) && segs[1] == "media" && segs[2] == "dl") {
+    auto send_download_error = [&req](int code, const char *message) -> esp_err_t {
+      httpd_resp_set_status(req, code == 403 ? "403 Forbidden" : "404 Not Found");
+      httpd_resp_set_type(req, "text/plain; charset=utf-8");
+      const std::string disp = content_disposition_header("attachment", "download-failed.txt");
+      httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+      const std::string body = std::string(message) + "\n";
+      return httpd_resp_send(req, body.data(), body.size());
+    };
+    if (!bam_auth_verify_slicer_token(segs[3].c_str(), "archive-timelapse", id, true)) {
+      return send_download_error(403, "This download link has already been used or has expired.");
+    }
+    std::string stored_name;
+    int avail_st = 404;
+    if (!bam_archives_timelapse_available(id, &stored_name, nullptr, &avail_st)) {
+      if (avail_st == 410) return send_download_error(404, "The attached timelapse is no longer on disk.");
+      return send_download_error(404, "This print has no attached timelapse.");
+    }
+    std::string bytes, content_type, download_name;
+    int get_st = 404;
+    if (!bam_archives_get_timelapse(id, &bytes, &content_type, &download_name, nullptr, &get_st)) {
+      if (get_st == 410) return send_download_error(404, "The attached timelapse is no longer on disk.");
+      return send_download_error(404, "This print has no attached timelapse.");
+    }
+    std::string requested = url_decode_path(segs[4]);
+    const size_t slash = requested.find_last_of("/\\");
+    if (slash != std::string::npos) requested = requested.substr(slash + 1);
+    std::string safe;
+    for (unsigned char c : requested) {
+      if (c < 0x20 || c == 0x7F) safe += '_';
+      else safe += static_cast<char>(c);
+    }
+    while (!safe.empty() && (safe.front() == ' ' || safe.front() == '.')) safe.erase(safe.begin());
+    while (!safe.empty() && (safe.back() == ' ' || safe.back() == '.')) safe.pop_back();
+    if (safe.size() > 200) safe.resize(200);
+    if (safe.empty()) safe = stored_name.empty() ? "timelapse.mp4" : stored_name;
+    const std::string disp = content_disposition_header("attachment", safe);
+    httpd_resp_set_type(req, content_type.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
   if (segs.size() == 1 && segs[0] == "tags") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -2716,6 +2757,30 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/csv");
     httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
     return httpd_resp_send(req, csv.data(), csv.size());
+  }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "timelapse") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    std::string bytes, content_type, download_name;
+    int64_t mtime = 0;
+    int status = 404;
+    if (!bam_archives_get_timelapse(id, &bytes, &content_type, &download_name, &mtime, &status)) {
+      if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
+      if (status == 410) return send_error_json(req, 404, "Timelapse file not found");
+      return send_error_json(req, 404, "Timelapse not found");
+    }
+    const std::string disp = content_disposition_header("attachment", download_name);
+    char etag[48];
+    snprintf(etag, sizeof(etag), "\"%lld\"", static_cast<long long>(mtime));
+    httpd_resp_set_type(req, content_type.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, must-revalidate");
+    httpd_resp_set_hdr(req, "ETag", etag);
+    return httpd_resp_send(req, bytes.data(), bytes.size());
   }
   if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "photos") {
     OwnershipAccess access = {};
@@ -3103,6 +3168,18 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "timelapse") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    int status = 500;
+    cJSON *resp = bam_archives_delete_timelapse_json(id, &status);
+    if (status == 200) ws_archive_updated_by_id(id);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "photos") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -3208,6 +3285,58 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     }
     return send_error_json(req, 410,
                            "Direct archive reprint has been removed. Create a print queue item with POST /queue/.");
+  }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "media-download-token") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    std::string stored_name;
+    int av_st = 404;
+    if (!bam_archives_timelapse_available(id, &stored_name, nullptr, &av_st)) {
+      if (av_st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      if (av_st == 410) return send_error_json(req, 404, "Timelapse file not found");
+      return send_error_json(req, 404, "Timelapse not found");
+    }
+    char token[128] = "";
+    if (!bam_auth_create_slicer_token("archive-timelapse", id, token, sizeof(token))) {
+      return send_error_json(req, 500, "Could not create token");
+    }
+    cJSON *o = cJSON_CreateObject();
+    if (o == nullptr) return send_error_json(req, 500, "out of memory");
+    cJSON_AddStringToObject(o, "token", token);
+    cJSON_AddStringToObject(o, "filename", stored_name.c_str());
+    return send_api_result(req, o, 200, false);
+  }
+  if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "timelapse" && segs[2] == "upload") {
+    static const char *const perms[] = {"archives:update_all"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    OwnershipAccess all_access = {};
+    all_access.read_all = true;
+    cJSON *row = archive_get_visible(req, id, all_access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    constexpr size_t kMaxTimelapseBytes = 64 * 1024 * 1024;
+    if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+    if (static_cast<size_t>(req->content_len) > kMaxTimelapseBytes) {
+      return send_error_json(req, 413, "File too large");
+    }
+    std::string body;
+    if (!read_body_limit(req, kMaxTimelapseBytes, body)) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    MultipartFile part;
+    if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part)) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    int status = 500;
+    cJSON *resp = bam_archives_upload_timelapse_json(id, reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                                     part.filename.c_str(), &status);
+    if (status == 200) ws_archive_updated_by_id(id);
+    return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "photos") {
     OwnershipAccess access = {};

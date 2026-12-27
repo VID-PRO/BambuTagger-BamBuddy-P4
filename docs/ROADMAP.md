@@ -282,6 +282,12 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive timelapse video** (`POST /archives/{id}/timelapse/upload`,
+      `GET/DELETE /archives/{id}/timelapse`, `POST /archives/{id}/media-download-token`,
+      `GET /archives/{id}/media/dl/{token}/{filename}`, schema v17 adds
+      `print_archives.timelapse_path`; still 30 tables): `.mp4/.avi/.mkv` upload, media
+      streaming headers/ETag, single-use download tokens with plain-text errors; simulator +
+      `tests/test_simulator_archive_timelapse.py`.
 - [x] **Phase 2c: archive result photos** (`POST/GET/DELETE /archives/{id}/photos*`, schema v16
       adds `print_archives.photos` column; still 30 tables): `.jpg/.jpeg/.png/.webp` upload,
       per-archive photo files, photos array in ArchiveResponse, media-token serving, delete
@@ -447,7 +453,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v16 / 30 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v17 / 30 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and

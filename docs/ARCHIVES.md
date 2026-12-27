@@ -13,7 +13,8 @@ routes. Schema **v10** adds `print_archives`
 `tests/test_simulator_archive_last_per_printer.py`,
 `tests/test_simulator_archive_export.py`, `tests/test_simulator_archive_backfill_hashes.py`,
 `tests/test_simulator_archive_upload_bulk.py`,
-`tests/test_simulator_archive_compare.py` and `tests/test_simulator_archive_photos.py`.
+`tests/test_simulator_archive_compare.py`, `tests/test_simulator_archive_photos.py` and
+`tests/test_simulator_archive_timelapse.py`.
 
 ## Endpoints
 
@@ -53,6 +54,11 @@ routes. Schema **v10** adds `print_archives`
 | `GET` | `/api/v1/archives/{id}/source` (and `/source/{filename}`) | `archives:read_all` / `archives:read_own` | Invisible/deleted archive -> `404 Archive not found`; no attached path -> `404 No source 3MF attached to this archive`; missing bytes -> `404 Source 3MF file not found on disk`. Serves source bytes with `Content-Type: application/vnd.ms-package.3dmanufacturing-3dmodel+xml`, `Content-Disposition: attachment`; plain route uses the stored basename, `/{filename}` uses the URL-decoded segment (appending `.3mf` if absent); `Cache-Control: no-store` |
 | `DELETE` | `/api/v1/archives/{id}/source` | `archives:delete_all` / `archives:delete_own` | Invisible/deleted archive -> `404 Archive not found`; no attached source -> `404 No source 3MF attached to this archive`. Unlinks the stored source file if present and clears `source_3mf_path`; returns `{"status": "deleted"}` |
 | `GET` | `/api/v1/archives/no-3mf-warning` | `archives:read_all` / `archives:read_own` | Active archives created within the last 30 days (`created_at >= datetime('now','-30 days')`, `deleted_at IS NULL`, `extra_data` non-null; own-only: `created_by_id = caller`) whose `extra_data` JSON object has a truthy `no_3mf_available`. Returns `{"has_fallback": bool, "reason": str\|null}`; when any fallback row exists, `reason` is the highest-priority `no_3mf_reason` present: `ftps_cooloff` > `ftp_transfer_failed` > `internal_storage` > `no_external_storage` > `internal_history`, else `null`. Malformed JSON / non-object / falsy flags are ignored; the P4 has no archive fallback path setting `extra_data` yet, so it normally answers `{"has_fallback": false, "reason": null}` |
+| `POST` | `/api/v1/archives/{id}/timelapse/upload` | `archives:update_all` (direct; API keys `can_manage_archives`) | Multipart `file` part; exact lowercase suffix `.mp4`/`.avi`/`.mkv` required else `400 File must be a video file (.mp4, .avi, .mkv)`; 64 MiB cap (`413 File too large`), empty/bad multipart `400 Invalid request body`, inactive/missing archive `404 Archive not found`. Stores under `archives/<id>/timelapse/<safe basename>` (path-stripped, control chars dropped, leading spaces/dots trimmed, max 200, fallback `timelapse.mp4`), replaces and unlinks any previous timelapse, sets `print_archives.timelapse_path` (schema v17), emits `archive_updated`; returns `{\"status\": \"attached\", \"filename\": <safe name>}` |
+| `GET` | `/api/v1/archives/{id}/timelapse` | media token (`?token=`) or `archives:read_all` / `archives:read_own` | Media-token gate like thumbnail/photos; inactive/missing -> `404 Archive not found`; no attached path -> `404 Timelapse not found`; file missing -> `404 Timelapse file not found`. Serves bytes with `Content-Type` by stored suffix (`video/mp4`, `video/x-msvideo`, `video/x-matroska`; fallback `video/mp4`), `Content-Disposition: attachment; filename=\"<print_name or timelapse><ext>\"; filename*=UTF-8''...` (ext = stored suffix if mp4/avi/mkv else `.mp4`), `Cache-Control: no-cache, must-revalidate`, `ETag: \"<mtime>\"` |
+| `DELETE` | `/api/v1/archives/{id}/timelapse` | `archives:delete_all` / `archives:delete_own` | Inactive/missing -> `404 Archive not found`; no attached path -> `404 No timelapse attached to this archive`. Unlinks the stored file if present, clears `timelapse_path`, emits `archive_updated`; returns `{\"status\": \"deleted\"}` |
+| `POST` | `/api/v1/archives/{id}/media-download-token` | `archives:read_all` / `archives:read_own` | Visible active archive; no path -> `404 Timelapse not found`; file missing -> `404 Timelapse file not found`. Mints single-use resource token `archive-timelapse:<id>` (300 s TTL); returns `{\"token\": <token>, \"filename\": <stored basename>}` |
+| `GET` | `/api/v1/archives/{id}/media/dl/{token}/{filename}` | single-use timelapse token only (no auth headers) | Verifies and consumes the token bound to `archive-timelapse:<id>`; invalid/reused/expired/wrong archive -> plain-text `403` body `This download link has already been used or has expired.\n` with `Content-Disposition: attachment; filename=\"download-failed.txt\"; filename*=UTF-8''download-failed.txt`. Missing/no timelapse -> plain-text `404 This print has no attached timelapse.\n`; missing file -> `404 The attached timelapse is no longer on disk.\n`. Serves video bytes with stored-suffix content type and `Content-Disposition: attachment` using sanitized cosmetic `{filename}` (basename, control chars -> `_`, trimmed, max 200, fallback stored basename) |
 | `POST` | `/api/v1/archives/{id}/photos` | `archives:update_all` / `archives:update_own` | Multipart `file` part (16 MiB cap -> `413 File too large`, empty/bad multipart -> `400 Invalid request body`); filename suffix (case-insensitive) must be `.jpg`, `.jpeg`, `.png`, `.webp` else `400 File must be an image (.jpg, .jpeg, .png, .webp)`. Invisible/deleted archive -> `404 Archive not found`. Stores bytes under `archives/<id>/photos/<8-hex><lower ext>` and appends the name to `print_archives.photos` (schema v16 JSON array; no realtime WS event); returns `{\"status\": \"uploaded\", \"filename\": name, \"photos\": [...]}`. Archive JSON `photos` is the list, or `null` when never uploaded/empty |
 | `GET` | `/api/v1/archives/{id}/photos/{filename}` | media token (`?token=`) or `archives:read_all` / `archives:read_own` | Same media-token gate as thumbnail/QR/project-image; invisible/deleted -> `404 Archive not found`. Filename must be listed in the archive photos array and exist on disk, else `404 Photo not found` (path traversal names are never listed). Serves bytes with extension content type (`image/jpeg` for jpg/jpeg, `image/png`, `image/webp`; fallback `image/jpeg`) and `Cache-Control: no-cache` |
 | `DELETE` | `/api/v1/archives/{id}/photos/{filename}` | `archives:delete_all` / `archives:delete_own` | Invisible/deleted -> `404 Archive not found`; not listed -> `404 Photo not found`. Unlinks the file and removes the name from `photos` (sets column NULL when the last photo is removed); returns `{\"status\": \"deleted\", \"photos\": [...]\|null}`. No realtime WS event |
@@ -145,7 +151,7 @@ non-object JSON `422 Invalid request`; body > 16 KiB `400 Invalid request body`.
 ## Response shape (`ArchiveResponse`-compatible subset)
 
 `id, printer_id, project_id (null), project_name (null), filename, file_path, file_size,
-content_hash, thumbnail_path, timelapse_path (null), source_3mf_path (null), f3d_path (null),
+content_hash, thumbnail_path, timelapse_path (string|null), source_3mf_path (null), f3d_path (null),
 duplicates (null), duplicate_count (0), duplicate_sequence (0), original_archive_id (null),
 object_count (null), print_name, plate_id (null), print_time_seconds, actual_time_seconds (null),
 time_accuracy (null), time_estimate_seconds (null), filament_used_grams, filament_type,
@@ -167,7 +173,7 @@ when absent from the 3MF; `created_at` is ISO with `T`.
 
 `/merge*`, `/slim`, `/prints`,
 `/analysis/failures`, `/stats*` (depends on the print-log
-table), `/{id}/runs*`, `/{id}/timelapse*`,
+table), `/{id}/runs*`, `/{id}/timelapse/info|thumbnails|scan|select|process|job`,
 `/{id}/printer-media`, `/{id}/media*`, `/recalculate-costs`,
 background auto-purge sweeper (settings persist only), per-printer scope
 filtering, full `extra_data` parsing/`object_count`/MakerWorld-id duplicate detection, print-log row cleanup

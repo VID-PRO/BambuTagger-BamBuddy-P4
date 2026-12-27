@@ -81,6 +81,17 @@ cJSON *bam_archives_upload_photo_json(int64_t archive_id, const uint8_t *data, s
 bool bam_archives_get_photo(int64_t archive_id, const std::string &filename, std::string *bytes,
                             std::string *content_type, int *status);
 cJSON *bam_archives_delete_photo_json(int64_t archive_id, const std::string &filename, int *status);
+// Archive timelapse video (schema v17: print_archives.timelapse_path), stored
+// under archives/<id>/timelapse/<safe filename>. Upload accepts exact lowercase
+// .mp4/.avi/.mkv; GET returns bytes/type/download filename (404 no attached
+// timelapse, 410 file missing/503); available() checks metadata without reading.
+cJSON *bam_archives_upload_timelapse_json(int64_t archive_id, const uint8_t *data, size_t len,
+                                          const char *filename, int *status);
+bool bam_archives_timelapse_available(int64_t archive_id, std::string *stored_filename, int64_t *mtime_out,
+                                      int *status);
+bool bam_archives_get_timelapse(int64_t archive_id, std::string *bytes, std::string *content_type,
+                                std::string *download_filename, int64_t *mtime_out, int *status);
+cJSON *bam_archives_delete_timelapse_json(int64_t archive_id, int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

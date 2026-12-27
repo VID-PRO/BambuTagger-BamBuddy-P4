@@ -31,7 +31,7 @@ constexpr const char *kArchiveCols =
     "id, printer_id, filename, file_path, file_size, content_hash, thumbnail_path, print_name, print_time_seconds, "
     "filament_used_grams, filament_type, filament_color, layer_height, nozzle_diameter, bed_type, sliced_for_model, "
     "status, extra_data, makerworld_url, designer, external_url, is_favorite, tags, notes, cost, failure_reason, "
-    "quantity, user_verdict, user_verdict_source, created_by_id, created_at, deleted_at, photos";
+    "quantity, user_verdict, user_verdict_source, created_by_id, created_at, deleted_at, photos, timelapse_path";
 
 struct ArchiveRow {
   int64_t id = 0;
@@ -39,7 +39,7 @@ struct ArchiveRow {
   int64_t printer_id = 0;
   std::string filename, file_path, thumbnail_path, print_name, filament_type, filament_color, bed_type,
       sliced_for_model, status = "completed", extra_data, makerworld_url, designer, external_url, tags, notes,
-      failure_reason, user_verdict, user_verdict_source, created_at, deleted_at, photos;
+      failure_reason, user_verdict, user_verdict_source, created_at, deleted_at, photos, timelapse_path;
   bool has_thumbnail = false, has_print_name = false, has_time = false, has_grams = false, has_layer = false,
        has_nozzle = false, has_bed_type = false, has_model = false, has_extra = false, has_tags = false,
        has_notes = false, has_cost = false, has_failure = false, has_creator = false, has_deleted = false,
@@ -111,6 +111,7 @@ void load_archive_row(sqlite3_stmt *st, ArchiveRow &a) {
   a.deleted_at = col_str(st, 31);
   a.has_photos = col_has(st, 32);
   a.photos = col_str(st, 32);
+  a.timelapse_path = col_str(st, 33);
 }
 
 void nullable_add_str(cJSON *o, const char *k, bool has, const std::string &v) {
@@ -133,7 +134,7 @@ cJSON *archive_to_json(const ArchiveRow &a) {
   cJSON_AddNumberToObject(o, "file_size", static_cast<double>(a.file_size));
   nullable_add_str(o, "content_hash", !a.content_hash.empty(), a.content_hash);
   nullable_add_str(o, "thumbnail_path", a.has_thumbnail, a.thumbnail_path);
-  cJSON_AddNullToObject(o, "timelapse_path");
+  nullable_add_str(o, "timelapse_path", !a.timelapse_path.empty(), a.timelapse_path);
   cJSON_AddNullToObject(o, "source_3mf_path");
   cJSON_AddNullToObject(o, "f3d_path");
   cJSON_AddNullToObject(o, "duplicates");
@@ -408,17 +409,19 @@ esp_err_t bam_archives_init(const char *data_dir) {
       "makerworld_url VARCHAR(500), designer VARCHAR(255), external_url VARCHAR(500), is_favorite BOOLEAN DEFAULT 0, "
       "tags TEXT, notes TEXT, cost REAL, failure_reason VARCHAR(100), quantity INTEGER DEFAULT 1, "
       "user_verdict VARCHAR(10), user_verdict_source VARCHAR(16), created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, "
-      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME, photos TEXT);",
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME, photos TEXT, "
+      "timelapse_path VARCHAR(500));",
       "CREATE INDEX IF NOT EXISTS ix_print_archives_printer_id ON print_archives (printer_id);",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '16') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 16 THEN '16' ELSE value END;",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '17') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 17 THEN '17' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;
   }
-  // v16: print_archives.photos (photo filenames JSON array). Older databases
-  // get the column via ALTER; an already-present column error is ignored.
+  // v16: print_archives.photos; v17: print_archives.timelapse_path. Older
+  // databases get the columns via ALTER; already-present column errors are ignored.
   exec_sql_locked("ALTER TABLE print_archives ADD COLUMN photos TEXT;");
+  exec_sql_locked("ALTER TABLE print_archives ADD COLUMN timelapse_path VARCHAR(500);");
   return ESP_OK;
 }
 
@@ -1814,6 +1817,188 @@ bool photo_load_list_locked(int64_t archive_id, std::vector<std::string> *list) 
 }
 
 }  // namespace
+
+namespace {
+
+std::string timelapse_dir_for(int64_t archive_id) {
+  return "archives/" + std::to_string(archive_id) + "/timelapse";
+}
+
+std::string timelapse_safe_name(const std::string &raw) {
+  std::string base = raw;
+  const size_t slash = base.find_last_of("/\\");
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  std::string out;
+  for (unsigned char c : base) {
+    if (c >= 0x20 && c != 0x7F) out += static_cast<char>(c);
+  }
+  while (!out.empty() && (out.front() == ' ' || out.front() == '.')) out.erase(out.begin());
+  if (out.size() > 200) out.resize(200);
+  if (out.empty()) out = "timelapse.mp4";
+  return out;
+}
+
+std::string timelapse_ext_lower(const std::string &filename) {
+  const size_t dot = filename.rfind('.');
+  return dot == std::string::npos ? "" : to_lower_ascii(filename.substr(dot));
+}
+
+std::string timelapse_content_type(const std::string &stored_path) {
+  const std::string ext = timelapse_ext_lower(stored_path);
+  if (ext == ".avi") return "video/x-msvideo";
+  if (ext == ".mkv") return "video/x-matroska";
+  return "video/mp4";
+}
+
+}  // namespace
+
+cJSON *bam_archives_upload_timelapse_json(int64_t archive_id, const uint8_t *data, size_t len,
+                                          const char *filename, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string raw_name = filename != nullptr ? filename : "";
+  if (!(raw_name.size() >= 4 && raw_name.compare(raw_name.size() - 4, 4, ".mp4") == 0) &&
+      !(raw_name.size() >= 4 && raw_name.compare(raw_name.size() - 4, 4, ".avi") == 0) &&
+      !(raw_name.size() >= 4 && raw_name.compare(raw_name.size() - 4, 4, ".mkv") == 0)) {
+    return status_error(400, "File must be a video file (.mp4, .avi, .mkv)", status);
+  }
+  if (data == nullptr && len > 0) return status_error(400, "Invalid request body", status);
+  const std::string safe = timelapse_safe_name(raw_name);
+  const std::string dir = timelapse_dir_for(archive_id);
+  const std::string parent = full_path("archives/" + std::to_string(archive_id));
+  mkdir(parent.c_str(), 0777);
+  mkdir(full_path(dir).c_str(), 0777);
+  const std::string rel = dir + "/" + safe;
+  if (!write_file(full_path(rel), data, len)) return status_error(500, "Failed to attach timelapse", status);
+  std::string old_path;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    ArchiveRow a;
+    if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+    old_path = a.timelapse_path;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_archives SET timelapse_path = ?1 WHERE id = ?2;", -1, &st, nullptr) !=
+        SQLITE_OK) {
+      return status_error(500, "Failed to attach timelapse", status);
+    }
+    sqlite3_bind_text(st, 1, rel.c_str(), static_cast<int>(rel.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, archive_id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) return status_error(500, "Failed to attach timelapse", status);
+  }
+  if (!old_path.empty() && old_path != rel) unlink(full_path(old_path).c_str());
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "attached");
+  cJSON_AddStringToObject(o, "filename", safe.c_str());
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+bool bam_archives_timelapse_available(int64_t archive_id, std::string *stored_filename, int64_t *mtime_out,
+                                      int *status) {
+  if (status != nullptr) *status = 404;
+  if (!s_initialized) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  std::string rel;
+  {
+    DbLock lock;
+    if (bam_storage_db() == nullptr) {
+      if (status != nullptr) *status = 503;
+      return false;
+    }
+    ArchiveRow a;
+    if (!load_archive_by_id_locked(archive_id, a)) return false;
+    rel = a.timelapse_path;
+  }
+  if (rel.empty()) return false;
+  struct stat st = {};
+  if (stat(full_path(rel).c_str(), &st) != 0) {
+    if (status != nullptr) *status = 410;
+    return false;
+  }
+  if (stored_filename != nullptr) {
+    const size_t slash = rel.find_last_of('/');
+    *stored_filename = slash == std::string::npos ? rel : rel.substr(slash + 1);
+  }
+  if (mtime_out != nullptr) *mtime_out = static_cast<int64_t>(st.st_mtime);
+  if (status != nullptr) *status = 200;
+  return true;
+}
+
+bool bam_archives_get_timelapse(int64_t archive_id, std::string *bytes, std::string *content_type,
+                                std::string *download_filename, int64_t *mtime_out, int *status) {
+  if (status != nullptr) *status = 404;
+  if (!s_initialized) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  std::string rel, print_name;
+  {
+    DbLock lock;
+    if (bam_storage_db() == nullptr) {
+      if (status != nullptr) *status = 503;
+      return false;
+    }
+    ArchiveRow a;
+    if (!load_archive_by_id_locked(archive_id, a)) return false;
+    rel = a.timelapse_path;
+    print_name = a.print_name;
+  }
+  if (rel.empty()) return false;
+  const std::string full = full_path(rel);
+  struct stat st = {};
+  if (stat(full.c_str(), &st) != 0) {
+    if (status != nullptr) *status = 410;
+    return false;
+  }
+  if (!read_file(full, bytes)) {
+    if (status != nullptr) *status = 410;
+    return false;
+  }
+  if (content_type != nullptr) *content_type = timelapse_content_type(rel);
+  const std::string ext_raw = timelapse_ext_lower(rel);
+  const std::string ext = (ext_raw == ".mp4" || ext_raw == ".avi" || ext_raw == ".mkv") ? ext_raw : ".mp4";
+  if (download_filename != nullptr) {
+    *download_filename = (print_name.empty() ? std::string("timelapse") : print_name) + ext;
+  }
+  if (mtime_out != nullptr) *mtime_out = static_cast<int64_t>(st.st_mtime);
+  if (status != nullptr) *status = 200;
+  return true;
+}
+
+cJSON *bam_archives_delete_timelapse_json(int64_t archive_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    ArchiveRow a;
+    if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+    if (a.timelapse_path.empty()) return status_error(404, "No timelapse attached to this archive", status);
+    if (!a.timelapse_path.empty()) unlink(full_path(a.timelapse_path).c_str());
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_archives SET timelapse_path = NULL WHERE id = ?1;", -1, &st, nullptr) !=
+        SQLITE_OK) {
+      return status_error(500, "Failed to delete timelapse", status);
+    }
+    sqlite3_bind_int64(st, 1, archive_id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) return status_error(500, "Failed to delete timelapse", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "deleted");
+  if (status != nullptr) *status = 200;
+  return o;
+}
 
 cJSON *bam_archives_upload_photo_json(int64_t archive_id, const uint8_t *data, size_t len, const char *filename,
                                       int *status) {

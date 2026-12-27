@@ -493,6 +493,12 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `print_archives.photos`, still 30 tables): `.jpg/.jpeg/.png/.webp` upload, per-archive
   photos directory, `photos` list in ArchiveResponse, media-token image serving, delete with
   NULL when last photo removed; simulator + `tests/test_simulator_archive_photos.py`
+- [x] Archive timelapse video (`POST /api/v1/archives/{id}/timelapse/upload`,
+  `GET/DELETE /api/v1/archives/{id}/timelapse`, `POST /api/v1/archives/{id}/media-download-token`,
+  `GET /api/v1/archives/{id}/media/dl/{token}/{filename}`, schema v17 adds
+  `print_archives.timelapse_path`, still 30 tables): `.mp4/.avi/.mkv` upload, media
+  streaming headers/ETag, single-use download tokens, media-token auth; simulator +
+  `tests/test_simulator_archive_timelapse.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
