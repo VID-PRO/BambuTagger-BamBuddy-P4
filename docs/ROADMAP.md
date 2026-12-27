@@ -423,8 +423,8 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       (GET hides others as 404, PATCH/DELETE/cancel 403 own-only messages); schema v11
       (`print_queue`, 25 tables), simulator + preview `Queue: N (M offen)` +
       `tests/test_simulator_queue.py`; dispatch/start/stop, scheduler, batches, variants,
-      bulk/duplicate/history/todo/batches/cross-model variants implemented (runtime variant
-dispatch/duplicate cloning deferred); queue WS events deferred.
+      bulk/duplicate/history/todo/batches/cross-model variants implemented (variant rows clone on
+duplicate; runtime variant dispatch deferred); queue WS events deferred.
 - [x] **Phase 2c: library files core** (`components/bam_library/`, `/api/v1/library/files*`,
       contract in `docs/LIBRARY.md`): managed 3MF upload (filename validation, metadata +
       thumbnail extraction via `bam_threemf`, `print_name` stripped, SHA-256 duplicate

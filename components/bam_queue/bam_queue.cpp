@@ -3410,11 +3410,23 @@ cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *acto
             if (allowed && !(actor->can_archive_reprint_all || (owns && actor->can_archive_reprint_own))) allowed = false;
           }
         }
-      } else if (q.has_library_file) {
-        sqlite3_stmt *ls = nullptr;
-        if (sqlite3_prepare_v2(db, "SELECT created_by_id, deleted_at FROM library_files WHERE id = ?1;", -1, &ls, nullptr) != SQLITE_OK) allowed = false;
-        else {
-          sqlite3_bind_int64(ls, 1, q.library_file_id);
+      } else {
+        std::vector<int64_t> lfids;
+        if (q.has_library_file) lfids.push_back(q.library_file_id);
+        {
+          sqlite3_stmt *vs = nullptr;
+          if (sqlite3_prepare_v2(db, "SELECT library_file_id FROM print_queue_variants WHERE queue_item_id = ?1 "
+                                     "ORDER BY position, id;", -1, &vs, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(vs, 1, id);
+            while (sqlite3_step(vs) == SQLITE_ROW) lfids.push_back(sqlite3_column_int64(vs, 0));
+            sqlite3_finalize(vs);
+          }
+        }
+        for (int64_t lfid : lfids) {
+          if (!allowed) break;
+          sqlite3_stmt *ls = nullptr;
+          if (sqlite3_prepare_v2(db, "SELECT created_by_id, deleted_at FROM library_files WHERE id = ?1;", -1, &ls, nullptr) != SQLITE_OK) { allowed = false; break; }
+          sqlite3_bind_int64(ls, 1, lfid);
           bool found = false, deleted = false, has_owner = false; int64_t owner = 0;
           if (sqlite3_step(ls) == SQLITE_ROW) {
             found = true;
@@ -3455,7 +3467,24 @@ cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *acto
       const bool inserted = sqlite3_step(st) == SQLITE_DONE;
       sqlite3_finalize(st);
       if (!inserted) { db_ok = false; break; }
-      created.push_back(sqlite3_last_insert_rowid(db));
+      const int64_t new_id = sqlite3_last_insert_rowid(db);
+      {
+        sqlite3_stmt *cv = nullptr;
+        const char *cv_sql =
+            "INSERT INTO print_queue_variants (queue_item_id, position, library_file_id, target_model, plate_id, "
+            "ams_mapping, nozzle_mapping, nozzle_rack_choice, filament_overrides, required_filament_types, "
+            "print_time_seconds, clears_plate, attempt_count) "
+            "SELECT ?1, position, library_file_id, target_model, plate_id, ams_mapping, nozzle_mapping, "
+            "nozzle_rack_choice, filament_overrides, required_filament_types, print_time_seconds, clears_plate, 0 "
+            "FROM print_queue_variants WHERE queue_item_id = ?2 ORDER BY position, id;";
+        if (sqlite3_prepare_v2(db, cv_sql, -1, &cv, nullptr) != SQLITE_OK) { db_ok = false; break; }
+        sqlite3_bind_int64(cv, 1, new_id);
+        sqlite3_bind_int64(cv, 2, id);
+        const bool cv_ok = sqlite3_step(cv) == SQLITE_DONE;
+        sqlite3_finalize(cv);
+        if (!cv_ok) { db_ok = false; break; }
+      }
+      created.push_back(new_id);
       position++;
     }
   }

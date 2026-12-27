@@ -13970,7 +13970,10 @@ def queue_duplicate(payload: object, actor: dict | None) -> tuple[int, object]:
                     if allowed and not (actor.get("can_archive_reprint_all")
                                         or (owns and actor.get("can_archive_reprint_own"))):
                         allowed = False
-            for lfid in (row["library_file_id"],):
+            variant_lf_ids = [r["library_file_id"] for r in con.execute(
+                "SELECT library_file_id FROM print_queue_variants WHERE queue_item_id = ? ORDER BY position, id",
+                (item_id,)).fetchall()]
+            for lfid in [row["library_file_id"], *variant_lf_ids]:
                 if not allowed or lfid is None:
                     continue
                 lf = con.execute("SELECT created_by_id, deleted_at FROM library_files WHERE id = ?", (lfid,)).fetchone()
@@ -14003,7 +14006,16 @@ def queue_duplicate(payload: object, actor: dict | None) -> tuple[int, object]:
                 "nozzle_offset_cali, confirm_outcome, clears_plate, preheat_override, preheat_chamber_target_override, preheat_note, "
                 "label, 'pending', NULL, NULL, NULL, ? FROM print_queue WHERE id = ?",
                 (position, 1 if manual_start else 0, uid if uid > 0 else None, item_id))
-            created.append(int(cur.lastrowid))
+            new_id = int(cur.lastrowid)
+            con.execute(
+                "INSERT INTO print_queue_variants (queue_item_id, position, library_file_id, target_model, "
+                "plate_id, ams_mapping, nozzle_mapping, nozzle_rack_choice, filament_overrides, "
+                "required_filament_types, print_time_seconds, clears_plate, attempt_count) "
+                "SELECT ?, position, library_file_id, target_model, plate_id, ams_mapping, nozzle_mapping, "
+                "nozzle_rack_choice, filament_overrides, required_filament_types, print_time_seconds, "
+                "clears_plate, 0 FROM print_queue_variants WHERE queue_item_id = ? ORDER BY position, id",
+                (new_id, item_id))
+            created.append(new_id)
             position += 1
         con.commit()
     finally:

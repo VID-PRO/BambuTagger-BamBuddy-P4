@@ -576,8 +576,7 @@ batches implemented; library-file sources since the library slice)
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), archive merge/search/stats +
   `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
-  runtime cross-model variant resolution/duplicate cloning (+ toasts), library variant-group
-  queue matching,
+  runtime cross-model variant resolution (+ toasts), library variant-group queue matching,
   external folders/sweeper/non-3MF files, remaining media/print routes, filament-requirements
   slicer preview/geometry/additive-nozzle extras, printer/filament scope enforcement including
   WS event filtering

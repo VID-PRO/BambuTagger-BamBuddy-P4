@@ -318,7 +318,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   review-gate forced `manual_start`, held-job clearing, API-key `can_queue` scope and
   SD-missing paths
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
-  per-candidate summaries/requirements, quantity copies + auto-batch, library-read ownership
+  per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
+  cloning + candidate-file read gates, library-read ownership
 - `tests/test_simulator_library_photos.py` - library photo upload/GET/DELETE, extension and
   10 MB limits, stored paths, response photos/photo_count, media-token and ownership gates
 - `tests/test_simulator_queue_batches.py` - batch create/list/get/patch/delete/ungroup/dispatch,

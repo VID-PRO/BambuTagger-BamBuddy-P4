@@ -118,6 +118,16 @@ class QueueVariantsTestCase(unittest.TestCase):
         self.assertEqual(got["variants"], item["variants"])
         listing = self.req("GET", "/api/v1/queue")[1]
         self.assertEqual(listing[0]["variants"], item["variants"])
+        # Duplicate clones the queue row and every candidate row with fresh positions.
+        st, dup = self.req("POST", "/api/v1/queue/duplicate", payload={"item_ids": [item["id"]]})
+        self.assertEqual(st, 200)
+        self.assertEqual((len(dup["created_ids"]), dup["skipped_count"]), (1, 0))
+        st, clone = self.req("GET", f"/api/v1/queue/{dup['created_ids'][0]}")
+        self.assertEqual(st, 200)
+        self.assertEqual((clone["variants"], clone["target_model"], clone["print_time_seconds"],
+                          clone["status"], clone["printer_id"]),
+                         (item["variants"], "X1C", 1800, "pending", None))
+        self.assertEqual(self.req("GET", f"/api/v1/queue/{item['id']}")[1]["variants"], item["variants"])
         # Quantity >1 creates independent variant rows per item and an auto batch named after file 1.
         st, multi = self.req("POST", "/api/v1/queue", payload={
             "variants": [{"library_file_id": f1["id"]}, {"library_file_id": f2["id"]}], "quantity": 2})
@@ -179,8 +189,8 @@ class QueueVariantsTestCase(unittest.TestCase):
         self.assertEqual(st, 200)
         admin = login["access_token"]
         f_admin = self.upload_lib("Admin Slice", "X1C", admin)
-        st, g = sim.groups_create({"name": "g-bob", "permissions": ["queue:create", "library:upload",
-                                                                   "library:read_own"]})
+        st, g = sim.groups_create({"name": "g-bob", "permissions": ["queue:create", "queue:read_own",
+                                                                   "library:upload", "library:read_own"]})
         self.assertEqual(st, 201)
         st, _ = sim.users_create({"username": "bob", "password": USER_PASSWORD, "role": "user",
                                   "group_ids": [g["id"]]})
@@ -199,6 +209,20 @@ class QueueVariantsTestCase(unittest.TestCase):
             {"library_file_id": f_bob["id"]}, {"library_file_id": f_admin["id"]}]})
         self.assertEqual((st, ok["target_model"], len(ok["variants"])), (200, "P1S", 2))
         self.assertEqual([v["library_file_id"] for v in ok["variants"]], [f_bob["id"], f_admin["id"]])
+        # Duplicate checks every candidate library file and clones variants.
+        st, bob_own = self.req("POST", "/api/v1/queue", token=bob, payload={"variants": [
+            {"library_file_id": f_bob["id"]}]})
+        self.assertEqual(st, 200)
+        st, bob_dup = self.req("POST", "/api/v1/queue/duplicate", token=bob,
+                               payload={"item_ids": [bob_own["id"]]})
+        self.assertEqual(st, 200)
+        self.assertEqual((len(bob_dup["created_ids"]), bob_dup["skipped_count"]), (1, 0))
+        st, bob_clone = self.req("GET", f"/api/v1/queue/{bob_dup['created_ids'][0]}", token=bob)
+        self.assertEqual([v["library_file_id"] for v in bob_clone["variants"]], [f_bob["id"]])
+        # Admin's variant item includes admin's file Bob may not read -> skipped.
+        st, bob_skip = self.req("POST", "/api/v1/queue/duplicate", token=bob,
+                                payload={"item_ids": [ok["id"]]})
+        self.assertEqual((st, bob_skip), (200, {"created_ids": [], "skipped_count": 1}))
 
 
 if __name__ == "__main__":
