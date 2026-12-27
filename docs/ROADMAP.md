@@ -192,6 +192,18 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `Metadata/plate_<n>.png` through the existing media-token/ownership gate; archive-only
       `has_gcode`, no library `bed_type`; mixed filaments/presets/overrides/build volume kept as
       empty/null; simulator + `tests/test_simulator_plates.py`.
+- [x] **Phase 2c: filament requirements + mixed filaments**
+      (`GET /api/v1/archives/{id}/filament-requirements`,
+      `/library/files/{id}/filament-requirements`, `docs/ARCHIVES.md` + `docs/LIBRARY.md`):
+      slice_info per-plate/all-plate filaments (used flags, 1-decimal rounding, sorted, tray
+      index, `used_in_plate`), `full_slots` widening against project physical slots (unused
+      rows without tray index + leftover slots), `project_settings.config` fallback incl. all
+      project mixes, `<mixed_filament>` parsing + sublayer ratios/gradient recipes,
+      `layer_heights_profile.txt` flag, non-3MF library minimal shape, malformed slice_info /
+      bad filament id / bad used_m partial-row abort, query validation, ownership/API-key
+      gates; plate `mixed_filaments`/`has_mixed_filaments` populated (sliced per-plate,
+      unsliced all project mixes, geometry scoping + sidecar preview + nozzle/rack annotations
+      deferred); simulator + `tests/test_simulator_filament_requirements.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

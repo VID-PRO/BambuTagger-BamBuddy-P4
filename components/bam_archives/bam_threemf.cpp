@@ -736,6 +736,260 @@ bool xml_well_formed(const std::string &xml) {
   return stack.empty() && root_seen && root_closed;
 }
 
+
+// ---- project_settings / mixed filaments / filament requirements helpers ----
+
+cJSON *parse_project_settings(const ZipIndex &index) {
+  const ZipEntry *e = index.find("Metadata/project_settings.config");
+  if (e == nullptr) return nullptr;
+  std::vector<uint8_t> bytes;
+  if (!extract_entry(index, *e, kMaxEntrySize, bytes)) return nullptr;
+  const std::string text(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  if (!utf8_valid_strict(text)) return nullptr;
+  cJSON *doc = cJSON_ParseWithLength(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  if (doc == nullptr) return nullptr;
+  if (!cJSON_IsObject(doc)) {
+    cJSON_Delete(doc);
+    return nullptr;
+  }
+  return doc;
+}
+
+std::string json_per_slot(const cJSON *proj, const char *key, int slot_id) {
+  if (proj == nullptr || slot_id <= 0) return "";
+  const cJSON *arr = cJSON_GetObjectItemCaseSensitive(proj, key);
+  if (!cJSON_IsArray(arr)) return "";
+  if (slot_id > cJSON_GetArraySize(arr)) return "";
+  const cJSON *item = cJSON_GetArrayItem(arr, slot_id - 1);
+  if (cJSON_IsString(item) && item->valuestring != nullptr) return std::string(item->valuestring);
+  return "";
+}
+
+bool json_flag_is_one(const cJSON *item) {
+  if (cJSON_IsString(item) && item->valuestring != nullptr && std::string(item->valuestring) == "1") return true;
+  // Python str(1) == "1"; JSON number 1 == "1", bool true is "True" (not mixed).
+  if (cJSON_IsNumber(item) && item->valuedouble == 1.0) return true;
+  return false;
+}
+
+std::set<int> mixed_slot_ids(const cJSON *proj) {
+  std::set<int> out;
+  if (proj == nullptr) return out;
+  const cJSON *arr = cJSON_GetObjectItemCaseSensitive(proj, "filament_is_mixed");
+  if (!cJSON_IsArray(arr)) return out;
+  int i = 0;
+  cJSON *it = nullptr;
+  cJSON_ArrayForEach(it, arr) {
+    i++;
+    if (json_flag_is_one(it)) out.insert(i);
+  }
+  return out;
+}
+
+// Python `_ints`: comma-separated ints, whitespace-only/empty -> false.
+bool parse_csv_ints(const std::string &raw, std::vector<int> *out) {
+  out->clear();
+  if (trim_ws(raw).empty()) return false;
+  size_t start = 0;
+  while (start <= raw.size()) {
+    const size_t comma = raw.find(',', start);
+    const std::string part = comma == std::string::npos ? raw.substr(start) : raw.substr(start, comma - start);
+    int64_t v = 0;
+    if (!parse_py_int(part, &v)) {
+      out->clear();
+      return false;
+    }
+    out->push_back(static_cast<int>(v));
+    if (comma == std::string::npos) break;
+    start = comma + 1;
+  }
+  return true;
+}
+
+// Python `_floats`: comma-separated floats, whitespace-only/empty -> false.
+bool parse_csv_floats(const std::string &raw, std::vector<double> *out) {
+  out->clear();
+  if (trim_ws(raw).empty()) return false;
+  size_t start = 0;
+  while (start <= raw.size()) {
+    const size_t comma = raw.find(',', start);
+    const std::string part = comma == std::string::npos ? raw.substr(start) : raw.substr(start, comma - start);
+    double v = 0.0;
+    if (!parse_py_float(part, &v)) {
+      out->clear();
+      return false;
+    }
+    out->push_back(v);
+    if (comma == std::string::npos) break;
+    start = comma + 1;
+  }
+  return true;
+}
+
+void fill_mixed_recipe(const cJSON *proj, MixedFilament *mf) {
+  std::vector<double> ratios;
+  parse_csv_floats(json_per_slot(proj, "filament_mixed_sublayer_ratios", mf->slot_id), &ratios);
+  if (ratios.size() == mf->components.size()) mf->ratios = ratios;
+  else mf->ratios.clear();
+  if (json_per_slot(proj, "filament_mixed_gradient", mf->slot_id) == "1") {
+    std::vector<double> span;
+    if (parse_csv_floats(json_per_slot(proj, "filament_mixed_gradient_range", mf->slot_id), &span) &&
+        span.size() == 2) {
+      mf->has_gradient = true;
+      mf->gradient_start = span[0];
+      mf->gradient_end = span[1];
+    }
+  }
+}
+
+std::vector<MixedFilament> project_mixed_filaments(const cJSON *proj, const std::set<int> *used_slots) {
+  std::vector<MixedFilament> out;
+  for (int slot : mixed_slot_ids(proj)) {
+    if (used_slots != nullptr && used_slots->count(slot) == 0) continue;
+    std::vector<int> comps;
+    if (!parse_csv_ints(json_per_slot(proj, "filament_mixed_components", slot), &comps) || comps.empty()) continue;
+    MixedFilament mf;
+    mf.slot_id = slot;
+    mf.type = json_per_slot(proj, "filament_type", slot);
+    mf.color = json_per_slot(proj, "filament_colour", slot);
+    mf.components = comps;
+    fill_mixed_recipe(proj, &mf);
+    out.push_back(mf);
+  }
+  return out;
+}
+
+std::vector<MixedFilament> extract_mixed_from_slice(const cJSON *proj, const ZipIndex &index, int plate_id,
+                                                    bool has_plate) {
+  std::vector<MixedFilament> out;
+  const ZipEntry *e = index.find("Metadata/slice_info.config");
+  if (e == nullptr) return out;
+  std::vector<uint8_t> bytes;
+  if (!extract_entry(index, *e, kMaxEntrySize, bytes)) return out;
+  const std::string xml = text_of(bytes);
+  if (!xml_well_formed(xml)) return out;
+  std::map<int, MixedFilament> by_slot;
+  size_t pos = 0;
+  while ((pos = find_xml_tag(xml, "<plate", pos, xml.size())) != std::string::npos) {
+    const size_t tag_end = xml.find('>', pos);
+    if (tag_end == std::string::npos) break;
+    size_t plate_end = xml.find("</plate>", tag_end);
+    if (plate_end == std::string::npos) plate_end = xml.size();
+    int plate_index = 0;
+    bool has_index = false;
+    size_t m = tag_end;
+    while ((m = find_xml_tag(xml, "<metadata", m, plate_end)) != std::string::npos) {
+      const size_t me = xml.find('>', m);
+      if (me == std::string::npos || me > plate_end) break;
+      if (xml_attr(xml, m, me, "key") == "index") {
+        const std::string v = xml_unescape(xml_attr(xml, m, me, "value"));
+        int64_t idx64 = 0;
+        if (parse_py_int(v, &idx64)) {
+          plate_index = static_cast<int>(idx64);
+          has_index = true;
+        }
+        break;
+      }
+      m = me + 1;
+    }
+    if (!has_plate || (has_index && plate_index == plate_id)) {
+      size_t f = tag_end;
+      while ((f = find_xml_tag(xml, "<mixed_filament", f, plate_end)) != std::string::npos) {
+        const size_t fe = xml.find('>', f);
+        if (fe == std::string::npos || fe > plate_end) break;
+        int64_t sid = 0;
+        const std::string id_raw = xml_unescape(xml_attr(xml, f, fe, "id"));
+        if (parse_py_int(id_raw, &sid)) {
+          std::vector<int> comps;
+          const std::string comps_raw = xml_unescape(xml_attr(xml, f, fe, "components"));
+          if (parse_csv_ints(comps_raw, &comps) && !comps.empty() &&
+              by_slot.find(static_cast<int>(sid)) == by_slot.end()) {
+            MixedFilament mf;
+            mf.slot_id = static_cast<int>(sid);
+            mf.type = xml_unescape(xml_attr(xml, f, fe, "type"));
+            mf.color = xml_unescape(xml_attr(xml, f, fe, "color"));
+            mf.components = comps;
+            fill_mixed_recipe(proj, &mf);
+            by_slot[mf.slot_id] = mf;
+          }
+        }
+        f = fe + 1;
+      }
+    }
+    pos = tag_end + 1;
+  }
+  for (const auto &kv : by_slot) out.push_back(kv.second);
+  return out;
+}
+
+bool has_layer_height_profile(const ZipIndex &index) {
+  const ZipEntry *e = index.find("Metadata/layer_heights_profile.txt");
+  if (e == nullptr) return false;
+  std::vector<uint8_t> bytes;
+  if (!extract_entry(index, *e, kMaxEntrySize, bytes)) return false;
+  for (uint8_t c : bytes) {
+    if (!std::isspace(static_cast<unsigned char>(c))) return true;
+  }
+  return false;
+}
+
+std::vector<FilamentReq> extract_project_filaments(const cJSON *proj) {
+  std::vector<FilamentReq> out;
+  if (proj == nullptr) return out;
+  const cJSON *types = cJSON_GetObjectItemCaseSensitive(proj, "filament_type");
+  const cJSON *colors = cJSON_GetObjectItemCaseSensitive(proj, "filament_colour");
+  const int ntypes = cJSON_IsArray(types) ? cJSON_GetArraySize(types) : 0;
+  const int ncolors = cJSON_IsArray(colors) ? cJSON_GetArraySize(colors) : 0;
+  const int slot_count = std::max(ntypes, ncolors);
+  const cJSON *mixed = cJSON_GetObjectItemCaseSensitive(proj, "filament_is_mixed");
+  const int nmixed = cJSON_IsArray(mixed) ? cJSON_GetArraySize(mixed) : 0;
+  for (int i = 0; i < slot_count; i++) {
+    if (i < nmixed && json_flag_is_one(cJSON_GetArrayItem(mixed, i))) continue;
+    FilamentReq f;
+    f.slot_id = i + 1;
+    f.used_in_plate = true;
+    f.has_tray_info_idx = false;
+    if (i < ntypes) {
+      const cJSON *t = cJSON_GetArrayItem(types, i);
+      if (cJSON_IsString(t) && t->valuestring != nullptr) f.type = t->valuestring;
+    }
+    if (i < ncolors) {
+      const cJSON *c = cJSON_GetArrayItem(colors, i);
+      if (cJSON_IsString(c) && c->valuestring != nullptr) f.color = c->valuestring;
+    }
+    out.push_back(f);
+  }
+  return out;
+}
+
+std::vector<FilamentReq> expand_to_project_slots(const cJSON *proj, const std::vector<FilamentReq> &used) {
+  const std::vector<FilamentReq> project = extract_project_filaments(proj);
+  if (project.empty()) return used;
+  std::map<int, FilamentReq> by_slot;
+  for (const auto &u : used) by_slot[u.slot_id] = u;
+  std::vector<FilamentReq> out;
+  for (auto slot : project) {
+    auto it = by_slot.find(slot.slot_id);
+    if (it != by_slot.end()) {
+      FilamentReq known = it->second;
+      known.used_in_plate = true;
+      out.push_back(known);
+      by_slot.erase(it);
+    } else {
+      slot.used_in_plate = false;
+      out.push_back(slot);
+    }
+  }
+  for (const auto &kv : by_slot) {
+    FilamentReq leftover = kv.second;
+    leftover.used_in_plate = true;
+    out.push_back(leftover);
+  }
+  std::stable_sort(out.begin(), out.end(),
+                   [](const FilamentReq &a, const FilamentReq &b) { return a.slot_id < b.slot_id; });
+  return out;
+}
+
 }  // namespace
 
 PlatesResult extract_plates(const uint8_t *data, size_t len) {
@@ -744,6 +998,8 @@ PlatesResult extract_plates(const uint8_t *data, size_t len) {
   ZipIndex index;
   if (!parse_zip(data, len, index)) return result;
   result.valid_zip = true;
+  cJSON *project = parse_project_settings(index);
+  result.has_mixed_filaments = !mixed_slot_ids(project).empty();
 
   // Plate index discovery: numbered plate G-code members first; only when the
   // archive holds no `Metadata/plate_*.gcode` at all falls back to plate JSON/PNG.
@@ -768,6 +1024,7 @@ PlatesResult extract_plates(const uint8_t *data, size_t len) {
   }
   if (index_set.empty()) {
     result.early_minimal = true;
+    cJSON_Delete(project);
     return result;
   }
 
@@ -862,7 +1119,10 @@ PlatesResult extract_plates(const uint8_t *data, size_t len) {
     std::vector<uint8_t> bytes;
     if (extract_entry(index, *e, kMaxEntrySize, bytes)) {
       const std::string xml = text_of(bytes);
-      if (!xml_well_formed(xml)) return result;
+      if (!xml_well_formed(xml)) {
+        cJSON_Delete(project);
+        return result;
+      }
       bool abort_plates = false;
       size_t pos = 0;
       while (!abort_plates && (pos = find_xml_tag(xml, "<plate", pos, xml.size())) != std::string::npos) {
@@ -957,7 +1217,10 @@ PlatesResult extract_plates(const uint8_t *data, size_t len) {
         }
         pos = tag_end + 1;
       }
-      if (abort_plates) return result;
+      if (abort_plates) {
+        cJSON_Delete(project);
+        return result;
+      }
     }
   }
 
@@ -1016,6 +1279,17 @@ PlatesResult extract_plates(const uint8_t *data, size_t len) {
     }
     result.plates.push_back(p);
   }
+  if (!result.has_gcode) {
+    // Unsliced project: every plate gets the project's mixes (upstream scopes
+    // by 3MF solid paint_color geometry, not parsed on the P4).
+    if (result.has_mixed_filaments) {
+      const std::vector<MixedFilament> mixes = project_mixed_filaments(project, nullptr);
+      for (auto &p : result.plates) p.mixed_filaments = mixes;
+    }
+  } else {
+    for (auto &p : result.plates) p.mixed_filaments = extract_mixed_from_slice(project, index, p.index, true);
+  }
+  cJSON_Delete(project);
   return result;
 }
 
@@ -1032,6 +1306,125 @@ bool extract_plate_thumbnail(const uint8_t *data, size_t len, int64_t plate_inde
   if (!extract_entry(index, *e, kMaxThumbSize, bytes)) return false;
   out->swap(bytes);
   return true;
+}
+
+
+
+FilamentRequirementsResult extract_filament_requirements(const uint8_t *data, size_t len, int plate_id,
+                                                         bool has_plate, bool full_slots) {
+  FilamentRequirementsResult res;
+  if (data == nullptr || len < 22) return res;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return res;
+  cJSON *project = parse_project_settings(index);
+
+  // Mixed slots and the layer-height flag are computed before slice_info parsing
+  // (upstream reads them first and each helper swallows its own errors).
+  res.mixed_filaments = extract_mixed_from_slice(project, index, plate_id, has_plate);
+  res.variable_layer_height = has_layer_height_profile(index);
+
+  std::vector<FilamentReq> used;
+  bool aborted = false;
+  const ZipEntry *se = index.find("Metadata/slice_info.config");
+  if (se != nullptr) {
+    std::vector<uint8_t> bytes;
+    std::string xml;
+    bool ok = false;
+    if (extract_entry(index, *se, kMaxEntrySize, bytes)) {
+      xml = text_of(bytes);
+      ok = xml_well_formed(xml);
+    }
+    if (!ok) {
+      aborted = true;
+    } else {
+      auto collect_from = [&](size_t begin, size_t end) {
+        size_t f = begin;
+        while ((f = find_xml_tag(xml, "<filament", f, end)) != std::string::npos) {
+          const size_t fe = xml.find('>', f);
+          if (fe == std::string::npos || fe > end) break;
+          const std::string id_raw = xml_unescape(xml_attr(xml, f, fe, "id"));
+          const std::string used_g_raw = xml_attr(xml, f, fe, "used_g");
+          double grams = 0.0;
+          if (!parse_py_float(used_g_raw.empty() ? std::string("0") : used_g_raw, &grams)) grams = 0.0;
+          if (slice_filament_used(xml, f, fe, grams) && !id_raw.empty()) {
+            int64_t slot = 0;
+            if (!parse_py_int(id_raw, &slot)) {
+              aborted = true;
+              break;
+            }
+            const std::string used_m_raw = xml_attr(xml, f, fe, "used_m");
+            double used_m = 0.0;
+            if (!used_m_raw.empty() && !parse_py_float(used_m_raw, &used_m)) {
+              aborted = true;
+              break;
+            }
+            FilamentReq r;
+            r.slot_id = static_cast<int>(slot);
+            r.type = xml_unescape(xml_attr(xml, f, fe, "type"));
+            r.color = xml_unescape(xml_attr(xml, f, fe, "color"));
+            r.tray_info_idx = xml_unescape(xml_attr(xml, f, fe, "tray_info_idx"));
+            r.has_tray_info_idx = true;
+            r.used_grams = std::round(grams * 10.0) / 10.0;
+            r.used_meters = used_m;
+            r.used_in_plate = true;
+            used.push_back(r);
+          }
+          f = fe + 1;
+        }
+      };
+      if (has_plate) {
+        size_t pos = 0;
+        while (!aborted && (pos = find_xml_tag(xml, "<plate", pos, xml.size())) != std::string::npos) {
+          const size_t tag_end = xml.find('>', pos);
+          if (tag_end == std::string::npos) break;
+          size_t plate_end = xml.find("</plate>", tag_end);
+          if (plate_end == std::string::npos) plate_end = xml.size();
+          int plate_index = 0;
+          bool has_index = false;
+          size_t m = tag_end;
+          while ((m = find_xml_tag(xml, "<metadata", m, plate_end)) != std::string::npos) {
+            const size_t me = xml.find('>', m);
+            if (me == std::string::npos || me > plate_end) break;
+            if (xml_attr(xml, m, me, "key") == "index") {
+              std::string raw = xml_unescape(xml_attr(xml, m, me, "value"));
+              if (raw.empty()) raw = "0";
+              int64_t v = 0;
+              if (parse_py_int(raw, &v)) {
+                plate_index = static_cast<int>(v);
+                has_index = true;
+              }
+              break;
+            }
+            m = me + 1;
+          }
+          if (has_index && plate_index == plate_id) {
+            collect_from(tag_end, plate_end);
+            break;
+          }
+          pos = tag_end + 1;
+        }
+      } else {
+        collect_from(0, xml.size());
+      }
+    }
+  }
+  if (!aborted) {
+    if (full_slots && !used.empty()) used = expand_to_project_slots(project, used);
+    if (used.empty()) {
+      std::vector<FilamentReq> project_filaments = extract_project_filaments(project);
+      // mark_used_through_mixes without geometry/sidecar data: used_slot_ids
+      // is unknown, so every project row counts as used and all project mixes
+      // are returned.
+      if (res.mixed_filaments.empty()) res.mixed_filaments = project_mixed_filaments(project, nullptr);
+      for (auto &f : project_filaments) f.used_in_plate = true;
+      used = project_filaments;
+    }
+    std::stable_sort(used.begin(), used.end(),
+                     [](const FilamentReq &a, const FilamentReq &b) { return a.slot_id < b.slot_id; });
+  }
+  res.filaments = used;
+  cJSON_Delete(project);
+  return res;
 }
 
 

@@ -2018,6 +2018,70 @@ cJSON *plates_minimal_json(const char *id_key, int64_t id, const std::string &fi
   return o;
 }
 
+cJSON *mixed_filament_to_json(const bamthreemf::MixedFilament &m) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "slot_id", m.slot_id);
+  cJSON_AddStringToObject(o, "type", m.type.c_str());
+  cJSON_AddStringToObject(o, "color", m.color.c_str());
+  cJSON *comps = cJSON_CreateArray();
+  for (int c : m.components) cJSON_AddItemToArray(comps, cJSON_CreateNumber(c));
+  cJSON_AddItemToObject(o, "components", comps);
+  cJSON *ratios = cJSON_CreateArray();
+  for (double r : m.ratios) cJSON_AddItemToArray(ratios, cJSON_CreateNumber(r));
+  cJSON_AddItemToObject(o, "ratios", ratios);
+  if (m.has_gradient) {
+    cJSON *g = cJSON_CreateObject();
+    cJSON_AddNumberToObject(g, "start", m.gradient_start);
+    cJSON_AddNumberToObject(g, "end", m.gradient_end);
+    cJSON_AddItemToObject(o, "gradient", g);
+  } else {
+    cJSON_AddNullToObject(o, "gradient");
+  }
+  return o;
+}
+
+cJSON *mixed_filaments_array_json(const std::vector<bamthreemf::MixedFilament> &items) {
+  cJSON *arr = cJSON_CreateArray();
+  for (const auto &m : items) {
+    cJSON *o = mixed_filament_to_json(m);
+    if (o != nullptr) cJSON_AddItemToArray(arr, o);
+  }
+  return arr;
+}
+
+cJSON *filament_req_to_json(const bamthreemf::FilamentReq &f) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "slot_id", f.slot_id);
+  cJSON_AddStringToObject(o, "type", f.type.c_str());
+  cJSON_AddStringToObject(o, "color", f.color.c_str());
+  cJSON_AddNumberToObject(o, "used_grams", f.used_grams);
+  cJSON_AddNumberToObject(o, "used_meters", f.used_meters);
+  if (f.has_tray_info_idx) cJSON_AddStringToObject(o, "tray_info_idx", f.tray_info_idx.c_str());
+  cJSON_AddBoolToObject(o, "used_in_plate", f.used_in_plate);
+  return o;
+}
+
+cJSON *filament_requirements_to_json(const bamthreemf::FilamentRequirementsResult &r, const char *id_key,
+                                     int64_t id, const std::string &filename, int64_t plate_id, bool has_plate) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, id_key, static_cast<double>(id));
+  cJSON_AddStringToObject(o, "filename", filename.c_str());
+  if (has_plate) cJSON_AddNumberToObject(o, "plate_id", static_cast<double>(plate_id));
+  else cJSON_AddNullToObject(o, "plate_id");
+  cJSON *filaments = cJSON_CreateArray();
+  for (const auto &f : r.filaments) {
+    cJSON *fo = filament_req_to_json(f);
+    if (fo != nullptr) cJSON_AddItemToArray(filaments, fo);
+  }
+  cJSON_AddItemToObject(o, "filaments", filaments);
+  cJSON_AddItemToObject(o, "mixed_filaments", mixed_filaments_array_json(r.mixed_filaments));
+  cJSON_AddBoolToObject(o, "variable_layer_height", r.variable_layer_height);
+  return o;
+}
+
 cJSON *plates_result_to_json(const bamthreemf::PlatesResult &pr, const char *id_key, int64_t id,
                              const std::string &filename, const std::string &thumb_prefix, bool archive_style) {
   if (pr.early_minimal) return plates_minimal_json(id_key, id, filename);
@@ -2058,8 +2122,7 @@ cJSON *plates_result_to_json(const bamthreemf::PlatesResult &pr, const char *id_
       cJSON_AddItemToArray(filaments, fo);
     }
     cJSON_AddItemToObject(po, "filaments", filaments);
-    cJSON *mixed = cJSON_CreateArray();
-    cJSON_AddItemToObject(po, "mixed_filaments", mixed);
+    cJSON_AddItemToObject(po, "mixed_filaments", mixed_filaments_array_json(p.mixed_filaments));
     if (archive_style) {
       if (p.has_bed_type) cJSON_AddStringToObject(po, "bed_type", p.bed_type.c_str());
       else cJSON_AddNullToObject(po, "bed_type");
@@ -2068,7 +2131,7 @@ cJSON *plates_result_to_json(const bamthreemf::PlatesResult &pr, const char *id_
   }
   cJSON_AddItemToObject(o, "plates", plates);
   cJSON_AddBoolToObject(o, "is_multi_plate", pr.plates.size() > 1);
-  cJSON_AddBoolToObject(o, "has_mixed_filaments", false);
+  cJSON_AddBoolToObject(o, "has_mixed_filaments", pr.has_mixed_filaments);
   if (archive_style) cJSON_AddBoolToObject(o, "has_gcode", pr.has_gcode);
   cJSON_AddNullToObject(o, "embedded_printer");
   cJSON_AddNullToObject(o, "embedded_process");
@@ -2205,6 +2268,40 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     const bamthreemf::PlatesResult pr =
         bamthreemf::extract_plates(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
     cJSON *resp = plates_result_to_json(pr, "archive_id", id, fname, "/api/v1/archives/" + std::to_string(id), true);
+    return send_api_result(req, resp, 200, false);
+  }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "filament-requirements") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    int64_t req_plate = 0;
+    bool has_req_plate = false;
+    bool full_slots = false;
+    std::string v;
+    if (query_value(req, "plate_id", v)) {
+      if (!parse_signed_int_str(v, &req_plate)) return send_error_json(req, 422, "Invalid request");
+      has_req_plate = true;
+    }
+    if (query_value(req, "full_slots", v) && !parse_bool_query_value(v, &full_slots)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    const cJSON *fn_j = cJSON_GetObjectItemCaseSensitive(row, "filename");
+    const std::string fname = cJSON_IsString(fn_j) && fn_j->valuestring != nullptr ? fn_j->valuestring : "";
+    cJSON_Delete(row);
+    std::string bytes, filename, content_type;
+    int st = 500;
+    if (!bam_archives_read_file(id, false, &bytes, &filename, &content_type, nullptr, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "Archive file not found");
+    }
+    int plate_arg = static_cast<int>(req_plate);
+    if (req_plate > 2147483647LL) plate_arg = 2147483647;
+    else if (req_plate < -2147483648LL) plate_arg = -2147483647 - 1;
+    const bamthreemf::FilamentRequirementsResult fr = bamthreemf::extract_filament_requirements(
+        reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), plate_arg, has_req_plate, full_slots);
+    cJSON *resp = filament_requirements_to_json(fr, "archive_id", id, fname, req_plate, has_req_plate);
     return send_api_result(req, resp, 200, false);
   }
   if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "plate-thumbnail") {
@@ -2745,6 +2842,7 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
   const bool gcode = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "gcode";
   const bool dl = segs.size() == 4 && parse_positive_id(segs[0], &id) && segs[1] == "dl";
   const bool plates = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "plates";
+  const bool filament_req = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "filament-requirements";
   int64_t plate_thumb_index = 0;
   const bool plate_thumb = segs.size() == 3 && parse_positive_id(segs[0], &id) &&
                            segs[1] == "plate-thumbnail" && parse_signed_int_str(segs[2], &plate_thumb_index);
@@ -2778,7 +2876,7 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
-  if (!single && !download && !thumbnail && !gcode && !plates && !plate_thumb) {
+  if (!single && !download && !thumbnail && !gcode && !plates && !plate_thumb && !filament_req) {
     return send_error_json(req, 404, "Not Found");
   }
   OwnershipAccess access = {};
@@ -2841,6 +2939,43 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
       return httpd_resp_send(req, bytes.data(), bytes.size());
     }
     return send_error_json(req, 400, "Unsupported file type");
+  }
+  if (filament_req) {
+    int64_t req_plate = 0;
+    bool has_req_plate = false;
+    bool full_slots = false;
+    std::string v;
+    if (query_value(req, "plate_id", v)) {
+      if (!parse_signed_int_str(v, &req_plate)) return send_error_json(req, 422, "Invalid request");
+      has_req_plate = true;
+    }
+    if (query_value(req, "full_slots", v) && !parse_bool_query_value(v, &full_slots)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    cJSON *frow = library_get_visible(req, id, access, &send_err);
+    if (frow == nullptr) return send_err;
+    const cJSON *fn_j = cJSON_GetObjectItemCaseSensitive(frow, "filename");
+    const std::string fname = cJSON_IsString(fn_j) && fn_j->valuestring != nullptr ? fn_j->valuestring : "";
+    cJSON_Delete(frow);
+    std::string bytes, filename, content_type;
+    int st = 500;
+    if (!bam_library_file_read(id, false, &bytes, &filename, &content_type, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Library storage not ready");
+      return send_error_json(req, 404, "File not found on disk");
+    }
+    const std::string lower_name = archive_lower(fname);
+    if (lower_name.size() < 4 || lower_name.compare(lower_name.size() - 4, 4, ".3mf") != 0) {
+      const bamthreemf::FilamentRequirementsResult empty;
+      cJSON *resp = filament_requirements_to_json(empty, "file_id", id, fname, req_plate, has_req_plate);
+      return send_api_result(req, resp, 200, false);
+    }
+    int plate_arg = static_cast<int>(req_plate);
+    if (req_plate > 2147483647LL) plate_arg = 2147483647;
+    else if (req_plate < -2147483648LL) plate_arg = -2147483647 - 1;
+    const bamthreemf::FilamentRequirementsResult fr = bamthreemf::extract_filament_requirements(
+        reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), plate_arg, has_req_plate, full_slots);
+    cJSON *resp = filament_requirements_to_json(fr, "file_id", id, fname, req_plate, has_req_plate);
+    return send_api_result(req, resp, 200, false);
   }
   if (plates || plate_thumb) {
     cJSON *prow = library_get_visible(req, id, access, &send_err);

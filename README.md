@@ -341,16 +341,32 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   shape when a readable ZIP has no plate metadata or library filename isn't `.3mf`; malformed
   `slice_info.config` / bad filament id or `used_m` abort to full empty-plate shape; signed
   plate-thumbnail index serving `Metadata/plate_<n>.png` via the existing media-token/header
-  ownership gate; mixed filaments, embedded presets, design overrides and build volume stay
-  empty/null; simulator + `tests/test_simulator_plates.py`
+  ownership gate; plates now also compute `mixed_filaments`/`has_mixed_filaments` (sliced
+  per-plate entries with sublayer ratio/gradient recipes, unsliced all project mixes), while
+  embedded presets, design overrides and build volume stay empty/null; simulator +
+  `tests/test_simulator_plates.py`
+- [x] Filament requirements + mixed filaments (`GET /api/v1/archives/{id}/filament-requirements`,
+  `GET /api/v1/library/files/{id}/filament-requirements`; schema stays v15 / 30 tables):
+  slice_info filaments collected per requested `plate_id` (first matching `<plate>` by `index`)
+  or across every plate without a filter (document order, duplicates kept), used-flag
+  filtering, 1-decimal grams, used_m 0 when empty, tray index, sorted by slot; `full_slots`
+  widens to physical project slots (`used_in_plate` false rows without tray index, leftovers
+  appended); project_settings fallback with all project physical slots + mixes; mixed slots
+  from `<mixed_filament>` entries (first per slot, components, ratios, gradient) with
+  `filament_mixed_*` recipes; `variable_layer_height` from `layer_heights_profile.txt`;
+  non-3MF library minimal shape; malformed slice_info / invalid UTF-8 / bad filament id or
+  used_m keep partial rows (mixed + layer flag survive); query validation + ownership/API-key
+  gates; simulator + `tests/test_simulator_filament_requirements.py` (slicer sidecar preview,
+  3MF geometry slot scoping and nozzle/rack annotations deferred)
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), archive merge/search/stats + plate
-  mixed-filament/preset/override extras + `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
+  preset/override/build-volume extras + `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
   batches/cross-model variants/history/todo (+ toasts), library variant-group queue matching,
-  external folders/sweeper/non-3MF files, remaining media/print routes, printer/filament scope
-  enforcement including WS event filtering
+  external folders/sweeper/non-3MF files, remaining media/print routes, filament-requirements
+  slicer preview/geometry/additive-nozzle extras, printer/filament scope enforcement including
+  WS event filtering
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 

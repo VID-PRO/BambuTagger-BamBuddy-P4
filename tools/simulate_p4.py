@@ -5924,20 +5924,282 @@ def _signed_path_int(v: str) -> int | None:
     return None
 
 
+def _read_project_settings(zf: zipfile.ZipFile) -> dict:
+    try:
+        data = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _proj_mixed_slot_ids(project: dict | None) -> set[int]:
+    if not isinstance(project, dict):
+        return set()
+    flags = project.get("filament_is_mixed")
+    if not isinstance(flags, list):
+        return set()
+    return {i + 1 for i, flag in enumerate(flags) if str(flag) == "1"}
+
+
+def _per_slot(project: dict | None, key: str, slot_id: int) -> str:
+    values = project.get(key) if isinstance(project, dict) else None
+    if not isinstance(values, list) or not (0 < slot_id <= len(values)):
+        return ""
+    value = values[slot_id - 1]
+    return value if isinstance(value, str) else ""
+
+
+def _ints(text: str | None) -> list[int] | None:
+    try:
+        return [int(part) for part in (text or "").split(",")] if (text or "").strip() else None
+    except ValueError:
+        return None
+
+
+def _floats(text: str | None) -> list[float] | None:
+    try:
+        return [float(part) for part in (text or "").split(",")] if (text or "").strip() else None
+    except ValueError:
+        return None
+
+
+def _mixed_recipe(project: dict | None, slot_id: int, components: list[int]) -> tuple[list[float], dict | None]:
+    ratios = _floats(_per_slot(project, "filament_mixed_sublayer_ratios", slot_id))
+    gradient = None
+    if _per_slot(project, "filament_mixed_gradient", slot_id) == "1":
+        span = _floats(_per_slot(project, "filament_mixed_gradient_range", slot_id))
+        if span is not None and len(span) == 2:
+            gradient = {"start": span[0], "end": span[1]}
+    return (ratios if ratios is not None and len(ratios) == len(components) else []), gradient
+
+
+def _project_mixed_filaments(project: dict | None, used_slots: set[int] | None = None) -> list[dict]:
+    out: list[dict] = []
+    for slot_id in sorted(_proj_mixed_slot_ids(project)):
+        if used_slots is not None and slot_id not in used_slots:
+            continue
+        components = _ints(_per_slot(project, "filament_mixed_components", slot_id))
+        if not components:
+            continue
+        ratios, gradient = _mixed_recipe(project, slot_id, components)
+        out.append({
+            "slot_id": slot_id,
+            "type": _per_slot(project, "filament_type", slot_id),
+            "color": _per_slot(project, "filament_colour", slot_id),
+            "components": components,
+            "ratios": ratios,
+            "gradient": gradient,
+        })
+    return out
+
+
+def _read_slice_info(zf: zipfile.ZipFile):
+    try:
+        return ET.fromstring(zf.read("Metadata/slice_info.config").decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _plate_index(plate) -> int | None:
+    for meta in plate.findall("metadata"):
+        if meta.get("key") == "index":
+            try:
+                return int(meta.get("value") or "")
+            except ValueError:
+                return None
+    return None
+
+
+def _mixed_from_slice(root, project: dict | None, plate_id: int | None = None) -> list[dict]:
+    if root is None:
+        return []
+    plates = root.findall(".//plate")
+    if plate_id is not None:
+        plates = [plate for plate in plates if _plate_index(plate) == plate_id]
+    by_slot: dict[int, dict] = {}
+    for plate in plates:
+        for entry in plate.findall("mixed_filament"):
+            try:
+                slot_id = int(entry.get("id") or "")
+            except ValueError:
+                continue
+            components = _ints(entry.get("components"))
+            if slot_id in by_slot or not components:
+                continue
+            ratios, gradient = _mixed_recipe(project, slot_id, components)
+            by_slot[slot_id] = {
+                "slot_id": slot_id,
+                "type": entry.get("type") or "",
+                "color": entry.get("color") or "",
+                "components": components,
+                "ratios": ratios,
+                "gradient": gradient,
+            }
+    return [by_slot[slot] for slot in sorted(by_slot)]
+
+
+def _mixed_from_zip(zf: zipfile.ZipFile, plate_id: int | None) -> list[dict]:
+    root = _read_slice_info(zf)
+    if root is None:
+        return []
+    return _mixed_from_slice(root, _read_project_settings(zf), plate_id)
+
+
+def _has_layer_height_profile(zf: zipfile.ZipFile) -> bool:
+    try:
+        return bool(zf.read("Metadata/layer_heights_profile.txt").strip())
+    except Exception:
+        return False
+
+
+def _extract_project_filaments(project: dict | None) -> list[dict]:
+    if not isinstance(project, dict):
+        return []
+    types_arr = project.get("filament_type") or []
+    colors_arr = project.get("filament_colour") or []
+    slot_count = max(len(types_arr) if isinstance(types_arr, list) else 0,
+                     len(colors_arr) if isinstance(colors_arr, list) else 0)
+    mixed = project.get("filament_is_mixed")
+    mixed = mixed if isinstance(mixed, list) else []
+    out: list[dict] = []
+    for i in range(slot_count):
+        if i < len(mixed) and str(mixed[i]) == "1":
+            continue
+        out.append({
+            "slot_id": i + 1,
+            "type": types_arr[i] if isinstance(types_arr, list) and i < len(types_arr)
+            and isinstance(types_arr[i], str) else "",
+            "color": colors_arr[i] if isinstance(colors_arr, list) and i < len(colors_arr)
+            and isinstance(colors_arr[i], str) else "",
+            "used_grams": 0,
+            "used_meters": 0,
+        })
+    return out
+
+
+def _expand_to_project_slots(project: dict | None, used: list[dict]) -> list[dict]:
+    rows = _extract_project_filaments(project)
+    if not rows:
+        return used
+    by_slot = {f["slot_id"]: f for f in used}
+    out: list[dict] = []
+    for slot in rows:
+        known = by_slot.pop(slot["slot_id"], None)
+        if known is not None:
+            row = dict(known)
+            row["used_in_plate"] = True
+            out.append(row)
+        else:
+            row = dict(slot)
+            row["used_in_plate"] = False
+            out.append(row)
+    for leftover in by_slot.values():
+        row = dict(leftover)
+        row["used_in_plate"] = True
+        out.append(row)
+    out.sort(key=lambda f: f["slot_id"])
+    return out
+
+
+def _filament_requirements_from_bytes(content: bytes, plate_id: int | None,
+                                      full_slots: bool) -> dict:
+    result: dict = {"filaments": [], "mixed_filaments": [], "variable_layer_height": False}
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content))
+    except Exception:
+        return result
+    filaments: list[dict] = []
+    try:
+        names = zf.namelist()
+        project = _read_project_settings(zf)
+        result["mixed_filaments"] = _mixed_from_zip(zf, plate_id)
+        result["variable_layer_height"] = _has_layer_height_profile(zf)
+
+        def row_for(fe) -> dict:
+            fid = fe.get("id")
+            used_g = fe.get("used_g", "0")
+            try:
+                used_grams = float(used_g)
+            except (ValueError, TypeError):
+                used_grams = 0
+            if not (_slice_filament_used(fe, used_grams) and fid):
+                return None
+            slot = int(fid)
+            used_m_raw = fe.get("used_m", "0")
+            used_m = float(used_m_raw) if used_m_raw else 0
+            return {
+                "slot_id": slot,
+                "type": fe.get("type", ""),
+                "color": fe.get("color", ""),
+                "used_grams": round(used_grams, 1),
+                "used_meters": used_m,
+                "tray_info_idx": fe.get("tray_info_idx", ""),
+                "used_in_plate": True,
+            }
+
+        if "Metadata/slice_info.config" in names:
+            root = ET.fromstring(zf.read("Metadata/slice_info.config").decode("utf-8"))
+            if plate_id is not None:
+                for plate in root.findall(".//plate"):
+                    pidx = None
+                    for meta in plate.findall("metadata"):
+                        if meta.get("key") == "index":
+                            try:
+                                pidx = int(meta.get("value", "0"))
+                            except ValueError:
+                                pass
+                            break
+                    if pidx == plate_id:
+                        for fe in plate.findall("filament"):
+                            row = row_for(fe)
+                            if row is not None:
+                                filaments.append(row)
+                        break
+            else:
+                for fe in root.findall(".//filament"):
+                    row = row_for(fe)
+                    if row is not None:
+                        filaments.append(row)
+        if full_slots and filaments:
+            filaments = _expand_to_project_slots(project, filaments)
+        if not filaments:
+            project_filaments = _extract_project_filaments(project)
+            mixes = result["mixed_filaments"] or _project_mixed_filaments(project, None)
+            for row in project_filaments:
+                row["used_in_plate"] = True
+            result["mixed_filaments"] = mixes
+            filaments = project_filaments
+        filaments.sort(key=lambda x: x["slot_id"])
+        result["filaments"] = filaments
+        return result
+    except Exception:
+        result["filaments"] = filaments
+        return result
+    finally:
+        try:
+            zf.close()
+        except Exception:
+            pass
+
+
 def _3mf_plates(content: bytes) -> dict:
     """Core plate metadata (mirrors upstream get_archive_plates /
     get_library_file_plates; mixed filaments, presets, design overrides and
     build volume are not parsed). `early_minimal` marks the upstream early
     return when a readable zip carries no plate metadata at all."""
-    result: dict = {"valid_zip": False, "has_gcode": False, "early_minimal": False, "plates": []}
+    result: dict = {"valid_zip": False, "has_gcode": False, "early_minimal": False,
+                    "has_mixed_filaments": False, "plates": []}
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))
     except (zipfile.BadZipFile, OSError, ValueError):
         return result
     result["valid_zip"] = True
     gcode_files: list[str] = []
+    slice_root = None
     try:
         names = zf.namelist()
+        project = _read_project_settings(zf)
+        result["has_mixed_filaments"] = bool(_proj_mixed_slot_ids(project))
         gcode_files = [n for n in names if n.startswith("Metadata/plate_") and n.endswith(".gcode")]
         result["has_gcode"] = bool(gcode_files)
         indices: list[int] = []
@@ -6018,6 +6280,7 @@ def _3mf_plates(content: bytes) -> dict:
             # Decode/parse errors (and bad filament id/used_m conversions below)
             # abort the whole plates payload upstream -> caught by outer except.
             root = ET.fromstring(zf.read("Metadata/slice_info.config").decode("utf-8"))
+            slice_root = root
             for plate in root.findall(".//plate"):
                 info: dict = {"filaments": [], "prediction": None, "weight": None, "name": None,
                               "objects": [], "bed_type": None}
@@ -6104,7 +6367,15 @@ def _3mf_plates(content: bytes) -> dict:
                 "filament_used_grams": meta.get("weight"),
                 "filaments": meta.get("filaments", []),
                 "bed_type": meta.get("bed_type"),
+                "mixed_filaments": [],
             })
+        if not result["has_gcode"]:
+            mixes = _project_mixed_filaments(project) if result["has_mixed_filaments"] else []
+            for plate in plates:
+                plate["mixed_filaments"] = mixes
+        else:
+            for plate in plates:
+                plate["mixed_filaments"] = _mixed_from_slice(slice_root, project, plate["index"])
         result["plates"] = plates
         return result
     except Exception:
@@ -6145,7 +6416,7 @@ def _plates_response(kind: str, owner_id: int, filename: str, content: bytes, ar
             "thumbnail_url": f"{prefix}/plate-thumbnail/{p['index']}" if p["has_thumbnail"] else None,
             "print_time_seconds": p["print_time_seconds"],
             "filament_used_grams": p["filament_used_grams"],
-            "filaments": p["filaments"], "mixed_filaments": [],
+            "filaments": p["filaments"], "mixed_filaments": p["mixed_filaments"],
         }
         if archive_style:
             item["bed_type"] = p["bed_type"]
@@ -6155,7 +6426,7 @@ def _plates_response(kind: str, owner_id: int, filename: str, content: bytes, ar
         "filename": filename,
         "plates": plates,
         "is_multi_plate": len(plates) > 1,
-        "has_mixed_filaments": False,
+        "has_mixed_filaments": parsed["has_mixed_filaments"],
     }
     if archive_style:
         out["has_gcode"] = parsed["has_gcode"]
@@ -11250,6 +11521,42 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 send_binary(thumb, "image/png", {})
                 return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 \
+                    and segs[1] == "filament-requirements":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                req_plate = None
+                if "plate_id" in params:
+                    raw_plate = params["plate_id"]
+                    if not re.match(r"^-?\d{1,18}$", raw_plate or ""):
+                        self._error(422, "Invalid request")
+                        return True
+                    req_plate = int(raw_plate)
+                full_slots = parse_bool_param("full_slots", False)
+                if full_slots is None:
+                    self._error(422, "Invalid request")
+                    return True
+                body = visible_archive(archive_id, caller, read_all)
+                if body is None:
+                    return True
+                status, res = archives_read_file(archive_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "Archive file not found")
+                    return True
+                req = _filament_requirements_from_bytes(res["bytes"], req_plate, full_slots)
+                self._result(200, {
+                    "archive_id": archive_id, "filename": body.get("filename") or "",
+                    "plate_id": req_plate, "filaments": req["filaments"],
+                    "mixed_filaments": req["mixed_filaments"],
+                    "variable_layer_height": req["variable_layer_height"],
+                })
+                return True
             if not segs:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:
@@ -12298,7 +12605,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
                 file_id, kind = int(segs[0]), "get"
             elif len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] in ("download", "thumbnail",
-                                                                                         "gcode", "plates"):
+                                                                                         "gcode", "plates",
+                                                                                         "filament-requirements"):
                 file_id, kind = int(segs[0]), segs[1]
             elif (len(segs) == 3 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "plate-thumbnail"
                   and _signed_path_int(segs[2]) is not None):
@@ -12380,11 +12688,51 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(422, "Invalid request")
                     return True
                 plate = int(raw_plate)
+            req_plate = None
+            req_full_slots = False
+            if kind == "filament-requirements":
+                if "plate_id" in params:
+                    raw_plate = params["plate_id"]
+                    if not re.match(r"^-?\d{1,18}$", raw_plate or ""):
+                        self._error(422, "Invalid request")
+                        return True
+                    req_plate = int(raw_plate)
+                raw_fs = params.get("full_slots")
+                if raw_fs is None:
+                    req_full_slots = False
+                elif raw_fs.lower() in ("true", "1", "yes", "on"):
+                    req_full_slots = True
+                elif raw_fs.lower() in ("false", "0", "no", "off"):
+                    req_full_slots = False
+                else:
+                    self._error(422, "Invalid request")
+                    return True
             body = visible(file_id, caller, read_all)
             if body is None:
                 return True
             if kind == "get":
                 self._result(200, body)
+                return True
+            if kind == "filament-requirements":
+                status, res = library_file_read(file_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found on disk")
+                    return True
+                fname = body.get("filename") or ""
+                if not fname.lower().endswith(".3mf"):
+                    self._result(200, {"file_id": file_id, "filename": fname, "plate_id": req_plate,
+                                       "filaments": [], "mixed_filaments": [],
+                                       "variable_layer_height": False})
+                    return True
+                req = _filament_requirements_from_bytes(res["bytes"], req_plate, req_full_slots)
+                self._result(200, {
+                    "file_id": file_id, "filename": fname, "plate_id": req_plate,
+                    "filaments": req["filaments"], "mixed_filaments": req["mixed_filaments"],
+                    "variable_layer_height": req["variable_layer_height"],
+                })
                 return True
             if kind == "plates":
                 status, res = library_file_read(file_id, False)

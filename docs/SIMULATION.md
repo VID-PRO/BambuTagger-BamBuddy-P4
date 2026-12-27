@@ -306,6 +306,13 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   (ordering, archive links/renames, deleted/unknown archives, visibility), readme selection
   priority, 512 KiB truncation, invalid UTF-8 replacement, missing disk/trashed rows,
   ownership/API-key scopes and SD-missing paths
+- `tests/test_simulator_filament_requirements.py` - slice_info filament requirements (all-plate
+  document order, plate filter, used flags/sorting/rounding, mixed slots + recipes), full_slots
+  widening/unused rows/leftover slots, project_settings fallback and project-only mixes,
+  variable layer height profile, non-3MF library shortcut, invalid ZIP / malformed XML /
+  invalid UTF-8 / bad filament id / bad used_m partial rows, query validation, ownership +
+  API-key scopes, SD-missing, plates `mixed_filaments`/`has_mixed_filaments` for sliced,
+  unsliced, malformed and no-mix files
 - `tests/test_simulator_plates.py` - archive + library multi-plate responses (gcode discovery,
   JSON/PNG fallback, `model_settings`/`slice_info`/`plate_*.json` name/object precedence,
   filaments sorting/rounding/used flags, thumbnails, archive-only `bed_type`/`has_gcode`),

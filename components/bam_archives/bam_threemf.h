@@ -71,6 +71,17 @@ std::vector<std::string> used_filament_types(const uint8_t *data, size_t len, in
 // (model_settings.config plater_name/object_id, slice_info objects, plate JSON
 // bbox_objects, "Object <id>" fallback). Core fields only: mixed filaments,
 // embedded presets, design overrides and build volume are not parsed.
+// Mixed virtual filament slot (#3901): never mapped to a tray; prints as
+// alternating sub-layers of physical slots (`components` are 1-based).
+struct MixedFilament {
+  int slot_id = 0;
+  std::string type, color;
+  std::vector<int> components;
+  std::vector<double> ratios;
+  bool has_gradient = false;
+  double gradient_start = 0.0;
+  double gradient_end = 0.0;
+};
 struct PlateFilament {
   int slot_id = 0;
   std::string type, color, tray_info_idx;
@@ -88,6 +99,7 @@ struct PlateInfo {
   bool has_weight = false;
   double filament_used_grams = 0.0;
   std::vector<PlateFilament> filaments;
+  std::vector<MixedFilament> mixed_filaments;
   bool has_bed_type = false;
   std::string bed_type;
 };
@@ -98,10 +110,43 @@ struct PlatesResult {
   // upstream returns only {id, filename, plates: [], is_multi_plate,
   // build_volume} in that case (invalid zips return the full shape).
   bool early_minimal = false;
+  bool has_mixed_filaments = false;
   std::vector<PlateInfo> plates;
 };
 PlatesResult extract_plates(const uint8_t *data, size_t len);
 // Reads `Metadata/plate_<plate_index>.png` verbatim (2 MiB cap).
 bool extract_plate_thumbnail(const uint8_t *data, size_t len, int64_t plate_index, std::vector<uint8_t> *out);
+
+// One filament-requirements row. Slice-info rows carry `tray_info_idx`
+// (`has_tray_info_idx`); project_settings fallback rows omit that key and use
+// zero usage. `used_in_plate` is true for consumed slots, false for unused
+// project slots widened by full_slots.
+struct FilamentReq {
+  int slot_id = 0;
+  std::string type, color, tray_info_idx;
+  double used_grams = 0.0;
+  double used_meters = 0.0;
+  bool has_tray_info_idx = false;
+  bool used_in_plate = true;
+};
+struct FilamentRequirementsResult {
+  std::vector<FilamentReq> filaments;
+  std::vector<MixedFilament> mixed_filaments;
+  bool variable_layer_height = false;
+};
+// GET /{archives|library/files}/{id}/filament-requirements core. `has_plate` /
+// `plate_id` select one `<plate>` by its first `index` metadata; without it
+// every `<filament>` descendant is collected (duplicates kept). Mixed slots
+// come from `<mixed_filament>` entries of the selected plates (all plates
+// when no plate filter; project_settings mixes for unsliced files).
+// `full_slots` widens consumed slots to one row per physical project slot.
+// Unreadable ZIP/missing metadata -> empty defaults; malformed slice_info /
+// non-numeric used filament id / bad non-empty used_m abort to the rows
+// collected so far (mixed slots + layer-height flag already computed). The
+// slicer sidecar preview and 3MF geometry-derived plate slot set are not
+// available on the P4: project fallback treats every project slot as used and
+// returns all project mixes.
+FilamentRequirementsResult extract_filament_requirements(const uint8_t *data, size_t len, int plate_id,
+                                                         bool has_plate, bool full_slots);
 
 }  // namespace bamthreemf
