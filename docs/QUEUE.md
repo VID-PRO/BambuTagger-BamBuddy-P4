@@ -119,6 +119,9 @@ to its queue rows via the `print_queue.archive_id` foreign key.
   `batch_*`, `variants`, `cost_center_*`, `estimated_cost` stay `null`/empty. Library-file
   queue sources (`library_file_id`) exist since the library-files slice (`docs/LIBRARY.md`);
   `library_file_name`/`library_file_thumbnail` and metadata engine fields are filled for them.
+  Bulk `POST /api/v1/library/files/add-to-queue` creates pending items from many library files
+  (default print options, confirm_outcome, plate_id and filament requirements from the 3MF;
+  see `docs/LIBRARY.md`); queue job-added announcements remain deferred.
 - **Review-required setting**: upstream gates `manual_start` per caller permissions
   (`queue:start_unreviewed`/`queue:update_all`), no global setting; mirrored.
 - **No print defaults from settings**: absent print options default to `auto`/`true`/`false`

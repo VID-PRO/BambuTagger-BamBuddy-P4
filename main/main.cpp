@@ -263,7 +263,7 @@ extern "C" void app_main(void) {
       ESP_LOGW(TAG, "Maintenance tables unavailable (maintenance tracking disabled)");
     } else if (bam_archives_init(BAM_SD_DATA_DIR) != ESP_OK) {
       ESP_LOGW(TAG, "Archive tables unavailable (print archives disabled)");
-    } else if (bam_queue_init() != ESP_OK) {
+    } else if (bam_queue_init(BAM_SD_DATA_DIR) != ESP_OK) {
       ESP_LOGW(TAG, "Queue table unavailable (print queue disabled)");
     } else if (bam_library_init(BAM_SD_DATA_DIR) != ESP_OK) {
       ESP_LOGW(TAG, "Library tables unavailable (file library disabled)");

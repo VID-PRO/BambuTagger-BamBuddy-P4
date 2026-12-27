@@ -29,13 +29,18 @@ typedef struct {
   bool can_clear_plate;
 } bam_queue_actor_t;
 
-esp_err_t bam_queue_init(void);
+esp_err_t bam_queue_init(const char *data_dir);
 
 cJSON *bam_queue_list_json(bool has_printer_filter, int64_t printer_id, bool has_target_model_filter,
                            const char *target_model_filter, const char *status_csv, int64_t owner_user_id,
                            int *status);
 cJSON *bam_queue_get_json(int64_t item_id, int *status);
 cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, int *status);
+// POST /api/v1/library/files/add-to-queue: batch-add library files as pending
+// queue items (sliced-file checks judged by content, gated owned/readable
+// files, batch printer or target_model, per-file errors; 400 structured
+// detail when nothing could be added). Schema unchanged.
+cJSON *bam_queue_add_library_files_json(const cJSON *body, const bam_queue_actor_t *actor, int *status);
 cJSON *bam_queue_update_json(int64_t item_id, const cJSON *body, const bam_queue_actor_t *actor, bool can_modify_all,
                              int *status);
 cJSON *bam_queue_delete_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);

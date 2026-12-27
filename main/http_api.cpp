@@ -3241,6 +3241,23 @@ esp_err_t library_files_slicer_token_handler(httpd_req_t *req) {
   return send_api_result(req, o, 200, false);
 }
 
+esp_err_t library_files_add_to_queue_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files/add-to-queue");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"queue:create"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_queue_actor_t actor = {};
+  queue_actor_from(get_header(req, "Authorization"), get_header(req, "X-API-Key"), caller, &actor);
+  int status = 500;
+  cJSON *resp = bam_queue_add_library_files_json(doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -3408,6 +3425,8 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/library/files/move/", HTTP_POST, library_files_move_handler);
   register_uri(s_httpd, "/api/v1/library/bulk-delete", HTTP_POST, library_bulk_delete_handler);
   register_uri(s_httpd, "/api/v1/library/bulk-delete/", HTTP_POST, library_bulk_delete_handler);
+  register_uri(s_httpd, "/api/v1/library/files/add-to-queue", HTTP_POST, library_files_add_to_queue_handler);
+  register_uri(s_httpd, "/api/v1/library/files/add-to-queue/", HTTP_POST, library_files_add_to_queue_handler);
 
   // Phase 2c: library variant groups (CRUD + member add/remove + by-file lookup).
   register_uri(s_httpd, "/api/v1/library/variant-groups", HTTP_POST, library_variant_groups_create_handler);

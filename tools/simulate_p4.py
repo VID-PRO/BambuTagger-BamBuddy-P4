@@ -42,6 +42,7 @@ import sqlite3
 import struct
 import threading
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8163,6 +8164,217 @@ def library_bulk_delete(payload: object, actor: dict | None) -> tuple[int, objec
         con.close()
 
 
+# ---- Phase 2c: library add-to-queue (mirrors components/bam_queue) ---------
+
+
+def _queue_setting_bool(con: sqlite3.Connection, key: str, default: bool) -> bool:
+    raw = _setting_get(con, key)
+    return (raw.lower() == "true") if raw is not None else default
+
+
+def _queue_setting_tristate(con: sqlite3.Connection, key: str, default: str) -> str:
+    raw = _setting_get(con, key)
+    if raw is None:
+        return default
+    low = raw.strip().lower()
+    if low in ("on", "off", "auto"):
+        return low
+    if low in ("true", "1"):
+        return "on"
+    if low in ("false", "0"):
+        return "off"
+    return default
+
+
+def _queue_used_filament_types(content: bytes, plate_id: int | None) -> list[str]:
+    """Upstream _extract_filament_types_from_3mf: sorted unique used types for
+    the given plate (first <metadata key="index">) or across all plates."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            names = zf.namelist()
+            if "Metadata/slice_info.config" not in names:
+                return []
+            root = ET.fromstring(zf.read("Metadata/slice_info.config").decode("utf-8"))
+    except Exception:
+        return []
+    types: set[str] = set()
+
+    def fed(fe: ET.Element) -> bool:
+        try:
+            grams = float(fe.get("used_g", "0") or "0")
+        except ValueError:
+            grams = 0.0
+        if grams > 0:
+            return True
+        return any((fe.get(flag) or "").strip().lower() == "true"
+                   for flag in ("directly_used", "used_for_object", "used_for_support"))
+
+    if plate_id is not None:
+        for plate in root.findall(".//plate"):
+            index = None
+            for meta in plate.findall("metadata"):
+                if meta.get("key") == "index":
+                    try:
+                        index = int(meta.get("value", "0"))
+                    except (ValueError, TypeError):
+                        pass
+                    break
+            if index == plate_id:
+                for fe in plate.findall("filament"):
+                    ftype = fe.get("type") or ""
+                    if ftype and fed(fe):
+                        types.add(ftype)
+                break
+    else:
+        for fe in root.findall(".//filament"):
+            ftype = fe.get("type") or ""
+            if ftype and fed(fe):
+                types.add(ftype)
+    return sorted(types)
+
+
+def _queue_default_multi_plate_id(names: list[str]) -> int | None:
+    plates = [int(m.group(1)) for n in names if (m := re.fullmatch(r"Metadata/plate_(\d+)\.gcode", n))]
+    return min(plates) if len(plates) >= 2 else None
+
+
+def library_add_to_queue(payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    file_ids_raw = payload.get("file_ids")
+    if (not isinstance(file_ids_raw, list) or len(file_ids_raw) < 1
+            or not all(_q_is_int(v) for v in file_ids_raw)):
+        return 422, {"detail": "Invalid request"}
+    printer_raw = payload.get("printer_id")
+    if printer_raw is not None and not _q_is_int(printer_raw):
+        return 422, {"detail": "Invalid request"}
+    tm_raw = payload.get("target_model")
+    if tm_raw is not None and not isinstance(tm_raw, str):
+        return 422, {"detail": "Invalid request"}
+    target_model_norm = _queue_normalize_model(tm_raw) if tm_raw else ""
+    if printer_raw is not None and target_model_norm:
+        return 400, {"detail": "Cannot specify both printer_id and target_model"}
+    con = db_connect()
+    try:
+        printer_model = ""
+        canonical_model = ""
+        if printer_raw is not None:
+            printer_row = con.execute("SELECT id, model FROM printers WHERE id = ?", (int(printer_raw),)).fetchone()
+            if printer_row is None:
+                return 400, {"detail": "Printer not found"}
+            printer_model = printer_row["model"] or ""
+        elif target_model_norm:
+            row = con.execute("SELECT model FROM printers WHERE lower(model) = lower(?) AND is_active = 1 "
+                              "ORDER BY id LIMIT 1", (target_model_norm,)).fetchone()
+            if row is None:
+                return 400, {"detail": f"No active printers for model: {target_model_norm}"}
+            canonical_model = row["model"] or ""
+        review_required = _queue_review_required(actor)
+        confirm_outcome = _queue_setting_bool(con, "default_confirm_outcome", False)
+        bed_levelling = _queue_setting_tristate(con, "default_bed_levelling", "auto")
+        flow_cali = _queue_setting_tristate(con, "default_flow_cali", "auto")
+        nozzle_offset_cali = _queue_setting_tristate(con, "default_nozzle_offset_cali", "auto")
+        vibration_cali = _queue_setting_bool(con, "default_vibration_cali", True)
+        layer_inspect = _queue_setting_bool(con, "default_layer_inspect", False)
+        timelapse = _queue_setting_bool(con, "default_timelapse", False)
+        max_position = int(con.execute("SELECT COALESCE(MAX(position), 0) FROM print_queue").fetchone()[0])
+        created_by = _queue_actor_user(actor) or None
+        added: list[dict] = []
+        errors: list[dict] = []
+        for raw_id in file_ids_raw:
+            fid = int(raw_id)
+            lib = con.execute("SELECT * FROM library_files WHERE id = ?", (fid,)).fetchone()
+            visible = lib is not None and lib["deleted_at"] is None
+            if visible and actor is not None and actor.get("auth_enabled") and not actor.get("can_library_read_all"):
+                uid = _queue_actor_user(actor)
+                visible = (uid > 0 and lib["created_by_id"] is not None
+                           and int(lib["created_by_id"]) == uid)
+            if not visible:
+                errors.append({"file_id": fid, "filename": "(not found)", "error": "File not found"})
+                continue
+            filename = lib["filename"] or ""
+            lower_name = filename.lower()
+            is_3mf = lower_name.endswith(".3mf")
+            is_sliced_name = lower_name.endswith(".gcode") or ".gcode." in lower_name
+            if not is_3mf and not is_sliced_name:
+                errors.append({"file_id": fid, "filename": filename,
+                               "error": "Not a sliced file. Only .gcode or .gcode.3mf files can be printed."})
+                continue
+            disk_path = SIM_DATA / (lib["file_path"] or "")
+            if not disk_path.is_file():
+                errors.append({"file_id": fid, "filename": filename, "error": "File not found on disk"})
+                continue
+            try:
+                content = disk_path.read_bytes()
+            except OSError:
+                content = None
+            meta = _lib_parse_meta(lib) or {}
+            names: list[str] = []
+            zip_ok = False
+            if content:
+                try:
+                    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                        names = zf.namelist()
+                    zip_ok = bool(names)
+                except Exception:
+                    zip_ok = False
+            has_gcode = any(n.endswith(".gcode") for n in names)
+            if is_3mf:
+                if zip_ok and not has_gcode:
+                    errors.append({"file_id": fid, "filename": filename,
+                                   "error": f"{filename} isn't sliced yet. Slice it first, then print the sliced file."})
+                    continue
+                if not has_gcode and not is_sliced_name:
+                    errors.append({"file_id": fid, "filename": filename,
+                                   "error": "Not a sliced file. Only .gcode or .gcode.3mf files can be printed."})
+                    continue
+            sliced_for = meta.get("sliced_for_model") if isinstance(meta.get("sliced_for_model"), str) else None
+            gate_model = printer_model if printer_raw is not None else target_model_norm
+            mismatch = _queue_gcode_mismatch(sliced_for, gate_model)
+            if mismatch:
+                errors.append({"file_id": fid, "filename": filename, "error": mismatch})
+                continue
+            item_target_model = None
+            if printer_raw is None:
+                if target_model_norm:
+                    item_target_model = canonical_model
+                else:
+                    raw_inferred = lib["variant_target_model"] if lib["variant_target_model"] else sliced_for
+                    inferred = _queue_normalize_model(raw_inferred) if raw_inferred else ""
+                    if inferred:
+                        r = con.execute("SELECT model FROM printers WHERE lower(model) = lower(?) "
+                                        "AND is_active = 1 ORDER BY id LIMIT 1", (inferred,)).fetchone()
+                        item_target_model = (r["model"] or "") if r is not None else None
+            printed_plate = _queue_default_multi_plate_id(names) if is_3mf and zip_ok else None
+            required_types = None
+            if item_target_model and content:
+                types = _queue_used_filament_types(content, printed_plate)
+                if types:
+                    required_types = json.dumps(types, separators=(",", ":"))
+            position = max_position + 1
+            cur = con.execute(
+                "INSERT INTO print_queue (printer_id, target_model, required_filament_types, plate_id, "
+                "library_file_id, project_id, position, status, confirm_outcome, clears_plate, created_by_id, "
+                "manual_start, bed_levelling, flow_cali, nozzle_offset_cali, vibration_cali, layer_inspect, timelapse) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (int(printer_raw) if printer_raw is not None else None, item_target_model, required_types,
+                 printed_plate, fid, lib["project_id"] if lib["project_id"] else None, position,
+                 1 if confirm_outcome else 0, 1 if lib["clears_plate"] else 0, created_by,
+                 1 if review_required else 0, bed_levelling, flow_cali, nozzle_offset_cali,
+                 1 if vibration_cali else 0, 1 if layer_inspect else 0, 1 if timelapse else 0))
+            max_position = position
+            added.append({"file_id": fid, "filename": filename, "queue_item_id": int(cur.lastrowid)})
+        if not added and errors:
+            con.rollback()
+            return 400, {"detail": {"message": "No files could be added to the queue.", "errors": errors}}
+        con.commit()
+        return 200, {"added": added, "errors": errors}
+    finally:
+        con.close()
+
+
 # ---- Phase 2c: print queue (mirrors components/bam_queue) ------------------
 
 _QUEUE_MODEL_MAP = {
@@ -10896,6 +11108,43 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _library_add_to_queue_request(self, path: str, method: str, query: str = "") -> bool:
+        base = "/api/v1/library/files/add-to-queue"
+        if path.rstrip("/") != base or method != "POST":
+            self._error(404, "Not Found")
+            return True
+        res = self._authorize(("queue:create",))
+        if not res["allowed"]:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+            return True
+        caller = res["caller"]
+        payload, err = self._read_json()
+        if err:
+            self._error(400, err)
+            return True
+        if not isinstance(payload, dict):
+            self._error(422, "Invalid request")
+            return True
+
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        actor = {
+            "auth_enabled": bool(caller.get("auth_enabled")),
+            "via_api_key": bool(caller.get("via_api_key")),
+            "has_user": bool(caller.get("has_user")),
+            "user_id": int(caller.get("user_id") or 0),
+            "can_archive_read_all": caller_can("archives:read_all"),
+            "can_archive_reprint_all": caller_can("archives:reprint_all"),
+            "can_archive_reprint_own": caller_can("archives:reprint_own"),
+            "can_library_read_all": caller_can("library:read_all"),
+            "can_start_unreviewed": caller_can("queue:start_unreviewed"),
+            "can_queue_update_all": caller_can("queue:update_all"),
+            "can_clear_plate": caller_can("printers:clear_plate"),
+        }
+        self._result(*library_add_to_queue(payload, actor))
+        return True
+
     def _library_bulk_request(self, path: str, method: str, query: str = "") -> bool:
         def gate_failure(res: dict) -> None:
             self._result(res["status"], {"detail": res["detail"]}, res["www"])
@@ -11484,6 +11733,8 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _library_request(self, path: str, method: str, query: str = "") -> bool:
+        if path == "/api/v1/library/files/add-to-queue" or path.startswith("/api/v1/library/files/add-to-queue/"):
+            return self._library_add_to_queue_request(path, method, query)
         if (path == "/api/v1/library/stats" or path.startswith("/api/v1/library/stats/")
                 or path == "/api/v1/library/files/move" or path.startswith("/api/v1/library/files/move/")
                 or path == "/api/v1/library/bulk-delete" or path.startswith("/api/v1/library/bulk-delete/")):

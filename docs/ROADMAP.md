@@ -159,6 +159,18 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       ownership read gates (`archives:read_all|own`, `library:read_all|own`), API keys
       `can_read_status`; simulator + `tests/test_simulator_gcode_slicer.py`; slicer upload/slice
       flows remain deferred.
+- [x] **Phase 2c: library bulk add-to-queue** (`POST /api/v1/library/files/add-to-queue`,
+      `docs/LIBRARY.md` + `docs/QUEUE.md`): `queue:create` gate (API keys `can_queue`), batch
+      `printer_id` / normalized `target_model` targeting (canonical active-printer spelling,
+      mutual-exclusion + model errors), ownership-scoped visibility, per-file errors incl.
+      unsliced/corrupt 3MF and G-code mismatch, inferred target model via
+      `variant_target_model`/metadata, multi-plate `plate_id` (lowest numbered
+      `Metadata/plate_<n>.gcode`) and per-plate used-filament requirements (slice_info
+      `used_g`/slicer flags), settings-driven `default_*` print options + `confirm_outcome`,
+      review-gated `manual_start`, inherited `clears_plate`, max-position append across all
+      queue rows, structured 400 when nothing was added; `bam_threemf` plate/filament helpers;
+      simulator + `tests/test_simulator_library_add_to_queue.py`; job-added announcements and
+      printer-scope restrictions deferred.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,
@@ -230,7 +242,7 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       (duplicates processed per occurrence), bulk delete (active files soft-deleted to trash;
       folders cascade-deleted with queue reference release and direct-active-file counting);
       ownership `library:update_all|own` / `delete_all|own`, simulator +
-      `tests/test_simulator_library_bulk.py`; extract-zip/combine/add-to-queue/plates deferred.
+      `tests/test_simulator_library_bulk.py`; extract-zip/combine/plates deferred.
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,

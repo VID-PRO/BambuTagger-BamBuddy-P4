@@ -52,4 +52,17 @@ constexpr size_t kMaxGcodeBytes = 16 * 1024 * 1024;
 GcodeResult extract_gcode(const uint8_t *data, size_t len, int plate, bool metadata_only,
                           std::vector<uint8_t> *out);
 
+// Multi-plate dispatch default: when the ZIP holds at least two numbered
+// `Metadata/plate_<digits>.gcode` members, returns the lowest plate number;
+// otherwise 0 (single-plate/unsliced/non-3MF).
+int default_multi_plate_id(const uint8_t *data, size_t len);
+
+// Sorted unique filament types used by `Metadata/slice_info.config`
+// filaments: `plate_id > 0` restricts to the <plate> whose first `index`
+// metadata equals it (no match -> empty); `plate_id <= 0` scans every plate.
+// A filament counts when `used_g > 0` or a slicer-used flag (`directly_used`,
+// `used_for_object`, `used_for_support`) is "true". Unreadable ZIP / missing
+// slice_info -> empty.
+std::vector<std::string> used_filament_types(const uint8_t *data, size_t len, int plate_id);
+
 }  // namespace bamthreemf

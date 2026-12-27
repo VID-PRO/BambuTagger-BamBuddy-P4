@@ -311,6 +311,18 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   folder ids cascade-delete their subtree, release queue references and count direct active
   files only); ownership `library:update_all|own` / `delete_all|own`; simulator +
   `tests/test_simulator_library_bulk.py`
+- [x] Library bulk add-to-queue (`POST /api/v1/library/files/add-to-queue`, schema stays v15 /
+  30 tables): `queue:create` gate (API keys `can_queue`), batch `printer_id` / normalized
+  `target_model` targeting with active-printer canonical spelling, ownership-scoped file
+  visibility, per-file errors (`File not found`, `Not a sliced file...`, unsliced-3MF message,
+  `File not found on disk`, G-code mismatch), inferred model via `variant_target_model` /
+  metadata, multi-plate `plate_id` (lowest numbered `Metadata/plate_<n>.gcode`), used-filament
+  requirements per printed plate, settings-driven defaults (`default_confirm_outcome`,
+  `default_*_cali`, `default_vibration_cali`, `default_layer_inspect`, `default_timelapse`),
+  review gate `manual_start`, inherited `clears_plate`, max-position append across all queue
+  rows; structured 400 when nothing was added; 3MF plate/filament helpers in `bam_threemf`;
+  simulator + `tests/test_simulator_library_add_to_queue.py` (notifications/WS job-added and
+  printer-scope restrictions deferred)
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
@@ -400,7 +412,7 @@ components/
   bam_domain/              Phase-2 domain: printers, locations, spools, filament catalog, assignments, printer locations
   bam_maintenance/         Phase-2c maintenance: types, per-printer tasks, history, audit log, summary
   bam_archives/            Phase-2c print archives: 3MF ZIP/XML/JSON metadata + thumbnail/gcode extraction, archive CRUD, tags, purge/settings, delete queue guard, gcode
-  bam_queue/               Phase-2c print queue: create from archives/library files, PATCH/cancel/delete/reorder, ownership gates
+  bam_queue/               Phase-2c print queue: create from archives/library files + bulk add-to-queue, PATCH/cancel/delete/reorder, ownership gates
   bam_library/             Phase-2c library: folders tree/CRUD + access rules, tags + bulk-assign, variant groups, stats/bulk move+delete, managed 3MF uploads (gcode.3mf), list/get/PUT, trash/restore/purge
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
@@ -417,7 +429,7 @@ docs/
   EXTERNAL_LINKS.md        Phase-2c contract: external sidebar links CRUD + reorder, deferred badge/icon
   ARCHIVES.md              Phase-2c contract: 3MF print archives upload/metadata/ownership, tags, admin purge, delete queue guard, gcode/slicer tokens, deferred routes
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
-  LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, gcode/slicer tokens, folders tree/CRUD, tags, variant groups, stats/bulk ops, queue sources
+  LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, gcode/slicer tokens, folders tree/CRUD, tags, variant groups, stats/bulk ops + add-to-queue, queue sources
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority
@@ -434,7 +446,7 @@ upstream/inventory.json    generated file/domain inventory
 upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
-tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives(+tags/purge/gcode)/queue/library contract, incl. gcode/slicer tokens, folders/tags/variants/bulk ops)
+tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives(+tags/purge/gcode)/queue/library contract, incl. gcode/slicer tokens, folders/tags/variants/bulk ops/add-to-queue)
 scripts/export_readme_pdf.py  headless README -> BambuTagger-BamBuddy-P4.pdf export (run before pushing)
 .upstream/                 git-ignored blobless upstream git cache
 ```

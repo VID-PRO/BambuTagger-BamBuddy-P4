@@ -89,6 +89,14 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   mints a 5-minute `slicer_download` row bound to `archive:<id>` / `library:<id>`; `GET
   .../dl/{token}/{filename}` serves the stored bytes without auth headers (multi-use within
   TTL, wrong resource/expired -> 403).
+- **Library bulk add-to-queue** (Phase 2c, details [LIBRARY.md](LIBRARY.md)): `POST
+  /api/v1/library/files/add-to-queue` (`queue:create`, API keys `can_queue`): batch
+  `printer_id` / `target_model` targeting, ownership-scoped visibility, per-file errors
+  (missing, unsliced/corrupt 3MF, missing disk, G-code mismatch), inferred target from
+  `variant_target_model`/metadata, multi-plate `plate_id`, per-plate used-filament
+  requirements, settings-driven print defaults + `confirm_outcome`, review-gated
+  `manual_start`, `clears_plate` inheritance, max-position append, structured 400 when nothing
+  was added.
 - **Print queue** (Phase 2c, details [QUEUE.md](QUEUE.md)): `GET/POST /api/v1/queue` (filters
   `printer_id` incl. `-1`, `target_model`, `status`), `GET/PATCH/DELETE /api/v1/queue/{id}`,
   `POST /{id}/cancel`, `POST /queue/reorder`; create from archives with `quantity`,
@@ -286,6 +294,11 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   unnumbered fallback, Metadata-only vs any-member, corrupt/oversize/missing-file errors),
   slicer token TTL/row shape/resource binding/reuse/expiry/prune/single-use helper, archive
   and library downloads, ownership/API-key permissions and SD-missing paths
+- `tests/test_simulator_library_add_to_queue.py` - batch validation/targeting errors, inferred
+  vs explicit target models, multi-plate `plate_id` + per-plate filament types (used flags,
+  sorted), variant override, print-option/confirm settings, review gate, ownership/API-key
+  scopes, partial vs all-failed structured 400, duplicate ids/position append and SD-missing
+  paths
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,

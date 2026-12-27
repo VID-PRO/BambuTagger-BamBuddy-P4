@@ -205,6 +205,57 @@ through the endpoint above, mirroring upstream). API-key scopes are the library 
 (`can_read_status` for reads, `can_manage_library` for writes); the ownership gate answers the
 generic `403 Missing permission: <own> or <all>` when a valid key lacks the mapped flag.
 
+## Add to queue (bulk, `/api/v1/library/files/add-to-queue`)
+
+| Method | Path | Permission | Notes |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/library/files/add-to-queue` (and `/`) | `queue:create` (API keys `can_queue`) | Body `{"file_ids": [int, ...] (>=1 required), "printer_id": int|null, "target_model": str|null}`; invalid types/empty ids -> `422 Invalid request`, malformed JSON `400 Invalid JSON body`. Returns `{"added": [{"file_id", "filename", "queue_item_id"}], "errors": [{"file_id", "filename", "error"}]}` in request order |
+
+Batch-level targeting (before any per-file work): `target_model` is normalized like the queue
+(`normalize_model_name`; empty string counts as absent). Naming both `printer_id` and a
+non-empty normalized `target_model` -> `400 Cannot specify both printer_id and target_model`.
+`printer_id` must exist (any printer row, even inactive) else `400 Printer not found`; without a
+printer, a non-empty `target_model` must match an active printer's `model` case-insensitively
+and is stored in that printer's spelling, else `400 No active printers for model: <normalized>`.
+
+Per file (duplicates are processed per occurrence): the active library row must be visible to
+the caller (`library:read_all` or own `created_by_id ==` caller; ownerless rows need
+`library:read_all`) else error `filename: "(not found)"`, `error: "File not found"`. Files whose
+lower-case name neither ends `.3mf` nor looks sliced (ends `.gcode` or contains `.gcode.`) ->
+`Not a sliced file. Only .gcode or .gcode.3mf files can be printed.`; the stored file must exist
+on disk else `File not found on disk`. `.3mf` files are judged by their ZIP contents: a readable
+ZIP with no `*.gcode` member -> `<filename> isn't sliced yet. Slice it first, then print the
+sliced file.`; an unreadable/missing-G-code file whose name is not sliced-named -> the
+`Not a sliced file...` error. G-code compatibility uses the same family gate/message as
+`POST /queue`: gate model is the named printer's model, else the explicit canonical
+`target_model` (no gate when the model is inferred); mismatch ->
+`File was sliced for <sliced_for> and cannot be dispatched to <gate_model> printers`.
+
+Resulting queue row: `printer_id` = request printer (null otherwise); `target_model` = explicit
+canonical model for every file when `target_model` was named, otherwise each file's inferred
+model (`variant_target_model` override, else metadata `sliced_for_model`, normalized and
+matched to an active printer's spelling; no active printer -> null/unassigned); `plate_id` =
+lowest `Metadata/plate_<n>.gcode` number when the file carries at least two numbered plate
+G-code members (null otherwise); `required_filament_types` = sorted unique JSON array of used
+filaments from `slice_info.config` only when `target_model` is set (used = `used_g > 0` or a
+`directly_used`/`used_for_object`/`used_for_support` flag `"true"`; restricted to the printed
+plate when `plate_id` is set, else across all plates; empty -> null); `position` = max of
+`position` over **all** queue rows + 1, incrementing per added file; `status = "pending"`;
+`confirm_outcome` from settings key `default_confirm_outcome` (true only for `"true"`);
+print options from settings keys `default_bed_levelling`, `default_flow_cali`,
+`default_nozzle_offset_cali` (tri-state `on`/`off`/`auto`; `true`/`1` -> `on`, `false`/`0` ->
+`off`, unknown -> `auto`), `default_vibration_cali` (default true), `default_layer_inspect`
+(default false), `default_timelapse` (default false), booleans true only for stored `"true"`;
+`manual_start` = review gate (auth enabled and caller lacks both `queue:start_unreviewed` and
+`queue:update_all`); `clears_plate` copied from the library file; `created_by_id` = caller user
+id / API-key owner (`null` auth off or ownerless key); `project_id` = library file's
+`project_id` when set (folder project attribution is not present yet).
+
+Partial success answers 200 with both arrays. If no file could be added and at least one error
+exists the response is `400 {"detail": {"message": "No files could be added to the queue.",
+"errors": [...]}}` and nothing is inserted. Upstream's MQTT/notification/WS "jobs added"
+announcements and group/API-key printer-scope restrictions remain for later slices.
+
 ## Stats and bulk operations
 
 | Method | Path | Permission | Notes |
@@ -269,7 +320,7 @@ External folders + scanning (`/folders/external`, `/folders/{id}/scan`), folder 
 auto-purge loop (settings persist, no periodic task on the P4), variant-group consumption on
 the queue/File Manager print action (the group catalog exists; cross-model queue variants and
 auto-matching on dispatch are deferred), photos, non-3MF file types (`.gcode`, STL, images,
-PDF), `POST /files/extract-zip|combine|add-to-queue`,
+PDF), `POST /files/extract-zip|combine`,
 `GET /files/{id}/plates|plate-thumbnail|filament-requirements`, browser preview thumbnails,
-library file stdout printing. `project_id`, `project_name`, `source_*`, `photos`,
-`last_printed_at` stay `null`/`[]`/0 until those slices.
+library file stdout printing, queue job-added announcements. `project_id`, `project_name`,
+`source_*`, `photos`, `last_printed_at` stay `null`/`[]`/0 until those slices.

@@ -392,4 +392,134 @@ GcodeResult extract_gcode(const uint8_t *data, size_t len, int plate, bool metad
   return GcodeResult::kOk;
 }
 
+namespace {
+
+bool gcode_member_plate(const std::string &name, int *plate_out) {
+  const std::string prefix = "Metadata/plate_";
+  const std::string suffix = ".gcode";
+  if (name.size() <= prefix.size() + suffix.size()) return false;
+  if (name.compare(0, prefix.size(), prefix) != 0) return false;
+  if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+  const std::string digits = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+  if (digits.empty() || digits.size() > 9) return false;
+  int v = 0;
+  for (char c : digits) {
+    if (c < '0' || c > '9') return false;
+    v = v * 10 + (c - '0');
+  }
+  *plate_out = v;
+  return true;
+}
+
+bool parse_int_string(const std::string &s, int *out) {
+  if (s.empty() || s.size() > 9) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (s[0] == '-') {
+    neg = true;
+    i = 1;
+    if (s.size() == 1) return false;
+  }
+  int v = 0;
+  for (; i < s.size(); i++) {
+    if (s[i] < '0' || s[i] > '9') return false;
+    v = v * 10 + (s[i] - '0');
+  }
+  *out = neg ? -v : v;
+  return true;
+}
+
+bool slice_filament_used(const std::string &xml, size_t begin, size_t end, double used_g) {
+  if (used_g > 0) return true;
+  for (const char *flag : {"directly_used", "used_for_object", "used_for_support"}) {
+    std::string v = xml_attr(xml, begin, end, flag);
+    size_t b = 0, e = v.size();
+    while (b < e && (v[b] == ' ' || v[b] == '\t' || v[b] == '\r' || v[b] == '\n')) b++;
+    while (e > b && (v[e - 1] == ' ' || v[e - 1] == '\t' || v[e - 1] == '\r' || v[e - 1] == '\n')) e--;
+    v = v.substr(b, e - b);
+    for (char &c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (v == "true") return true;
+  }
+  return false;
+}
+
+void collect_filaments_in_range(const std::string &xml, size_t begin, size_t end, std::set<std::string> *types) {
+  size_t f = begin;
+  while (true) {
+    const size_t fil = xml.find("<filament", f);
+    if (fil == std::string::npos || fil >= end) break;
+    const size_t fe = xml.find('>', fil);
+    if (fe == std::string::npos || fe > end) break;
+    const std::string type = xml_unescape(xml_attr(xml, fil, fe, "type"));
+    const std::string used_s = xml_attr(xml, fil, fe, "used_g");
+    char *endp = nullptr;
+    const double used = used_s.empty() ? 0.0 : strtod(used_s.c_str(), &endp);
+    const double grams = (endp != used_s.c_str() && std::isfinite(used)) ? used : 0.0;
+    if (!type.empty() && slice_filament_used(xml, fil, fe, grams)) types->insert(type);
+    f = fe + 1;
+  }
+}
+
+}  // namespace
+
+int default_multi_plate_id(const uint8_t *data, size_t len) {
+  if (data == nullptr || len < 22) return 0;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return 0;
+  int count = 0;
+  int min_plate = 0;
+  for (const auto &e : index.entries) {
+    int plate = 0;
+    if (!gcode_member_plate(e.first, &plate)) continue;
+    count++;
+    if (min_plate == 0 || plate < min_plate) min_plate = plate;
+  }
+  return count >= 2 ? min_plate : 0;
+}
+
+std::vector<std::string> used_filament_types(const uint8_t *data, size_t len, int plate_id) {
+  std::vector<std::string> out;
+  if (data == nullptr || len < 22) return out;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return out;
+  const ZipEntry *e = index.find("Metadata/slice_info.config");
+  if (e == nullptr) return out;
+  std::vector<uint8_t> bytes;
+  if (!extract_entry(index, *e, kMaxEntrySize, bytes)) return out;
+  const std::string xml = text_of(bytes);
+  std::set<std::string> types;
+  if (plate_id <= 0) {
+    collect_filaments_in_range(xml, 0, xml.size(), &types);
+  } else {
+    size_t pos = 0;
+    while ((pos = xml.find("<plate", pos)) != std::string::npos) {
+      const size_t tag_end = xml.find('>', pos);
+      if (tag_end == std::string::npos) break;
+      size_t plate_end = xml.find("</plate>", tag_end);
+      if (plate_end == std::string::npos) plate_end = xml.size();
+      int idx = 0;
+      bool saw_index = false;
+      size_t m = tag_end;
+      while (true) {
+        const size_t meta = xml.find("<metadata", m);
+        if (meta == std::string::npos || meta >= plate_end) break;
+        const size_t me = xml.find('>', meta);
+        if (me == std::string::npos || me > plate_end) break;
+        if (xml_attr(xml, meta, me, "key") == "index") {
+          saw_index = parse_int_string(xml_unescape(xml_attr(xml, meta, me, "value")), &idx);
+          break;
+        }
+        m = me + 1;
+      }
+      if (saw_index && idx == plate_id) {
+        collect_filaments_in_range(xml, tag_end, plate_end, &types);
+        break;
+      }
+      pos = plate_end + 1;
+    }
+  }
+  for (const auto &t : types) out.push_back(t);
+  return out;
+}
+
 }  // namespace bamthreemf

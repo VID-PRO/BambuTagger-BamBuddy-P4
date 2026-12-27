@@ -10,6 +10,8 @@
 
 #include "bam_queue.h"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -20,10 +22,13 @@
 #include <vector>
 
 #include "bam_auth_internal.h"
+#include "bam_threemf.h"
 
 using namespace bamauth;
 
 namespace {
+
+std::string s_data_dir;
 
 std::string trim_copy_local(const std::string &s) {
   size_t b = 0;
@@ -751,16 +756,17 @@ bool archive_lookup_locked(sqlite3 *db, int64_t archive_id, ArchiveRef *out) {
 
 struct LibRef {
   bool exists = false, deleted = false, has_creator = false, clears_plate = false, has_meta = false, has_thumb = false;
-  int64_t created_by = 0;
-  std::string filename, thumbnail_path, metadata;
+  bool has_variant_target = false, has_project = false;
+  int64_t created_by = 0, project_id = 0;
+  std::string filename, thumbnail_path, metadata, variant_target_model, file_path, file_type;
 };
 
 bool library_lookup_locked(sqlite3 *db, int64_t library_id, LibRef *out) {
   *out = LibRef{};
   sqlite3_stmt *st = nullptr;
   const char *sql =
-      "SELECT created_by_id, deleted_at, filename, thumbnail_path, file_metadata, clears_plate "
-      "FROM library_files WHERE id = ?1 LIMIT 1;";
+      "SELECT created_by_id, deleted_at, filename, thumbnail_path, file_metadata, clears_plate, "
+      "variant_target_model, file_path, project_id, file_type FROM library_files WHERE id = ?1 LIMIT 1;";
   if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
   sqlite3_bind_int64(st, 1, library_id);
   if (sqlite3_step(st) == SQLITE_ROW) {
@@ -772,6 +778,11 @@ bool library_lookup_locked(sqlite3 *db, int64_t library_id, LibRef *out) {
     out->thumbnail_path = col_opt_text(st, 3, &out->has_thumb);
     out->metadata = col_opt_text(st, 4, &out->has_meta);
     out->clears_plate = sqlite3_column_int(st, 5) != 0;
+    out->variant_target_model = col_opt_text(st, 6, &out->has_variant_target);
+    out->file_path = col_text_local(st, 7);
+    out->has_project = col_has_local(st, 8);
+    out->project_id = out->has_project ? sqlite3_column_int64(st, 8) : 0;
+    out->file_type = col_text_local(st, 9);
   }
   sqlite3_finalize(st);
   return true;
@@ -853,12 +864,87 @@ bool review_required_for(const bam_queue_actor_t *actor) {
   return actor != nullptr && actor->auth_enabled && !actor->can_start_unreviewed && !actor->can_queue_update_all;
 }
 
+
+// ---- library add-to-queue helpers -------------------------------------------
+
+std::string queue_full_path(const std::string &rel) {
+  if (rel.empty() || rel[0] == '/' || s_data_dir.empty()) return rel;
+  return s_data_dir + "/" + rel;
+}
+
+bool queue_ends_with(const std::string &s, const std::string &suffix) {
+  return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// is_sliced_file: `.gcode` suffix or ".gcode." anywhere in the name.
+bool queue_is_sliced_filename(const std::string &lower) {
+  return queue_ends_with(lower, ".gcode") || lower.find(".gcode.") != std::string::npos;
+}
+
+std::string queue_resolve_variant_model(const LibRef &lib) {
+  std::string raw;
+  if (lib.has_variant_target && !lib.variant_target_model.empty()) raw = lib.variant_target_model;
+  else if (lib.has_meta) metadata_get_str(lib.metadata, "sliced_for_model", &raw);
+  return normalize_model_name(raw);
+}
+
+bool queue_setting_bool(const char *key, bool fallback) {
+  std::string raw;
+  if (!setting_get_locked(key, raw)) return fallback;
+  return lower_copy_local(raw) == "true";
+}
+
+std::string queue_tristate_setting(const char *key, const std::string &fallback) {
+  std::string raw;
+  if (!setting_get_locked(key, raw)) return fallback;
+  const std::string low = trim_copy_local(lower_copy_local(raw));
+  if (low == "on" || low == "off" || low == "auto") return low;
+  if (low == "true" || low == "1") return "on";
+  if (low == "false" || low == "0") return "off";
+  return fallback;
+}
+
+bool queue_read_file(const std::string &path, std::vector<uint8_t> *out) {
+  out->clear();
+  FILE *f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return false;
+  uint8_t buf[4096];
+  size_t n = 0;
+  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out->insert(out->end(), buf, buf + n);
+  const bool ok = std::ferror(f) == 0;
+  std::fclose(f);
+  return ok;
+}
+
+bool queue_is_regular_file(const std::string &path) {
+  struct stat st = {};
+  if (stat(path.c_str(), &st) != 0) return false;
+  return (st.st_mode & S_IFMT) == S_IFREG;
+}
+
+std::string queue_required_types_json(const std::vector<std::string> &types) {
+  if (types.empty()) return "";
+  std::string json = "[";
+  for (size_t i = 0; i < types.size(); i++) {
+    if (i > 0) json += ",";
+    json += "\"";
+    for (char c : types[i]) {
+      if (c == '"' || c == '\\') json += '\\';
+      json += c;
+    }
+    json += "\"";
+  }
+  json += "]";
+  return json;
+}
+
 }  // namespace
 
 extern "C" {
 
-esp_err_t bam_queue_init(void) {
-  if (bam_storage_db() == nullptr) return ESP_ERR_INVALID_STATE;
+esp_err_t bam_queue_init(const char *data_dir) {
+  if (bam_storage_db() == nullptr || data_dir == nullptr) return ESP_ERR_INVALID_STATE;
+  s_data_dir = data_dir;
   DbLock lock;
   const char *stmts[] = {
       "CREATE TABLE IF NOT EXISTS print_queue ("
@@ -1643,5 +1729,238 @@ cJSON *bam_queue_reorder_json(const cJSON *body, int *status) {
   if (o != nullptr && status != nullptr) *status = 200;
   return o;
 }
+
+
+cJSON *bam_queue_add_library_files_json(const cJSON *body, const bam_queue_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+
+  const cJSON *file_ids_j = field(body, "file_ids");
+  if (file_ids_j == nullptr || !cJSON_IsArray(file_ids_j) || cJSON_GetArraySize(file_ids_j) < 1) {
+    return status_error(422, "Invalid request", status);
+  }
+  std::vector<int64_t> file_ids;
+  {
+    const cJSON *el = nullptr;
+    cJSON_ArrayForEach(el, file_ids_j) {
+      if (!is_int_json(el)) return status_error(422, "Invalid request", status);
+      file_ids.push_back(static_cast<int64_t>(el->valuedouble));
+    }
+  }
+  int64_t printer_id = 0;
+  bool has_printer = false;
+  if (!read_int_field(body, "printer_id", &printer_id, &has_printer)) {
+    return status_error(422, "Invalid request", status);
+  }
+  std::string target_model_raw;
+  bool tm_present = false, tm_null = false;
+  if (!read_str_field(body, "target_model", &target_model_raw, &tm_present, &tm_null, 100000)) {
+    return status_error(422, "Invalid request", status);
+  }
+  std::string target_model_norm = normalize_model_name(target_model_raw);
+  if (has_printer && !target_model_norm.empty()) {
+    return status_error(400, "Cannot specify both printer_id and target_model", status);
+  }
+
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+
+  std::string printer_model;
+  bool printer_exists = false;
+  std::string canonical_model;
+  if (has_printer) {
+    if (!printer_lookup_locked(db, printer_id, &printer_model, &printer_exists) || !printer_exists) {
+      return status_error(400, "Printer not found", status);
+    }
+  } else if (!target_model_norm.empty()) {
+    if (!active_printer_model_locked(db, target_model_norm, &canonical_model)) {
+      return status_error(400, ("No active printers for model: " + target_model_norm).c_str(), status);
+    }
+  }
+
+  cJSON *added = cJSON_CreateArray();
+  cJSON *errors = cJSON_CreateArray();
+  if (added == nullptr || errors == nullptr) {
+    if (added != nullptr) cJSON_Delete(added);
+    if (errors != nullptr) cJSON_Delete(errors);
+    return nullptr;
+  }
+  const bool review_required = review_required_for(actor);
+  const bool confirm_outcome = queue_setting_bool("default_confirm_outcome", false);
+  const std::string bed_levelling = queue_tristate_setting("default_bed_levelling", "auto");
+  const std::string flow_cali = queue_tristate_setting("default_flow_cali", "auto");
+  const std::string nozzle_offset_cali = queue_tristate_setting("default_nozzle_offset_cali", "auto");
+  const bool vibration_cali = queue_setting_bool("default_vibration_cali", true);
+  const bool layer_inspect = queue_setting_bool("default_layer_inspect", false);
+  const bool timelapse = queue_setting_bool("default_timelapse", false);
+  int64_t max_position = 0;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(position), 0) FROM print_queue;", -1, &st, nullptr) == SQLITE_OK) {
+      if (sqlite3_step(st) == SQLITE_ROW) max_position = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+  }
+  const int64_t created_by = actor_user_id(actor);
+  auto add_error = [&](int64_t fid, const std::string &filename, const std::string &error) {
+    cJSON *e = cJSON_CreateObject();
+    cJSON_AddNumberToObject(e, "file_id", static_cast<double>(fid));
+    cJSON_AddStringToObject(e, "filename", filename.c_str());
+    cJSON_AddStringToObject(e, "error", error.c_str());
+    cJSON_AddItemToArray(errors, e);
+  };
+
+  if (!exec_sql_locked("BEGIN IMMEDIATE;")) {
+    cJSON_Delete(added);
+    cJSON_Delete(errors);
+    return status_error(500, "Failed to create queue item", status);
+  }
+  for (size_t i = 0; i < file_ids.size(); i++) {
+    const int64_t fid = file_ids[i];
+    LibRef lib;
+    bool loaded = library_lookup_locked(db, fid, &lib);
+    bool visible = loaded && lib.exists && !lib.deleted;
+    if (visible && actor != nullptr && actor->auth_enabled && !actor->can_library_read_all) {
+      const int64_t uid = actor_user_id(actor);
+      visible = uid > 0 && lib.has_creator && lib.created_by == uid;
+    }
+    if (!visible) {
+      add_error(fid, "(not found)", "File not found");
+      continue;
+    }
+    const std::string lower_name = lower_copy_local(lib.filename);
+    const bool is_3mf = queue_ends_with(lower_name, ".3mf");
+    if (!is_3mf && !queue_is_sliced_filename(lower_name)) {
+      add_error(fid, lib.filename, "Not a sliced file. Only .gcode or .gcode.3mf files can be printed.");
+      continue;
+    }
+    const std::string disk_path = queue_full_path(lib.file_path);
+    if (!queue_is_regular_file(disk_path)) {
+      add_error(fid, lib.filename, "File not found on disk");
+      continue;
+    }
+    std::vector<uint8_t> data;
+    const bool read_ok = queue_read_file(disk_path, &data);
+    bamthreemf::Metadata meta;
+    const bool zip_ok = read_ok && !data.empty() && bamthreemf::parse(data.data(), data.size(), &meta);
+    const bool has_gcode = zip_ok && meta.has_gcode;
+    if (is_3mf) {
+      if (zip_ok && !has_gcode) {
+        add_error(fid, lib.filename,
+                  lib.filename + " isn't sliced yet. Slice it first, then print the sliced file.");
+        continue;
+      }
+      if (!has_gcode && !queue_is_sliced_filename(lower_name)) {
+        add_error(fid, lib.filename, "Not a sliced file. Only .gcode or .gcode.3mf files can be printed.");
+        continue;
+      }
+    }
+    std::string sliced_for;
+    if (lib.has_meta) metadata_get_str(lib.metadata, "sliced_for_model", &sliced_for);
+    const std::string gate_model = has_printer ? printer_model : canonical_model;
+    const std::string mismatch = gcode_mismatch_message(sliced_for, gate_model);
+    if (!mismatch.empty()) {
+      add_error(fid, lib.filename, mismatch);
+      continue;
+    }
+    std::string item_target_model;
+    if (!has_printer) {
+      if (!canonical_model.empty()) {
+        item_target_model = canonical_model;
+      } else {
+        const std::string inferred = queue_resolve_variant_model(lib);
+        if (!inferred.empty()) {
+          std::string resolved;
+          if (active_printer_model_locked(db, inferred, &resolved)) item_target_model = resolved;
+        }
+      }
+    }
+    int printed_plate = 0;
+    if (is_3mf && read_ok && !data.empty()) printed_plate = bamthreemf::default_multi_plate_id(data.data(), data.size());
+    std::string required_types;
+    if (!item_target_model.empty() && read_ok && !data.empty()) {
+      const std::vector<std::string> types =
+          bamthreemf::used_filament_types(data.data(), data.size(), printed_plate);
+      required_types = queue_required_types_json(types);
+    }
+    const int64_t position = max_position + 1;
+    const char *sql =
+        "INSERT INTO print_queue (printer_id, target_model, required_filament_types, plate_id, library_file_id, "
+        "project_id, position, status, confirm_outcome, clears_plate, created_by_id, manual_start, bed_levelling, "
+        "flow_cali, nozzle_offset_cali, vibration_cali, layer_inspect, timelapse) "
+        "VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17);";
+    sqlite3_stmt *st = nullptr;
+    bool inserted = false;
+    int64_t new_id = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+      if (has_printer) sqlite3_bind_int64(st, 1, printer_id); else sqlite3_bind_null(st, 1);
+      bind_opt_text(st, 2, !item_target_model.empty(), item_target_model);
+      bind_opt_text(st, 3, !required_types.empty(), required_types);
+      if (printed_plate > 0) sqlite3_bind_int64(st, 4, printed_plate); else sqlite3_bind_null(st, 4);
+      sqlite3_bind_int64(st, 5, fid);
+      if (lib.has_project && lib.project_id > 0) sqlite3_bind_int64(st, 6, lib.project_id);
+      else sqlite3_bind_null(st, 6);
+      sqlite3_bind_int64(st, 7, position);
+      sqlite3_bind_int(st, 8, confirm_outcome ? 1 : 0);
+      sqlite3_bind_int(st, 9, lib.clears_plate ? 1 : 0);
+      if (created_by > 0) sqlite3_bind_int64(st, 10, created_by); else sqlite3_bind_null(st, 10);
+      sqlite3_bind_int(st, 11, review_required ? 1 : 0);
+      sqlite3_bind_text(st, 12, bed_levelling.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, 13, flow_cali.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, 14, nozzle_offset_cali.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int(st, 15, vibration_cali ? 1 : 0);
+      sqlite3_bind_int(st, 16, layer_inspect ? 1 : 0);
+      sqlite3_bind_int(st, 17, timelapse ? 1 : 0);
+      inserted = sqlite3_step(st) == SQLITE_DONE;
+      sqlite3_finalize(st);
+      if (inserted) new_id = sqlite3_last_insert_rowid(db);
+    }
+    if (!inserted) {
+      add_error(fid, lib.filename, "Failed to create queue item");
+      continue;
+    }
+    max_position = position;
+    cJSON *a = cJSON_CreateObject();
+    cJSON_AddNumberToObject(a, "file_id", static_cast<double>(fid));
+    cJSON_AddStringToObject(a, "filename", lib.filename.c_str());
+    cJSON_AddNumberToObject(a, "queue_item_id", static_cast<double>(new_id));
+    cJSON_AddItemToArray(added, a);
+  }
+  const int added_count = cJSON_GetArraySize(added);
+  if (!exec_sql_locked("COMMIT;")) {
+    exec_sql_locked("ROLLBACK;");
+    cJSON_Delete(added);
+    cJSON_Delete(errors);
+    return status_error(500, "Failed to create queue item", status);
+  }
+  if (added_count == 0 && cJSON_GetArraySize(errors) > 0) {
+    cJSON *o = cJSON_CreateObject();
+    if (o == nullptr) {
+      cJSON_Delete(added);
+      cJSON_Delete(errors);
+      return nullptr;
+    }
+    cJSON *detail = cJSON_CreateObject();
+    cJSON_AddStringToObject(detail, "message", "No files could be added to the queue.");
+    cJSON_AddItemToObject(detail, "errors", errors);
+    cJSON_AddItemToObject(o, "detail", detail);
+    cJSON_Delete(added);
+    if (status != nullptr) *status = 400;
+    return o;
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) {
+    cJSON_Delete(added);
+    cJSON_Delete(errors);
+    return nullptr;
+  }
+  cJSON_AddItemToObject(o, "added", added);
+  cJSON_AddItemToObject(o, "errors", errors);
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
 
 }  // extern "C"
