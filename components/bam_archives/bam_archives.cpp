@@ -2607,6 +2607,90 @@ cJSON *bam_archives_failure_analysis_json(bool has_days, int64_t days, const cha
   return root;
 }
 
+cJSON *bam_archives_stats_export_csv_json(const char *format, int64_t days, bool has_printer, int64_t printer_id,
+                                          bool has_project, int64_t project_id, bool has_created_by,
+                                          int64_t created_by_id, std::string *csv_out, std::string *filename_out,
+                                          int *status) {
+  if (status != nullptr) *status = 500;
+  const std::string fmt = format != nullptr ? format : "csv";
+  if (fmt != "csv" && fmt != "xlsx") return status_error(400, "Format must be 'csv' or 'xlsx'", status);
+  int analysis_status = 500;
+  cJSON *analysis = bam_archives_failure_analysis_json(true, days, nullptr, nullptr, has_printer, printer_id,
+                                                       has_project, project_id, has_created_by, created_by_id,
+                                                       &analysis_status);
+  if (analysis_status != 200) {
+    if (status != nullptr) *status = analysis_status;
+    return analysis;
+  }
+  if (fmt == "xlsx") {
+    cJSON_Delete(analysis);
+    return status_error(500, "openpyxl is required for Excel export. Install with: pip install openpyxl", status);
+  }
+  auto num_val = [](const cJSON *it) -> double { return cJSON_IsNumber(it) ? it->valuedouble : 0.0; };
+  auto get = [analysis](const char *k) { return cJSON_GetObjectItemCaseSensitive(analysis, k); };
+  auto add_row = [](std::string &csv, const std::vector<std::string> &cells) {
+    for (size_t i = 0; i < cells.size(); i++) {
+      if (i > 0) csv += ",";
+      csv += export_csv_cell(export_spreadsheet_text(cells[i]));
+    }
+    csv += "\r\n";
+  };
+  auto int_str = [](double v) { return std::to_string(static_cast<long long>(v)); };
+  std::string csv;
+  const cJSON *period = get("period_days");
+  add_row(csv, {"Metric", "Value"});
+  add_row(csv, {"Period (days)", int_str(num_val(period))});
+  add_row(csv, {"Total Prints", int_str(num_val(get("total_prints")))});
+  add_row(csv, {"Failed Prints", int_str(num_val(get("failed_prints")))});
+  add_row(csv, {"Failure Rate (%)", export_num_real(num_val(get("failure_rate")))});
+  add_row(csv, {""});
+  add_row(csv, {"Failures by Reason", ""});
+  const cJSON *by_reason = get("failures_by_reason");
+  if (cJSON_IsObject(by_reason)) {
+    const cJSON *it = nullptr;
+    cJSON_ArrayForEach(it, by_reason) {
+      add_row(csv, {it->string != nullptr ? it->string : "", int_str(num_val(it))});
+    }
+  }
+  add_row(csv, {""});
+  add_row(csv, {"Failures by Filament", ""});
+  const cJSON *by_fil = get("failures_by_filament");
+  if (cJSON_IsObject(by_fil)) {
+    const cJSON *it = nullptr;
+    cJSON_ArrayForEach(it, by_fil) {
+      add_row(csv, {it->string != nullptr ? it->string : "", int_str(num_val(it))});
+    }
+  }
+  add_row(csv, {""});
+  add_row(csv, {"Failures by Printer", ""});
+  const cJSON *by_pr = get("failures_by_printer");
+  if (cJSON_IsObject(by_pr)) {
+    const cJSON *it = nullptr;
+    cJSON_ArrayForEach(it, by_pr) {
+      add_row(csv, {it->string != nullptr ? it->string : "", int_str(num_val(it))});
+    }
+  }
+  add_row(csv, {""});
+  add_row(csv, {"Weekly Trend", ""});
+  add_row(csv, {"Week", "Total", "Failed", "Rate (%)"});
+  const cJSON *trend = get("trend");
+  if (cJSON_IsArray(trend)) {
+    const cJSON *wk = nullptr;
+    cJSON_ArrayForEach(wk, trend) {
+      const cJSON *ws = cJSON_GetObjectItemCaseSensitive(wk, "week_start");
+      add_row(csv, {cJSON_IsString(ws) && ws->valuestring ? ws->valuestring : "",
+                    int_str(num_val(cJSON_GetObjectItemCaseSensitive(wk, "total_prints"))),
+                    int_str(num_val(cJSON_GetObjectItemCaseSensitive(wk, "failed_prints"))),
+                    export_num_real(num_val(cJSON_GetObjectItemCaseSensitive(wk, "failure_rate")))});
+    }
+  }
+  cJSON_Delete(analysis);
+  if (csv_out != nullptr) *csv_out = csv;
+  if (filename_out != nullptr) *filename_out = "stats_export_" + export_timestamp_utc() + ".csv";
+  if (status != nullptr) *status = 200;
+  return nullptr;
+}
+
 cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,
                                const char *created_by_username, const char *status_filter, const char *date_from,
                                const char *date_to, int limit, int offset, const char *sort_by,

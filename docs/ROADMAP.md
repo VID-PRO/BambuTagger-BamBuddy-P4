@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: stats CSV export** (`GET /archives/stats/export`): failure-analysis CSV
+      summary with reason/filament/printer/trend sections, days/filter params, `stats:read`
+      and `stats:filter_by_user` gates, xlsx missing-openpyxl error; simulator +
+      `tests/test_simulator_stats_export.py`.
 - [x] **Phase 2c: failure analysis** (`GET /archives/analysis/failures`): failure/yield
       rates, rejects/failures by reason/filament/printer (historic name fallback), 24h
       histogram, recent failures, weekly trend, date/days/project/user filters and

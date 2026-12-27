@@ -8521,6 +8521,52 @@ def failure_analysis(days: int | None, date_from: str | None, date_to: str | Non
     }
 
 
+def archives_stats_export(format_: str | None, days: int, has_printer: bool, printer_id: int | None,
+                          has_project: bool, project_id: int | None, has_created_by: bool,
+                          created_by_id: int | None) -> tuple[int, object]:
+    fmt = "csv" if format_ is None else format_
+    if fmt not in ("csv", "xlsx"):
+        return 400, {"detail": "Format must be 'csv' or 'xlsx'"}
+    status, analysis = failure_analysis(days, None, None, printer_id if has_printer else None,
+                                        project_id if has_project else None,
+                                        created_by_id if has_created_by else None)
+    if status != 200:
+        return status, analysis
+    if fmt == "xlsx":
+        return 500, {"detail": "openpyxl is required for Excel export. Install with: pip install openpyxl"}
+    rows: list[list[object]] = [
+        ["Metric", "Value"],
+        ["Period (days)", analysis["period_days"]],
+        ["Total Prints", analysis["total_prints"]],
+        ["Failed Prints", analysis["failed_prints"]],
+        ["Failure Rate (%)", analysis["failure_rate"]],
+        [""],
+        ["Failures by Reason", ""],
+    ]
+    for reason, count in analysis["failures_by_reason"].items():
+        rows.append([reason, count])
+    rows.append([""])
+    rows.append(["Failures by Filament", ""])
+    for filament, count in analysis["failures_by_filament"].items():
+        rows.append([filament, count])
+    rows.append([""])
+    rows.append(["Failures by Printer", ""])
+    for printer, count in analysis["failures_by_printer"].items():
+        rows.append([printer, count])
+    rows.append([""])
+    rows.append(["Weekly Trend", ""])
+    rows.append(["Week", "Total", "Failed", "Rate (%)"])
+    for week in analysis["trend"]:
+        rows.append([week["week_start"], week["total_prints"], week["failed_prints"],
+                     week["failure_rate"]])
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerows([[_export_spreadsheet_text(v) for v in row] for row in rows])
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    return 200, {"bytes": output.getvalue().encode("utf-8"),
+                 "filename": f"stats_export_{timestamp}.csv"}
+
+
 def archives_slim(date_from: str | None, date_to: str | None, has_created_by: bool,
                   created_by_id: int | None, limit: int, offset: int) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
@@ -13789,6 +13835,37 @@ class Handler(BaseHTTPRequestHandler):
                 owner = None if read_all else (archive_user(caller) or -1)
                 self._result(*archives_search(q, has_printer, printer_id, has_project, project_id, status_filter,
                                               owner, limit, offset))
+                return True
+            if segs == ["stats", "export"]:
+                res = self._authorize(("stats:read",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                try:
+                    days = int(params.get("days", "30"))
+                    has_printer = "printer_id" in params
+                    printer_id = int(params["printer_id"]) if has_printer else None
+                    has_project = "project_id" in params
+                    project_id = int(params["project_id"]) if has_project else None
+                    has_cb = "created_by_id" in params
+                    created_by_id = int(params["created_by_id"]) if has_cb else None
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                if has_cb:
+                    perm = self._authorize(("stats:filter_by_user",))
+                    if not perm["allowed"]:
+                        self._error(403, "Permission stats:filter_by_user required")
+                        return True
+                status, result = archives_stats_export(
+                    params.get("format") if "format" in params else None, days,
+                    has_printer, printer_id, has_project, project_id, has_cb, created_by_id)
+                if status != 200:
+                    self._result(status, result)
+                    return True
+                send_binary(result["bytes"], "text/csv", {
+                    "Content-Disposition": build_content_disposition("attachment", result["filename"]),
+                })
                 return True
             if segs == ["analysis", "failures"]:
                 access = ownership("archives:read_all", "archives:read_own")

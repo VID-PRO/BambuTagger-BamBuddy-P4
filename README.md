@@ -519,6 +519,9 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   breakdowns incl. deleted-printer names, 24h histogram, recent failures, weekly trend,
   date/days/project/user filters + `stats:filter_by_user` gate; simulator +
   `tests/test_simulator_failure_analysis.py`
+- [x] Stats CSV export (`GET /api/v1/archives/stats/export`): failure-analysis summary with
+  reason/filament/printer/weekly-trend sections, `stats:read` + `stats:filter_by_user`
+  gates, xlsx stub error; simulator + `tests/test_simulator_stats_export.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

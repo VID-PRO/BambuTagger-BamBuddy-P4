@@ -2836,6 +2836,55 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "ETag", etag);
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
+  if (segs.size() == 2 && segs[0] == "stats" && segs[1] == "export") {
+    static const char *const perms[] = {"stats:read"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    auto query_int = [&req](const char *name, bool *present, int64_t *out) -> bool {
+      std::string v;
+      if (!query_value(req, name, v)) {
+        *present = false;
+        return true;
+      }
+      *present = true;
+      v = bamauth::trim_copy(v);
+      if (!v.empty() && v[0] == '+') v.erase(0, 1);
+      return parse_signed_int_str(v, out);
+    };
+    bool has_days = false, has_printer = false, has_project = false, has_cb = false;
+    int64_t days = 30, printer_id = 0, project_id = 0, created_by_id = 0;
+    if (!query_int("days", &has_days, &days) || !query_int("printer_id", &has_printer, &printer_id) ||
+        !query_int("project_id", &has_project, &project_id) || !query_int("created_by_id", &has_cb, &created_by_id)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    if (has_cb) {
+      const char *fperms[] = {"stats:filter_by_user"};
+      bam_auth_caller_t caller = {};
+      int st = 0;
+      bool www = false;
+      char detail[128] = "";
+      const std::string authz = get_header(req, "Authorization");
+      const std::string api_key = get_header(req, "X-API-Key");
+      if (!bam_auth_authorize(authz.c_str(), api_key.c_str(), fperms, 1, false, false, &caller, &st, &www, detail,
+                              sizeof(detail))) {
+        if (st == 403) return send_error_json(req, 403, "Permission stats:filter_by_user required");
+        return send_auth_failure(req, st, detail[0] != '\0' ? detail : "Forbidden", www);
+      }
+    }
+    std::string fmt_raw;
+    const bool has_fmt = query_value(req, "format", fmt_raw);
+    const std::string fmt = has_fmt ? url_decode_path(fmt_raw) : "csv";
+    (void)has_days;
+    std::string csv, filename;
+    int status = 500;
+    cJSON *err = bam_archives_stats_export_csv_json(fmt.c_str(), days, has_printer, printer_id, has_project,
+                                                    project_id, has_cb, created_by_id, &csv, &filename, &status);
+    if (status != 200) return send_api_result(req, err, status, false);
+    const std::string disp = content_disposition_header("attachment", filename);
+    httpd_resp_set_type(req, "text/csv");
+    httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+    return httpd_resp_send(req, csv.data(), csv.size());
+  }
   if (segs.size() == 2 && segs[0] == "analysis" && segs[1] == "failures") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
