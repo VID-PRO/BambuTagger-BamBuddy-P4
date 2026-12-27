@@ -1702,6 +1702,627 @@ cJSON *bam_archives_runs_json(int64_t archive_id, int *status) {
 
 namespace {
 
+const char *kPrintLogCols =
+    "id, archive_id, queue_item_id, print_name, plate_id, printer_name, printer_id, status, started_at, "
+    "completed_at, duration_seconds, filament_type, filament_color, filament_used_grams, cost, energy_kwh, "
+    "energy_cost, wear_cost, failure_reason, user_verdict, user_verdict_source, confirm_requested, "
+    "duration_unmeasured, quantity, notes, photos, timelapse_path, thumbnail_path, created_by_id, "
+    "created_by_username, created_at";
+
+std::string py_repr_str(const std::string &s) {
+  bool has_single = s.find('\'') != std::string::npos;
+  bool has_double = s.find('"') != std::string::npos;
+  const char quote = (has_single && !has_double) ? '"' : '\'';
+  std::string out(1, quote);
+  for (char c : s) {
+    if (c == '\\') out += "\\\\";
+    else if (c == quote) {
+      out += '\\';
+      out += c;
+    } else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else out += c;
+  }
+  out += quote;
+  return out;
+}
+
+bool print_log_is_failure_reason(const std::string &v) {
+  static const char *const kReasons[] = {
+      "", "adhesionFailure", "spaghettiDetached", "layerShift", "cloggedNozzle", "filamentRunout",
+      "warping", "stringing", "underExtrusion", "powerFailure", "userCancelled", "noStatusUpdate",
+      "killSwitch", "other"};
+  for (const char *r : kReasons) {
+    if (v == r) return true;
+  }
+  return false;
+}
+
+bool print_log_is_status(const std::string &v) {
+  return v == "completed" || v == "failed" || v == "stopped" || v == "cancelled" || v == "skipped";
+}
+
+bool print_log_iso_to_sql_dt(const std::string &raw, std::string *out) {
+  int64_t sec = 0;
+  bool has_time = false;
+  if (!export_parse_datetime(raw, &has_time, &sec)) return false;
+  time_t t = static_cast<time_t>(sec);
+  struct tm tmv = {};
+  gmtime_r(&t, &tmv);
+  char buf[32];
+  strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+  *out = buf;
+  return true;
+}
+
+cJSON *print_log_entry_json_from_stmt(sqlite3_stmt *st) {
+  cJSON *o = cJSON_CreateObject();
+  auto txt = [st](int i, bool *p) -> std::string {
+    if (sqlite3_column_type(st, i) == SQLITE_NULL) {
+      *p = false;
+      return "";
+    }
+    *p = true;
+    const unsigned char *t = sqlite3_column_text(st, i);
+    return t != nullptr ? std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, i)))
+                        : std::string();
+  };
+  auto add_text = [&txt](cJSON *obj, const char *key, int i) {
+    bool p = false;
+    const std::string v = txt(i, &p);
+    if (p) cJSON_AddStringToObject(obj, key, v.c_str());
+    else cJSON_AddNullToObject(obj, key);
+  };
+  auto add_iso = [&txt](cJSON *obj, const char *key, int i) {
+    bool p = false;
+    const std::string v = txt(i, &p);
+    if (p) cJSON_AddStringToObject(obj, key, run_iso_text(v).c_str());
+    else cJSON_AddNullToObject(obj, key);
+  };
+  auto add_int = [st](cJSON *obj, const char *key, int i) {
+    if (sqlite3_column_type(st, i) == SQLITE_NULL) cJSON_AddNullToObject(obj, key);
+    else cJSON_AddNumberToObject(obj, key, static_cast<double>(sqlite3_column_int64(st, i)));
+  };
+  auto add_num = [st](cJSON *obj, const char *key, int i) {
+    if (sqlite3_column_type(st, i) == SQLITE_NULL) cJSON_AddNullToObject(obj, key);
+    else cJSON_AddNumberToObject(obj, key, sqlite3_column_double(st, i));
+  };
+  auto add_bool = [st](cJSON *obj, const char *key, int i) {
+    if (sqlite3_column_type(st, i) == SQLITE_NULL) cJSON_AddNullToObject(obj, key);
+    else cJSON_AddBoolToObject(obj, key, sqlite3_column_int64(st, i) != 0);
+  };
+  cJSON_AddNumberToObject(o, "id", static_cast<double>(sqlite3_column_int64(st, 0)));
+  add_int(o, "archive_id", 1);
+  add_int(o, "queue_item_id", 2);
+  add_text(o, "print_name", 3);
+  add_int(o, "plate_id", 4);
+  add_text(o, "printer_name", 5);
+  add_int(o, "printer_id", 6);
+  add_text(o, "status", 7);
+  add_iso(o, "started_at", 8);
+  add_iso(o, "completed_at", 9);
+  add_int(o, "duration_seconds", 10);
+  add_text(o, "filament_type", 11);
+  add_text(o, "filament_color", 12);
+  add_num(o, "filament_used_grams", 13);
+  add_num(o, "cost", 14);
+  add_num(o, "energy_kwh", 15);
+  add_num(o, "energy_cost", 16);
+  add_num(o, "wear_cost", 17);
+  add_text(o, "failure_reason", 18);
+  add_text(o, "user_verdict", 19);
+  add_text(o, "user_verdict_source", 20);
+  add_bool(o, "confirm_requested", 21);
+  add_bool(o, "duration_unmeasured", 22);
+  add_int(o, "quantity", 23);
+  add_text(o, "notes", 24);
+  {
+    bool p = false;
+    const std::string raw = txt(25, &p);
+    cJSON *arr = p ? cJSON_ParseWithLength(raw.data(), raw.size()) : nullptr;
+    if (arr != nullptr && cJSON_IsArray(arr)) {
+      cJSON *out = cJSON_CreateArray();
+      const cJSON *it = nullptr;
+      cJSON_ArrayForEach(it, arr) {
+        if (cJSON_IsString(it) && it->valuestring != nullptr) {
+          cJSON_AddItemToArray(out, cJSON_CreateString(it->valuestring));
+        }
+      }
+      cJSON_AddItemToObject(o, "photos", out);
+    } else {
+      cJSON_AddNullToObject(o, "photos");
+    }
+    if (arr != nullptr) cJSON_Delete(arr);
+  }
+  add_text(o, "timelapse_path", 26);
+  add_text(o, "thumbnail_path", 27);
+  add_int(o, "created_by_id", 28);
+  add_text(o, "created_by_username", 29);
+  add_iso(o, "created_at", 30);
+  return o;
+}
+
+void print_log_mirror_latest(sqlite3 *db, int64_t archive_id) {
+  bool has_printer = false, has_verdict = false, has_source = false;
+  int64_t archive_printer = 0;
+  std::string archive_verdict, archive_source;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT printer_id, user_verdict, user_verdict_source FROM print_archives WHERE id = ?1;",
+                           -1, &st, nullptr) != SQLITE_OK) return;
+    sqlite3_bind_int64(st, 1, archive_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+      sqlite3_finalize(st);
+      return;
+    }
+    has_printer = sqlite3_column_type(st, 0) != SQLITE_NULL;
+    archive_printer = sqlite3_column_int64(st, 0);
+    has_verdict = sqlite3_column_type(st, 1) != SQLITE_NULL;
+    if (has_verdict) {
+      const unsigned char *t = sqlite3_column_text(st, 1);
+      archive_verdict.assign(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 1)));
+    }
+    has_source = sqlite3_column_type(st, 2) != SQLITE_NULL;
+    if (has_source) {
+      const unsigned char *t = sqlite3_column_text(st, 2);
+      archive_source.assign(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 2)));
+    }
+    sqlite3_finalize(st);
+  }
+  bool running = false;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM print_log_entries WHERE archive_id = ?1 AND status = 'running' LIMIT 1;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, archive_id);
+      running = sqlite3_step(st) == SQLITE_ROW;
+      sqlite3_finalize(st);
+    }
+  }
+  if (running) return;
+  std::string status, started, completed, failure, verdict, source;
+  bool has_started = false, has_completed = false, has_failure = false, has_latest_printer = false;
+  bool has_latest_verdict = false, has_latest_source = false, has_confirm = false;
+  int64_t latest_printer = 0;
+  {
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "SELECT status, started_at, completed_at, failure_reason, printer_id, user_verdict, "
+        "user_verdict_source, confirm_requested FROM print_log_entries WHERE archive_id = ?1 "
+        "AND status != 'running' ORDER BY started_at DESC, id DESC LIMIT 1;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return;
+    sqlite3_bind_int64(st, 1, archive_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+      sqlite3_finalize(st);
+      return;
+    }
+    auto text = [st](int i, bool *p) -> std::string {
+      if (sqlite3_column_type(st, i) == SQLITE_NULL) {
+        *p = false;
+        return "";
+      }
+      *p = true;
+      const unsigned char *t = sqlite3_column_text(st, i);
+      return std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, i)));
+    };
+    status = text(0, &running);
+    started = text(1, &has_started);
+    completed = text(2, &has_completed);
+    failure = text(3, &has_failure);
+    has_latest_printer = sqlite3_column_type(st, 4) != SQLITE_NULL;
+    latest_printer = sqlite3_column_int64(st, 4);
+    verdict = text(5, &has_latest_verdict);
+    source = text(6, &has_latest_source);
+    has_confirm = sqlite3_column_type(st, 7) != SQLITE_NULL;
+    sqlite3_finalize(st);
+  }
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_archives SET status = ?1, started_at = ?2, completed_at = ?3, "
+                               "failure_reason = ?4 WHERE id = ?5;", -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, status.c_str(), -1, SQLITE_TRANSIENT);
+      if (has_started) sqlite3_bind_text(st, 2, started.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 2);
+      if (has_completed) sqlite3_bind_text(st, 3, completed.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 3);
+      if (has_failure) sqlite3_bind_text(st, 4, failure.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 4);
+      sqlite3_bind_int64(st, 5, archive_id);
+      sqlite3_step(st);
+      sqlite3_finalize(st);
+    }
+  }
+  if (has_latest_printer && latest_printer != archive_printer) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM printers WHERE id = ?1;", -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, latest_printer);
+      if (sqlite3_step(st) == SQLITE_ROW) {
+        sqlite3_stmt *up = nullptr;
+        if (sqlite3_prepare_v2(db, "UPDATE print_archives SET printer_id = ?1 WHERE id = ?2;", -1, &up, nullptr) ==
+            SQLITE_OK) {
+          sqlite3_bind_int64(up, 1, latest_printer);
+          sqlite3_bind_int64(up, 2, archive_id);
+          sqlite3_step(up);
+          sqlite3_finalize(up);
+        }
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  const bool owns_verdict = has_latest_verdict || has_confirm;
+  const bool verdict_differs = has_latest_verdict ? (!has_verdict || archive_verdict != verdict) : has_verdict;
+  if (owns_verdict && (verdict_differs || has_latest_source)) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_archives SET user_verdict = ?1, user_verdict_source = ?2 WHERE id = ?3;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      if (has_latest_verdict) sqlite3_bind_text(st, 1, verdict.c_str(), -1, SQLITE_TRANSIENT);
+      else sqlite3_bind_null(st, 1);
+      if (has_latest_source) sqlite3_bind_text(st, 2, source.c_str(), -1, SQLITE_TRANSIENT);
+      else sqlite3_bind_null(st, 2);
+      sqlite3_bind_int64(st, 3, archive_id);
+      sqlite3_step(st);
+      sqlite3_finalize(st);
+    }
+  }
+}
+
+}  // namespace
+
+cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,
+                               const char *created_by_username, const char *status_filter, const char *date_from,
+                               const char *date_to, int limit, int offset, const char *sort_by,
+                               const char *sort_dir, int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (limit < 1 || limit > 500 || offset < 0) return status_error(422, "Invalid request", status);
+  const std::string sb = sort_by != nullptr ? sort_by : "date";
+  const std::string sd = sort_dir != nullptr ? sort_dir : "desc";
+  static const std::pair<const char *, const char *> kSortCols[] = {
+      {"date", "COALESCE(started_at, created_at)"}, {"print_name", "print_name"}, {"printer", "printer_name"},
+      {"user", "created_by_username"}, {"status", "status"}, {"duration", "duration_seconds"},
+      {"completed_at", "completed_at"}, {"filament", "filament_type"}, {"filament_used", "filament_used_grams"},
+      {"cost", "cost"}, {"energy", "energy_kwh"}, {"energy_cost", "energy_cost"}, {"wear_cost", "wear_cost"}};
+  const char *sort_expr = nullptr;
+  for (const auto &kv : kSortCols) {
+    if (sb == kv.first) sort_expr = kv.second;
+  }
+  if (sort_expr == nullptr) {
+    const std::string detail = "Cannot sort by " + py_repr_str(sb);
+    return status_error(400, detail.c_str(), status);
+  }
+  std::string from_sql, to_sql;
+  const bool has_from = date_from != nullptr && date_from[0] != '\0';
+  const bool has_to = date_to != nullptr && date_to[0] != '\0';
+  if (has_from && !print_log_iso_to_sql_dt(date_from, &from_sql)) return status_error(422, "Invalid request", status);
+  if (has_to && !print_log_iso_to_sql_dt(date_to, &to_sql)) return status_error(422, "Invalid request", status);
+  struct Bind {
+    bool is_int;
+    int64_t i;
+    std::string s;
+  };
+  std::vector<Bind> binds;
+  std::string where = "status != 'running'";
+  if (owner_user_id != 0) {
+    where += " AND created_by_id = ?";
+    binds.push_back({true, owner_user_id, ""});
+  }
+  if (has_printer) {
+    where += " AND printer_id = ?";
+    binds.push_back({true, printer_id, ""});
+  }
+  if (created_by_username != nullptr && created_by_username[0] != '\0') {
+    where += " AND created_by_username = ?";
+    binds.push_back({false, 0, created_by_username});
+  }
+  if (status_filter != nullptr && status_filter[0] != '\0') {
+    where += " AND status = ?";
+    binds.push_back({false, 0, status_filter});
+  }
+  if (search != nullptr && search[0] != '\0') {
+    where += " AND (LOWER(COALESCE(print_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(notes, '')) LIKE LOWER(?))";
+    const std::string pattern = "%" + std::string(search) + "%";
+    binds.push_back({false, 0, pattern});
+    binds.push_back({false, 0, pattern});
+  }
+  if (has_from) {
+    where += " AND created_at >= ?";
+    binds.push_back({false, 0, from_sql});
+  }
+  if (has_to) {
+    where += " AND created_at <= ?";
+    binds.push_back({false, 0, to_sql});
+  }
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) return nullptr;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
+      cJSON_Delete(root);
+      return status_error(503, kStorageNotReadyDetail, status);
+    }
+    auto bind_all = [&binds](sqlite3_stmt *st) {
+      for (size_t i = 0; i < binds.size(); i++) {
+        const int idx = static_cast<int>(i) + 1;
+        if (binds[i].is_int) sqlite3_bind_int64(st, idx, binds[i].i);
+        else sqlite3_bind_text(st, idx, binds[i].s.c_str(), static_cast<int>(binds[i].s.size()), SQLITE_TRANSIENT);
+      }
+    };
+    int total = 0;
+    {
+      const std::string csql = "SELECT COUNT(*) FROM print_log_entries WHERE " + where + ";";
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, csql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        bind_all(st);
+        if (sqlite3_step(st) == SQLITE_ROW) total = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+      }
+    }
+    cJSON *items = cJSON_CreateArray();
+    std::vector<int64_t> archive_ids;
+    const std::string order = "(" + std::string(sort_expr) + " IS NULL) ASC, " + sort_expr + " " +
+                              (sd == "asc" ? "ASC" : "DESC") + ", id DESC";
+    const std::string sql = std::string("SELECT ") + kPrintLogCols + " FROM print_log_entries WHERE " + where +
+                            " ORDER BY " + order + " LIMIT ? OFFSET ?;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      bind_all(st);
+      const int lip = static_cast<int>(binds.size()) + 1;
+      sqlite3_bind_int(st, lip, limit);
+      sqlite3_bind_int(st, lip + 1, offset);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        cJSON *item = print_log_entry_json_from_stmt(st);
+        if (sqlite3_column_type(st, 1) != SQLITE_NULL) {
+          const int64_t aid = sqlite3_column_int64(st, 1);
+          if (std::find(archive_ids.begin(), archive_ids.end(), aid) == archive_ids.end()) archive_ids.push_back(aid);
+        }
+        if (item != nullptr) cJSON_AddItemToArray(items, item);
+      }
+      sqlite3_finalize(st);
+    }
+    cJSON *deleted = cJSON_CreateArray();
+    std::vector<int64_t> deleted_ids;
+    for (int64_t aid : archive_ids) {
+      sqlite3_stmt *ds = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT deleted_at FROM print_archives WHERE id = ?1;", -1, &ds, nullptr) ==
+          SQLITE_OK) {
+        sqlite3_bind_int64(ds, 1, aid);
+        if (sqlite3_step(ds) == SQLITE_ROW && sqlite3_column_type(ds, 0) != SQLITE_NULL) deleted_ids.push_back(aid);
+        sqlite3_finalize(ds);
+      }
+    }
+    std::sort(deleted_ids.begin(), deleted_ids.end());
+    for (int64_t aid : deleted_ids) cJSON_AddItemToArray(deleted, cJSON_CreateNumber(static_cast<double>(aid)));
+    cJSON_AddItemToObject(root, "items", items);
+    cJSON_AddNumberToObject(root, "total", total);
+    cJSON_AddItemToObject(root, "deleted_archive_ids", deleted);
+  }
+  if (status != nullptr) *status = 200;
+  return root;
+}
+
+cJSON *bam_print_log_patch_json(int64_t entry_id, const cJSON *body, bool can_modify_all, int64_t user_id,
+                                int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  bool has_archive = false;
+  int64_t archive_id = 0;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT archive_id, created_by_id FROM print_log_entries WHERE id = ?1 AND "
+                               "status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to load print log entry", status);
+    }
+    sqlite3_bind_int64(st, 1, entry_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+      sqlite3_finalize(st);
+      return status_error(404, "Print log entry not found", status);
+    }
+    has_archive = sqlite3_column_type(st, 0) != SQLITE_NULL;
+    archive_id = sqlite3_column_int64(st, 0);
+    const bool has_owner = sqlite3_column_type(st, 1) != SQLITE_NULL;
+    const int64_t owner = sqlite3_column_int64(st, 1);
+    sqlite3_finalize(st);
+    if (!can_modify_all && (!has_owner || owner != user_id)) {
+      return status_error(403, "You can only update your own print log entries", status);
+    }
+  }
+  struct SetVal {
+    const char *col;
+    bool is_null;
+    std::string text;
+  };
+  std::vector<SetVal> sets;
+  if (const cJSON *it = cJSON_GetObjectItemCaseSensitive(body, "failure_reason")) {
+    if (cJSON_IsNull(it)) {
+      sets.push_back({"failure_reason", true, ""});
+    } else if (!cJSON_IsString(it) || it->valuestring == nullptr) {
+      return status_error(422, "Invalid request", status);
+    } else {
+      const std::string reason = it->valuestring;
+      if (!print_log_is_failure_reason(reason)) {
+        const std::string detail = "Unknown failure_reason: " + py_repr_str(reason);
+        return status_error(400, detail.c_str(), status);
+      }
+      if (reason.empty()) sets.push_back({"failure_reason", true, ""});
+      else sets.push_back({"failure_reason", false, reason});
+    }
+  }
+  if (const cJSON *it = cJSON_GetObjectItemCaseSensitive(body, "status")) {
+    if (!cJSON_IsNull(it)) {
+      if (!cJSON_IsString(it) || it->valuestring == nullptr) return status_error(422, "Invalid request", status);
+      const std::string st_value = it->valuestring;
+      if (!print_log_is_status(st_value)) {
+        const std::string detail = "Unknown status: " + py_repr_str(st_value);
+        return status_error(400, detail.c_str(), status);
+      }
+      sets.push_back({"status", false, st_value});
+    }
+  }
+  if (const cJSON *it = cJSON_GetObjectItemCaseSensitive(body, "notes")) {
+    if (cJSON_IsNull(it)) {
+      sets.push_back({"notes", true, ""});
+    } else if (!cJSON_IsString(it) || it->valuestring == nullptr) {
+      return status_error(422, "Invalid request", status);
+    } else {
+      const std::string trimmed = trim_copy(it->valuestring);
+      if (trimmed.empty()) sets.push_back({"notes", true, ""});
+      else sets.push_back({"notes", false, trimmed});
+    }
+  }
+  if (!sets.empty()) {
+    std::string sql = "UPDATE print_log_entries SET ";
+    for (size_t i = 0; i < sets.size(); i++) {
+      if (i > 0) sql += ", ";
+      sql += std::string(sets[i].col) + " = ?" + std::to_string(i + 1);
+    }
+    sql += " WHERE id = ?" + std::to_string(sets.size() + 1) + ";";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to update print log entry", status);
+    }
+    for (size_t i = 0; i < sets.size(); i++) {
+      if (sets[i].is_null) sqlite3_bind_null(st, static_cast<int>(i) + 1);
+      else sqlite3_bind_text(st, static_cast<int>(i) + 1, sets[i].text.c_str(), static_cast<int>(sets[i].text.size()),
+                             SQLITE_TRANSIENT);
+    }
+    sqlite3_bind_int64(st, static_cast<int>(sets.size()) + 1, entry_id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) return status_error(500, "Failed to update print log entry", status);
+  }
+  if (has_archive) print_log_mirror_latest(db, archive_id);
+  sqlite3_stmt *st = nullptr;
+  const std::string sql = std::string("SELECT ") + kPrintLogCols + " FROM print_log_entries WHERE id = ?1;";
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to update print log entry", status);
+  }
+  sqlite3_bind_int64(st, 1, entry_id);
+  cJSON *out = nullptr;
+  if (sqlite3_step(st) == SQLITE_ROW) out = print_log_entry_json_from_stmt(st);
+  sqlite3_finalize(st);
+  if (out == nullptr) return status_error(500, "Failed to update print log entry", status);
+  if (status != nullptr) *status = 200;
+  return out;
+}
+
+cJSON *bam_print_log_delete_json(int64_t entry_id, bool can_modify_all, int64_t user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT created_by_id FROM print_log_entries WHERE id = ?1 AND status != 'running';", -1,
+                           &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to delete print log entry", status);
+    }
+    sqlite3_bind_int64(st, 1, entry_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+      sqlite3_finalize(st);
+      return status_error(404, "Print log entry not found", status);
+    }
+    const bool has_owner = sqlite3_column_type(st, 0) != SQLITE_NULL;
+    const int64_t owner = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    if (!can_modify_all && (!has_owner || owner != user_id)) {
+      return status_error(403, "You can only delete your own print log entries", status);
+    }
+  }
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "DELETE FROM print_log_entries WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to delete print log entry", status);
+  }
+  sqlite3_bind_int64(st, 1, entry_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) return status_error(500, "Failed to delete print log entry", status);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "deleted");
+  cJSON_AddNumberToObject(o, "id", static_cast<double>(entry_id));
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_print_log_clear_json(int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  int deleted = 0;
+  if (sqlite3_exec(db, "DELETE FROM print_log_entries WHERE status != 'running';", nullptr, nullptr, nullptr) ==
+      SQLITE_OK) {
+    deleted = sqlite3_changes(db);
+  } else {
+    return status_error(500, "Failed to clear print log", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "deleted", deleted);
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+bool bam_print_log_thumbnail(int64_t entry_id, bool read_all, int64_t user_id, std::string *bytes, int *status) {
+  if (status != nullptr) *status = 404;
+  if (!s_initialized) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  bool has_path = false, has_owner = false;
+  std::string thumb_path;
+  int64_t owner = 0;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT thumbnail_path, created_by_id FROM print_log_entries WHERE id = ?1 AND "
+                               "status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
+      return false;
+    }
+    sqlite3_bind_int64(st, 1, entry_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+      sqlite3_finalize(st);
+      return false;
+    }
+    has_path = sqlite3_column_type(st, 0) != SQLITE_NULL;
+    if (has_path) {
+      const unsigned char *t = sqlite3_column_text(st, 0);
+      thumb_path.assign(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 0)));
+    }
+    has_owner = sqlite3_column_type(st, 1) != SQLITE_NULL;
+    owner = sqlite3_column_int64(st, 1);
+    sqlite3_finalize(st);
+  }
+  if (!has_path || thumb_path.empty()) return false;
+  if (!read_all && (!has_owner || owner != user_id)) return false;
+  struct stat sb = {};
+  if (stat(full_path(thumb_path).c_str(), &sb) != 0 || !read_file(full_path(thumb_path), bytes)) {
+    sqlite3_stmt *up = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_log_entries SET thumbnail_path = NULL WHERE id = ?1;", -1, &up,
+                           nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(up, 1, entry_id);
+      sqlite3_step(up);
+      sqlite3_finalize(up);
+    }
+    if (status != nullptr) *status = 410;
+    return false;
+  }
+  if (status != nullptr) *status = 200;
+  return true;
+}
+
+namespace {
+
 std::string url_quote_all(const std::string &s) {
   static const char *hex = "0123456789ABCDEF";
   std::string out;

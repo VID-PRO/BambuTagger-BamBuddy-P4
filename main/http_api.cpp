@@ -4702,6 +4702,114 @@ esp_err_t register_ws_uri(httpd_handle_t h, const char *uri, esp_err_t (*handler
 
 }  // namespace
 
+esp_err_t print_log_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/print-log");
+  int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "thumbnail") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
+    std::string bytes;
+    int st = 404;
+    if (!bam_print_log_thumbnail(id, access.read_all, access.user_id > 0 ? access.user_id : 0, &bytes, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      if (st == 410) return send_error_json(req, 404, "Thumbnail file not found");
+      return send_error_json(req, 404, "Thumbnail not found");
+    }
+    httpd_resp_set_type(req, "image/png");
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=86400");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+  auto query_decoded = [&req](const char *name, bool *present) -> std::string {
+    std::string raw;
+    if (!query_value(req, name, raw)) {
+      *present = false;
+      return "";
+    }
+    *present = true;
+    return url_decode_path(raw);
+  };
+  auto query_int = [&req](const char *name, bool *present, int64_t *out) -> bool {
+    std::string v;
+    if (!query_value(req, name, v)) {
+      *present = false;
+      return true;
+    }
+    *present = true;
+    v = bamauth::trim_copy(v);
+    if (!v.empty() && v[0] == '+') v.erase(0, 1);
+    return parse_signed_int_str(v, out);
+  };
+  bool has_search = false, has_printer = false, has_user = false, has_status = false;
+  bool has_from = false, has_to = false, has_limit = false, has_offset = false, has_sort_by = false;
+  bool has_sort_dir = false;
+  const std::string search = query_decoded("search", &has_search);
+  int64_t printer_id = 0;
+  if (!query_int("printer_id", &has_printer, &printer_id)) return send_error_json(req, 422, "Invalid request");
+  const std::string created_by = query_decoded("created_by_username", &has_user);
+  const std::string st_filter = query_decoded("status", &has_status);
+  const std::string date_from = query_decoded("date_from", &has_from);
+  const std::string date_to = query_decoded("date_to", &has_to);
+  int64_t limit64 = 50, offset64 = 0;
+  if (!query_int("limit", &has_limit, &limit64) || !query_int("offset", &has_offset, &offset64)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  const std::string sort_by = query_decoded("sort_by", &has_sort_by);
+  const std::string sort_dir = query_decoded("sort_dir", &has_sort_dir);
+  if (limit64 < 1 || limit64 > 500 || offset64 < 0) return send_error_json(req, 422, "Invalid request");
+  const std::string sb = has_sort_by ? sort_by : "date";
+  const std::string sd = has_sort_dir ? sort_dir : "desc";
+  if (sd != "asc" && sd != "desc") return send_error_json(req, 422, "Invalid request");
+  const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+  int status = 500;
+  cJSON *resp = bam_print_log_list_json(has_search ? search.c_str() : nullptr, has_printer, printer_id,
+                                        has_user ? created_by.c_str() : nullptr,
+                                        has_status ? st_filter.c_str() : nullptr,
+                                        has_from ? date_from.c_str() : nullptr,
+                                        has_to ? date_to.c_str() : nullptr, static_cast<int>(limit64),
+                                        static_cast<int>(offset64), sb.c_str(), sd.c_str(), owner, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t print_log_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/print-log");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_print_log_patch_json(id, doc, access.read_all, access.user_id > 0 ? access.user_id : 0, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t print_log_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/print-log");
+  if (segs.empty()) {
+    static const char *const perms[] = {"archives:delete_all"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_print_log_clear_json(&status);
+    return send_api_result(req, resp, status, false);
+  }
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_print_log_delete_json(id, access.read_all, access.user_id > 0 ? access.user_id : 0, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   if (runtime == nullptr) return ESP_ERR_INVALID_ARG;
   s_runtime = runtime;
@@ -4710,7 +4818,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.server_port = BAM_HTTP_PORT;
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 192;  // 160+ routes incl. exact + wildcard aliases
+  cfg.max_uri_handlers = 224;  // 180+ routes incl. exact + wildcard aliases
   cfg.max_open_sockets = 10;  // HTTP + up to 8 realtime /api/v1/ws clients
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
@@ -4914,6 +5022,15 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/archives/purge/settings", HTTP_PUT, archives_purge_settings_put_handler);
   register_uri(s_httpd, "/api/v1/archives/purge/settings/", HTTP_PUT, archives_purge_settings_put_handler);
   register_uri(s_httpd, "/api/v1/archives/tags/*", HTTP_PUT, archives_tags_rename_handler);
+
+  // Phase 2c: print log (schema v18 print_log_entries).
+  register_uri(s_httpd, "/api/v1/print-log", HTTP_GET, print_log_get_handler);
+  register_uri(s_httpd, "/api/v1/print-log/", HTTP_GET, print_log_get_handler);
+  register_uri(s_httpd, "/api/v1/print-log/*", HTTP_GET, print_log_get_handler);
+  register_uri(s_httpd, "/api/v1/print-log", HTTP_DELETE, print_log_delete_handler);
+  register_uri(s_httpd, "/api/v1/print-log/", HTTP_DELETE, print_log_delete_handler);
+  register_uri(s_httpd, "/api/v1/print-log/*", HTTP_DELETE, print_log_delete_handler);
+  register_uri(s_httpd, "/api/v1/print-log/*", HTTP_PATCH, print_log_patch_handler);
 
   // Phase-1c admin API: API keys, users, groups (permission-gated).
   register_uri(s_httpd, "/api/v1/api-keys", HTTP_GET, api_keys_list_handler);

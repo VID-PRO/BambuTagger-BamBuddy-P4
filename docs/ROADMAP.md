@@ -282,6 +282,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: print log API** (`/api/v1/print-log*`): list with search/printer/user/status/
+      date filters, whitelisted sort + NULLs last, paging, deleted archive ids; PATCH
+      failure_reason/status/notes with vocab validation + archive latest-run mirror; single
+      delete, clear (running rows untouched), thumbnail serving with stale-path self-heal;
+      simulator + `tests/test_simulator_print_log.py`.
 - [x] **Phase 2c: print log table + archive runs** (`print_log_entries`, schema v18, 31
       tables; `GET /archives/{id}/runs`): full upstream entry column set, hidden `running`
       rows, newest-first ordering, archive-photo filtering, single-run estimate fallback;

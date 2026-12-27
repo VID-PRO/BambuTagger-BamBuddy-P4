@@ -14,7 +14,8 @@ routes. Schema **v10** adds `print_archives`
 `tests/test_simulator_archive_export.py`, `tests/test_simulator_archive_backfill_hashes.py`,
 `tests/test_simulator_archive_upload_bulk.py`,
 `tests/test_simulator_archive_compare.py`, `tests/test_simulator_archive_photos.py`,
-`tests/test_simulator_archive_timelapse.py` and `tests/test_simulator_archive_runs.py`.
+`tests/test_simulator_archive_timelapse.py`, `tests/test_simulator_archive_runs.py` and
+`tests/test_simulator_print_log.py` (print log endpoints are documented in `docs/PRINT_LOG.md`).
 
 ## Endpoints
 

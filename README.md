@@ -503,6 +503,11 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `GET /api/v1/archives/{id}/runs`): newest-first finished runs, hidden `running` rows,
   archive-photo filtering, single-run estimate fallback; simulator +
   `tests/test_simulator_archive_runs.py`
+- [x] Print log API (`GET/DELETE /api/v1/print-log`, `PATCH/DELETE /api/v1/print-log/{id}`,
+  `GET /api/v1/print-log/{id}/thumbnail`, schema v18 / 31 tables): filtering, whitelisted
+  sort with NULLs last, paging, classification edits + archive latest-run mirror,
+  clear/open-run protection, thumbnail self-heal, ownership/media-token/API-key gates;
+  simulator + `tests/test_simulator_print_log.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

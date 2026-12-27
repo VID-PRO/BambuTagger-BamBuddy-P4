@@ -97,6 +97,18 @@ cJSON *bam_archives_delete_timelapse_json(int64_t archive_id, int *status);
 // archive.photos; a single run inherits archive print_time_seconds /
 // filament_used_grams as estimate_* (no per-plate estimate table on the P4).
 cJSON *bam_archives_runs_json(int64_t archive_id, int *status);
+// /api/v1/print-log: list/filter/sort/paginate PrintLogEntry rows (running
+// hidden), PATCH classification edits (+ latest-run mirror to archive), DELETE
+// single/clear (open runs untouched), thumbnail bytes with stale-path self-heal.
+cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,
+                               const char *created_by_username, const char *status_filter, const char *date_from,
+                               const char *date_to, int limit, int offset, const char *sort_by,
+                               const char *sort_dir, int64_t owner_user_id, int *status);
+cJSON *bam_print_log_patch_json(int64_t entry_id, const cJSON *body, bool can_modify_all, int64_t user_id,
+                                int *status);
+cJSON *bam_print_log_delete_json(int64_t entry_id, bool can_modify_all, int64_t user_id, int *status);
+cJSON *bam_print_log_clear_json(int *status);
+bool bam_print_log_thumbnail(int64_t entry_id, bool read_all, int64_t user_id, std::string *bytes, int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

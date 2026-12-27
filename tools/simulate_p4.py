@@ -8077,6 +8077,250 @@ def archive_timelapse_delete(archive_id: int) -> tuple[int, object]:
     return 200, {"status": "deleted"}
 
 
+_PRINT_LOG_FAILURE_REASONS = frozenset({
+    "", "adhesionFailure", "spaghettiDetached", "layerShift", "cloggedNozzle", "filamentRunout",
+    "warping", "stringing", "underExtrusion", "powerFailure", "userCancelled",
+    "noStatusUpdate", "killSwitch", "other",
+})
+_PRINT_LOG_STATUSES = frozenset({"completed", "failed", "stopped", "cancelled", "skipped"})
+_PRINT_LOG_SORT_COLUMNS = {
+    "date": "COALESCE(started_at, created_at)", "print_name": "print_name",
+    "printer": "printer_name", "user": "created_by_username", "status": "status",
+    "duration": "duration_seconds", "completed_at": "completed_at", "filament": "filament_type",
+    "filament_used": "filament_used_grams", "cost": "cost", "energy": "energy_kwh",
+    "energy_cost": "energy_cost", "wear_cost": "wear_cost",
+}
+_PRINT_LOG_ROW_COLUMNS = (
+    "id, archive_id, queue_item_id, print_name, plate_id, printer_name, printer_id, status, started_at, "
+    "completed_at, duration_seconds, filament_type, filament_color, filament_used_grams, cost, energy_kwh, "
+    "energy_cost, wear_cost, failure_reason, user_verdict, user_verdict_source, confirm_requested, "
+    "duration_unmeasured, quantity, notes, photos, timelapse_path, thumbnail_path, created_by_id, "
+    "created_by_username, created_at"
+)
+
+
+def print_log_entry_json(row: sqlite3.Row) -> dict:
+    photos: list[str] | None = None
+    if row["photos"] is not None:
+        try:
+            parsed = json.loads(row["photos"])
+            if isinstance(parsed, list):
+                photos = [str(p) for p in parsed]
+        except (json.JSONDecodeError, TypeError):
+            photos = None
+    return {
+        "id": int(row["id"]),
+        "archive_id": int(row["archive_id"]) if row["archive_id"] is not None else None,
+        "queue_item_id": int(row["queue_item_id"]) if row["queue_item_id"] is not None else None,
+        "print_name": row["print_name"],
+        "plate_id": int(row["plate_id"]) if row["plate_id"] is not None else None,
+        "printer_name": row["printer_name"],
+        "printer_id": int(row["printer_id"]) if row["printer_id"] is not None else None,
+        "status": row["status"],
+        "started_at": _iso(row["started_at"]),
+        "completed_at": _iso(row["completed_at"]),
+        "duration_seconds": int(row["duration_seconds"]) if row["duration_seconds"] is not None else None,
+        "filament_type": row["filament_type"],
+        "filament_color": row["filament_color"],
+        "filament_used_grams": (float(row["filament_used_grams"])
+                                if row["filament_used_grams"] is not None else None),
+        "cost": float(row["cost"]) if row["cost"] is not None else None,
+        "energy_kwh": float(row["energy_kwh"]) if row["energy_kwh"] is not None else None,
+        "energy_cost": float(row["energy_cost"]) if row["energy_cost"] is not None else None,
+        "wear_cost": float(row["wear_cost"]) if row["wear_cost"] is not None else None,
+        "failure_reason": row["failure_reason"],
+        "user_verdict": row["user_verdict"],
+        "user_verdict_source": row["user_verdict_source"],
+        "confirm_requested": bool(row["confirm_requested"]) if row["confirm_requested"] is not None else None,
+        "duration_unmeasured": (bool(row["duration_unmeasured"])
+                                if row["duration_unmeasured"] is not None else None),
+        "quantity": int(row["quantity"]) if row["quantity"] is not None else None,
+        "notes": row["notes"],
+        "photos": photos,
+        "timelapse_path": row["timelapse_path"],
+        "thumbnail_path": row["thumbnail_path"],
+        "created_by_id": int(row["created_by_id"]) if row["created_by_id"] is not None else None,
+        "created_by_username": row["created_by_username"],
+        "created_at": _iso(row["created_at"]),
+    }
+
+
+def _print_log_mirror_latest(con: sqlite3.Connection, archive_id: int) -> None:
+    archive = con.execute("SELECT * FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+    if archive is None:
+        return
+    if con.execute("SELECT 1 FROM print_log_entries WHERE archive_id = ? AND status = 'running' LIMIT 1",
+                   (archive_id,)).fetchone() is not None:
+        return
+    latest = con.execute(
+        f"SELECT {_PRINT_LOG_ROW_COLUMNS} FROM print_log_entries WHERE archive_id = ? AND status != 'running' "
+        "ORDER BY started_at DESC, id DESC LIMIT 1", (archive_id,)).fetchone()
+    if latest is None:
+        return
+    updates = {name: latest[name] for name in ("status", "started_at", "completed_at", "failure_reason")}
+    printer_id = latest["printer_id"]
+    if printer_id is not None and printer_id != archive["printer_id"]:
+        if con.execute("SELECT 1 FROM printers WHERE id = ?", (printer_id,)).fetchone() is not None:
+            updates["printer_id"] = printer_id
+    owns_verdict = latest["user_verdict"] is not None or latest["confirm_requested"] is not None
+    if owns_verdict and (latest["user_verdict"] != archive["user_verdict"]
+                         or latest["user_verdict_source"] is not None):
+        updates["user_verdict"] = latest["user_verdict"]
+        updates["user_verdict_source"] = latest["user_verdict_source"]
+    assignments = ", ".join(f"{k} = ?" for k in updates)
+    con.execute(f"UPDATE print_archives SET {assignments} WHERE id = ?", (*updates.values(), archive_id))
+
+
+def print_log_list(search: str | None, has_printer: bool, printer_id: int | None,
+                   created_by_username: str | None, status_filter: str | None,
+                   date_from: datetime.datetime | None, date_to: datetime.datetime | None,
+                   limit: int, offset: int, sort_by: str, sort_dir: str,
+                   owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if sort_by not in _PRINT_LOG_SORT_COLUMNS:
+        return 400, {"detail": f"Cannot sort by {sort_by!r}"}
+    where = ["status != 'running'"]
+    args: list[object] = []
+    if owner_user_id is not None:
+        where.append("created_by_id = ?")
+        args.append(owner_user_id)
+    if has_printer:
+        where.append("printer_id = ?")
+        args.append(printer_id)
+    if created_by_username:
+        where.append("created_by_username = ?")
+        args.append(created_by_username)
+    if status_filter:
+        where.append("status = ?")
+        args.append(status_filter)
+    if search:
+        where.append("(LOWER(COALESCE(print_name, '')) LIKE LOWER(?) OR "
+                     "LOWER(COALESCE(notes, '')) LIKE LOWER(?))")
+        args.extend([f"%{search}%", f"%{search}%"])
+    if date_from is not None:
+        where.append("created_at >= ?")
+        args.append(date_from.strftime("%Y-%m-%d %H:%M:%S"))
+    if date_to is not None:
+        where.append("created_at <= ?")
+        args.append(date_to.strftime("%Y-%m-%d %H:%M:%S"))
+    clause = " AND ".join(where)
+    column = _PRINT_LOG_SORT_COLUMNS[sort_by]
+    order = f"({column} IS NULL) ASC, {column} {sort_dir.upper()}, id DESC"
+    con = db_connect()
+    try:
+        total = int(con.execute(f"SELECT COUNT(*) FROM print_log_entries WHERE {clause}", args).fetchone()[0])
+        rows = con.execute(
+            f"SELECT {_PRINT_LOG_ROW_COLUMNS} FROM print_log_entries WHERE {clause} "
+            f"ORDER BY {order} LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
+        archive_ids = sorted({int(r["archive_id"]) for r in rows if r["archive_id"] is not None})
+        deleted: list[int] = []
+        if archive_ids:
+            marks = ",".join("?" for _ in archive_ids)
+            deleted = sorted(int(r["id"]) for r in con.execute(
+                f"SELECT id FROM print_archives WHERE id IN ({marks}) AND deleted_at IS NOT NULL",
+                archive_ids).fetchall())
+        items = [print_log_entry_json(r) for r in rows]
+    finally:
+        con.close()
+    return 200, {"items": items, "total": total, "deleted_archive_ids": deleted}
+
+
+def print_log_patch(entry_id: int, payload: dict, can_modify_all: bool,
+                    user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute(f"SELECT {_PRINT_LOG_ROW_COLUMNS} FROM print_log_entries "
+                          "WHERE id = ? AND status != 'running'", (entry_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Print log entry not found"}
+        if not can_modify_all and (row["created_by_id"] is None or row["created_by_id"] != user_id):
+            return 403, {"detail": "You can only update your own print log entries"}
+        updates: dict[str, object] = {}
+        if "failure_reason" in payload:
+            value = payload["failure_reason"]
+            reason = value or ""
+            if reason not in _PRINT_LOG_FAILURE_REASONS:
+                return 400, {"detail": f"Unknown failure_reason: {reason!r}"}
+            updates["failure_reason"] = reason or None
+        if "status" in payload and payload["status"] is not None:
+            value = payload["status"]
+            if value not in _PRINT_LOG_STATUSES:
+                return 400, {"detail": f"Unknown status: {value!r}"}
+            updates["status"] = value
+        if "notes" in payload:
+            value = payload["notes"]
+            updates["notes"] = (value or "").strip() or None
+        if updates:
+            assignments = ", ".join(f"{k} = ?" for k in updates)
+            con.execute(f"UPDATE print_log_entries SET {assignments} WHERE id = ?",
+                        (*updates.values(), entry_id))
+        if row["archive_id"] is not None:
+            _print_log_mirror_latest(con, int(row["archive_id"]))
+        con.commit()
+        updated = con.execute(f"SELECT {_PRINT_LOG_ROW_COLUMNS} FROM print_log_entries WHERE id = ?",
+                              (entry_id,)).fetchone()
+    finally:
+        con.close()
+    return 200, print_log_entry_json(updated)
+
+
+def print_log_delete(entry_id: int, can_modify_all: bool, user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT created_by_id FROM print_log_entries WHERE id = ? AND status != 'running'",
+                          (entry_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Print log entry not found"}
+        if not can_modify_all and (row["created_by_id"] is None or row["created_by_id"] != user_id):
+            return 403, {"detail": "You can only delete your own print log entries"}
+        con.execute("DELETE FROM print_log_entries WHERE id = ?", (entry_id,))
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"status": "deleted", "id": entry_id}
+
+
+def print_log_clear() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        cur = con.execute("DELETE FROM print_log_entries WHERE status != 'running'")
+        deleted = int(cur.rowcount)
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"deleted": deleted}
+
+
+def print_log_thumbnail(entry_id: int, read_all: bool, user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT thumbnail_path, created_by_id FROM print_log_entries "
+                          "WHERE id = ? AND status != 'running'", (entry_id,)).fetchone()
+        if row is None or not row["thumbnail_path"]:
+            return 404, {"detail": "Thumbnail not found"}
+        if not read_all and (user_id is None or row["created_by_id"] != user_id):
+            return 404, {"detail": "Thumbnail not found"}
+        path = SIM_DATA / row["thumbnail_path"]
+        try:
+            data = path.read_bytes()
+        except OSError:
+            con.execute("UPDATE print_log_entries SET thumbnail_path = NULL WHERE id = ?", (entry_id,))
+            con.commit()
+            return 404, {"detail": "Thumbnail file not found"}
+    finally:
+        con.close()
+    return 200, {"bytes": data, "content_type": "image/png"}
+
+
 def archives_runs(archive_id: int) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -16114,6 +16358,172 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def _print_log_request(self, path: str, method: str, query: str = "") -> bool:
+        if not (path == "/api/v1/print-log" or path.startswith("/api/v1/print-log/")):
+            return False
+        segs = [s for s in path.split("/") if s][3:] if path.startswith("/api/v1/print-log/") else []
+        params: dict[str, str] = {}
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key:
+                params[unquote(key)] = unquote(value)
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def ownership(all_perm: str, own_perm: str):
+            first = self._authorize((all_perm,))
+            if first["allowed"]:
+                return first["caller"], True
+            if first["status"] != 403:
+                gate_failure(first)
+                return None
+            second = self._authorize((own_perm,))
+            if second["allowed"]:
+                return second["caller"], False
+            if second["status"] != 403:
+                gate_failure(second)
+                return None
+            self._error(403, f"Missing permission: {own_perm} or {all_perm}")
+            return None
+
+        def jwt_user_id(caller: dict) -> int | None:
+            if caller.get("has_user") and caller.get("via_jwt") and caller.get("user_id", 0) > 0:
+                return int(caller["user_id"])
+            return None
+
+        def media_access():
+            con = db_connect()
+            try:
+                auth_on = _is_auth_enabled(con)
+            finally:
+                con.close()
+            if not auth_on:
+                return {"has_user": False, "via_jwt": False, "user_id": 0}, True
+            token = params.get("token", "")
+            if token:
+                username = verify_media_token(token)
+                if not username:
+                    self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                    return None
+                con = db_connect()
+                try:
+                    user = _load_user(con, "username", username)
+                finally:
+                    con.close()
+                if user is None or not user["is_active"]:
+                    self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                    return None
+                if _has_permission(user, "archives:read_all"):
+                    return {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                if _has_permission(user, "archives:read_own"):
+                    return {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                self._error(403, "Missing permission: archives:read_own or archives:read_all")
+                return None
+            return ownership("archives:read_all", "archives:read_own")
+
+        if method == "GET":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "thumbnail":
+                entry_id = int(segs[0])
+                access = media_access()
+                if access is None:
+                    return True
+                caller, read_all = access
+                status, res = print_log_thumbnail(entry_id, read_all, jwt_user_id(caller))
+                if status != 200:
+                    self._result(status, res)
+                    return True
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(res["bytes"])))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(res["bytes"])
+                return True
+            if not segs:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                try:
+                    has_printer = "printer_id" in params
+                    printer_id = int(params["printer_id"]) if has_printer else None
+                    limit = int(params.get("limit", "50"))
+                    offset = int(params.get("offset", "0"))
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                if limit < 1 or limit > 500 or offset < 0:
+                    self._error(422, "Invalid request")
+                    return True
+                sort_by = params.get("sort_by", "date")
+                sort_dir = params.get("sort_dir", "desc")
+                if sort_dir not in ("asc", "desc"):
+                    self._error(422, "Invalid request")
+                    return True
+                date_from = None
+                date_to = None
+                if "date_from" in params:
+                    date_from, _ = _export_parse_datetime(params["date_from"])
+                    if date_from is None:
+                        self._error(422, "Invalid request")
+                        return True
+                if "date_to" in params:
+                    date_to, _ = _export_parse_datetime(params["date_to"])
+                    if date_to is None:
+                        self._error(422, "Invalid request")
+                        return True
+                owner = None if read_all else (jwt_user_id(caller) or -1)
+                self._result(*print_log_list(
+                    params.get("search"), has_printer, printer_id, params.get("created_by_username"),
+                    params.get("status"), date_from, date_to, limit, offset, sort_by, sort_dir, owner))
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "PATCH":
+            if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
+                entry_id = int(segs[0])
+                access = ownership("archives:update_all", "archives:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                if not isinstance(payload, dict):
+                    self._error(422, "Invalid request")
+                    return True
+                for key in ("failure_reason", "status", "notes"):
+                    if key in payload and payload[key] is not None and not isinstance(payload[key], str):
+                        self._error(422, "Invalid request")
+                        return True
+                self._result(*print_log_patch(entry_id, payload, read_all, jwt_user_id(caller)))
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "DELETE":
+            if not segs:
+                res = self._authorize(("archives:delete_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*print_log_clear())
+                return True
+            if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
+                entry_id = int(segs[0])
+                access = ownership("archives:delete_all", "archives:delete_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                self._result(*print_log_delete(entry_id, read_all, jwt_user_id(caller)))
+                return True
+            self._error(404, "Not Found")
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path == "/api/v1/ws":
@@ -16140,6 +16550,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._queue_request(path, "GET", urlparse(self.path).query):
             return
         if self._archives_request(path, "GET", urlparse(self.path).query):
+            return
+        if self._print_log_request(path, "GET", urlparse(self.path).query):
             return
         if self._maintenance_request(path, "GET", urlparse(self.path).query):
             return
@@ -16202,6 +16614,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._archives_request(path, method, urlparse(self.path).query):
             return
+        if self._print_log_request(path, method, urlparse(self.path).query):
+            return
         if self._maintenance_request(path, method, urlparse(self.path).query):
             return
         if self._domain_request(path, method, urlparse(self.path).query):
@@ -16229,6 +16643,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._queue_request(parsed.path, "DELETE", parsed.query):
             return
         if self._archives_request(parsed.path, "DELETE", parsed.query):
+            return
+        if self._print_log_request(parsed.path, "DELETE", parsed.query):
             return
         if self._maintenance_request(parsed.path, "DELETE", parsed.query):
             return
