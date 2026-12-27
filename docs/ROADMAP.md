@@ -282,6 +282,9 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive hash backfill** (`POST /archives/backfill-hashes`): SHA-256 for
+      NULL `content_hash` rows with per-id File not found errors, idempotence, soft-deleted
+      inclusion; simulator + `tests/test_simulator_archive_backfill_hashes.py`.
 - [x] **Phase 2c: archive CSV export** (`GET /archives/export`): validated CSV field
       whitelist/labels/defaults, formulas safely quoted, search/printer/project/status/date
       filters, one row per active archive (no print-log runs), xlsx missing-openpyxl error;

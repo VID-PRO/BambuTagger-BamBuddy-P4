@@ -6042,6 +6042,37 @@ def archives_search(q: str, has_printer: bool, printer_id: int | None, has_proje
         con.close()
 
 
+def archives_backfill_hashes() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute("SELECT id, file_path FROM print_archives WHERE content_hash IS NULL "
+                           "ORDER BY id").fetchall()
+        updated = 0
+        errors: list[dict] = []
+        for row in rows:
+            rel = row["file_path"]
+            if not rel:
+                errors.append({"id": int(row["id"]), "error": "File not found"})
+                continue
+            try:
+                data = (SIM_DATA / rel).read_bytes()
+            except OSError:
+                errors.append({"id": int(row["id"]), "error": "File not found"})
+                continue
+            try:
+                digest = hashlib.sha256(data).hexdigest()
+                con.execute("UPDATE print_archives SET content_hash = ? WHERE id = ?", (digest, row["id"]))
+                updated += 1
+            except Exception:
+                errors.append({"id": int(row["id"]), "error": "Failed to compute hash"})
+        con.commit()
+        return 200, {"updated": updated, "errors": errors}
+    finally:
+        con.close()
+
+
 def archives_rebuild_search_index() -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -13483,6 +13514,13 @@ class Handler(BaseHTTPRequestHandler):
                 ws_broadcast_archive_updated(ws_pid)
             return True
         if method == "POST":
+            if segs == ["backfill-hashes"]:
+                res = self._authorize(("archives:update_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*archives_backfill_hashes())
+                return True
             if segs == ["search", "rebuild-index"]:
                 res = self._authorize(("archives:update_all",))
                 if not res["allowed"]:

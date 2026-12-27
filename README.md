@@ -479,6 +479,9 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   formula-safe CSV cells, search/printer/project/status/date filters, ownership + API-key
   gates, xlsx missing-openpyxl error; simulator +
   `tests/test_simulator_archive_export.py`
+- [x] Archive hash backfill (`POST /api/v1/archives/backfill-hashes`): SHA-256 for rows with
+  NULL content_hash, per-id missing-file errors, idempotent; simulator +
+  `tests/test_simulator_archive_backfill_hashes.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

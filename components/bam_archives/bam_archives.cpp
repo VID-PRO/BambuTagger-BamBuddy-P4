@@ -538,6 +538,93 @@ cJSON *bam_archives_rebuild_search_index_json(int *status) {
   return o;
 }
 
+cJSON *bam_archives_backfill_hashes_json(int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *errors = cJSON_CreateArray();
+  if (errors == nullptr) return nullptr;
+  int updated = 0;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
+      cJSON_Delete(errors);
+      return status_error(503, kStorageNotReadyDetail, status);
+    }
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT id, file_path FROM print_archives WHERE content_hash IS NULL ORDER BY id;", -1,
+                           &st, nullptr) != SQLITE_OK) {
+      cJSON_Delete(errors);
+      return status_error(500, "Failed to backfill content hashes", status);
+    }
+    struct Row {
+      int64_t id;
+      std::string file_path;
+    };
+    std::vector<Row> rows;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      Row r;
+      r.id = sqlite3_column_int64(st, 0);
+      const unsigned char *fp = sqlite3_column_text(st, 1);
+      r.file_path = fp != nullptr
+                        ? std::string(reinterpret_cast<const char *>(fp), static_cast<size_t>(sqlite3_column_bytes(st, 1)))
+                        : std::string();
+      rows.push_back(std::move(r));
+    }
+    sqlite3_finalize(st);
+    sqlite3_stmt *upd = nullptr;
+    const bool upd_ok = sqlite3_prepare_v2(db, "UPDATE print_archives SET content_hash = ?1 WHERE id = ?2;", -1, &upd,
+                                           nullptr) == SQLITE_OK;
+    for (const auto &r : rows) {
+      cJSON *err_obj = cJSON_CreateObject();
+      auto add_error = [&](const char *detail) {
+        if (err_obj == nullptr) err_obj = cJSON_CreateObject();
+        if (err_obj == nullptr) return;
+        cJSON_AddNumberToObject(err_obj, "id", static_cast<double>(r.id));
+        cJSON_AddStringToObject(err_obj, "error", detail);
+        cJSON_AddItemToArray(errors, err_obj);
+        err_obj = nullptr;
+      };
+      std::string raw;
+      if (r.file_path.empty() || !read_file(full_path(r.file_path), &raw)) {
+        add_error("File not found");
+        if (err_obj != nullptr) cJSON_Delete(err_obj);
+        continue;
+      }
+      if (!upd_ok) {
+        add_error("Failed to compute hash");
+        if (err_obj != nullptr) cJSON_Delete(err_obj);
+        continue;
+      }
+      unsigned char hash[32] = {};
+      mbedtls_sha256(reinterpret_cast<const unsigned char *>(raw.data()), raw.size(), hash, 0);
+      std::string hex;
+      append_hex(hex, hash, sizeof(hash));
+      sqlite3_reset(upd);
+      sqlite3_clear_bindings(upd);
+      sqlite3_bind_text(upd, 1, hex.c_str(), static_cast<int>(hex.size()), SQLITE_TRANSIENT);
+      sqlite3_bind_int64(upd, 2, r.id);
+      if (sqlite3_step(upd) != SQLITE_DONE) {
+        add_error("Failed to compute hash");
+        if (err_obj != nullptr) cJSON_Delete(err_obj);
+        continue;
+      }
+      updated++;
+      if (err_obj != nullptr) cJSON_Delete(err_obj);
+    }
+    if (upd != nullptr) sqlite3_finalize(upd);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) {
+    cJSON_Delete(errors);
+    return nullptr;
+  }
+  cJSON_AddNumberToObject(o, "updated", updated);
+  cJSON_AddItemToObject(o, "errors", errors);
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
 namespace {
 
 int64_t export_days_from_civil(int y, unsigned m, unsigned d) {

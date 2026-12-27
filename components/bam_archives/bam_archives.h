@@ -28,6 +28,10 @@ cJSON *bam_archives_search_json(const char *q, bool has_printer_filter, int64_t 
 // POST /archives/search/rebuild-index: no FTS table exists, returns the upstream
 // message with the print_archives row count.
 cJSON *bam_archives_rebuild_search_index_json(int *status);
+// POST /archives/backfill-hashes: computes SHA-256 for rows with content_hash
+// IS NULL (all rows, soft-deleted included) and stores it; returns
+// {"updated": N, "errors": [{"id", "error": "File not found"|"Failed to compute hash"}]}.
+cJSON *bam_archives_backfill_hashes_json(int *status);
 // GET/PATCH /archives/{id}/project-page and GET /archives/{id}/project-image/{path}:
 // reads the stored 3MF, parses 3D/3dmodel.model metadata / Auxiliaries images,
 // and (PATCH) rewrites the 3MF ZIP with escaped metadata replacements.
