@@ -87,6 +87,14 @@ cJSON *bam_queue_history_json(bool has_printer_filter, int64_t printer_id, const
 // {"cleared": N, "kept": 0}.
 cJSON *bam_queue_history_clear_json(bool has_printer_filter, int64_t printer_id, const char *status_filter,
                                     const char *location, const char *label, int64_t owner_user_id, int *status);
+// GET /queue/todo: grouped pending-job to-do entries. Without live printer/
+// scheduler/filament state the P4 emits start_staged, restore_file (trashed
+// library file) and static plate_changer_empty entries; live-only kinds are
+// omitted. owner_user_id 0 = all pending rows, > 0 = created_by filter, < 0 =
+// none. can_start follows manual start + auth/update_all or
+// update_own+start_unreviewed + own/ownerless ownership.
+cJSON *bam_queue_todo_json(int64_t owner_user_id, bool auth_enabled, bool can_update_all, bool can_update_own,
+                           bool can_start_unreviewed, int64_t actor_user_id, int *status);
 
 #ifdef __cplusplus
 }

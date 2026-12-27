@@ -11986,6 +11986,225 @@ def queue_history_clear(has_printer: bool, printer_id: int | None, status: str |
     return 200, {"cleared": cleared, "kept": 0}
 
 
+_TODO_KIND_ORDER = (
+    "plate_clear", "plate_changer_empty", "no_sd_card", "sensor_interlock",
+    "power_on_failed", "last_print_failed", "restore_file", "load_filament", "start_staged",
+)
+
+
+def _todo_model_key(raw: object) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return _queue_normalize_model(raw).lower() or None
+
+
+def _todo_library_display(metadata_raw: object, filename: object) -> str | None:
+    if metadata_raw:
+        try:
+            parsed = json.loads(str(metadata_raw))
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            pn = parsed.get("print_name")
+            if isinstance(pn, str) and pn:
+                return pn
+    if isinstance(filename, str) and filename:
+        return filename
+    return None
+
+
+def queue_todo(owner_user_id: int | None, auth_enabled: bool, can_update_all: bool,
+               can_update_own: bool, can_start_unreviewed: bool, actor_user_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        sql = (
+            "SELECT q.id, q.printer_id, q.target_model, q.target_location, q.manual_start, "
+            "q.created_by_id, q.archive_id, q.library_file_id, q.scheduled_time, "
+            "a.id AS a_id, a.print_name AS a_print_name, a.filename AS a_filename, "
+            "a.deleted_at AS a_deleted_at, lf.id AS lf_id, lf.filename AS lf_filename, "
+            "lf.file_metadata AS lf_metadata, lf.deleted_at AS lf_deleted_at "
+            "FROM print_queue q LEFT JOIN print_archives a ON a.id = q.archive_id "
+            "LEFT JOIN library_files lf ON lf.id = q.library_file_id "
+            "WHERE q.status = 'pending'")
+        args: list = []
+        if owner_user_id is not None:
+            sql += " AND q.created_by_id = ?"
+            args.append(owner_user_id)
+        sql += " ORDER BY q.position, q.id"
+        rows = con.execute(sql, args).fetchall()
+        printers = con.execute(
+            "SELECT id, name, model, location, is_active, plate_capacity, plates_remaining "
+            "FROM printers ORDER BY id").fetchall()
+    finally:
+        con.close()
+    printer_names = {int(r["id"]): (r["name"] or "") for r in printers}
+    printer_models = {int(r["id"]): (r["model"] or None) for r in printers}
+    plate_changer_empty = {}
+    for r in printers:
+        cap = r["plate_capacity"]
+        remaining = r["plates_remaining"]
+        if cap is not None and (remaining is None or int(remaining) <= 0):
+            plate_changer_empty[int(r["id"])] = int(cap)
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def scheduled_later(raw: object) -> bool:
+        if raw is None or raw == "":
+            return False
+        text = str(raw).strip()
+        try:
+            parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        return parsed > now
+
+    def display_name(row: sqlite3.Row) -> str:
+        if row["a_id"] is not None and row["a_deleted_at"] is None:
+            name = row["a_print_name"] if row["a_print_name"] else row["a_filename"]
+            if name:
+                return str(name)
+        if row["lf_id"] is not None:
+            lib_name = _todo_library_display(row["lf_metadata"], row["lf_filename"])
+            if lib_name:
+                return lib_name
+        file_id = row["archive_id"] if row["archive_id"] is not None else row["library_file_id"]
+        return f"File #{file_id}" if file_id is not None else f"#{row['id']}"
+
+    def can_start_for(created_by_id: object) -> bool:
+        if not auth_enabled:
+            return True
+        if can_update_all:
+            return True
+        if not (can_update_own and can_start_unreviewed):
+            return False
+        return created_by_id is None or (actor_user_id > 0 and int(created_by_id) == actor_user_id)
+
+    jobs: list[dict] = []
+    for row in rows:
+        if scheduled_later(row["scheduled_time"]):
+            continue
+        pinned = int(row["printer_id"]) if row["printer_id"] is not None else None
+        target_model = row["target_model"]
+        if pinned is not None:
+            if pinned not in printer_names:
+                continue
+            printer_ids = frozenset({pinned})
+            model_key = None
+            model_label = None
+        else:
+            model_key = _todo_model_key(target_model)
+            model_label = target_model if isinstance(target_model, str) and target_model else None
+            ids = set()
+            if model_key is not None:
+                for pr in printers:
+                    if not pr["is_active"]:
+                        continue
+                    if _todo_model_key(pr["model"]) != model_key:
+                        continue
+                    if row["target_location"] and pr["location"] != row["target_location"]:
+                        continue
+                    ids.add(int(pr["id"]))
+            printer_ids = frozenset(ids)
+        trashed = None
+        if row["lf_id"] is not None and row["lf_deleted_at"] is not None:
+            trashed = row["lf_filename"] or ""
+        manual_start = bool(row["manual_start"])
+        jobs.append({
+            "id": int(row["id"]),
+            "name": display_name(row),
+            "printer_ids": printer_ids,
+            "pinned_id": pinned,
+            "model_key": model_key,
+            "model_label": model_label,
+            "manual_start": manual_start,
+            "can_start": manual_start and can_start_for(row["created_by_id"]),
+            "trashed_file": trashed,
+        })
+    index_of = {job["id"]: i for i, job in enumerate(jobs)}
+    groups: dict[tuple, dict] = {}
+
+    def group_for(printer_id: int | None, model_key: str | None, model_label: str | None, index: int) -> dict:
+        key = ("p", printer_id) if printer_id is not None else ("m", model_key)
+        group = groups.get(key)
+        if group is None:
+            group = groups[key] = {
+                "printer_id": printer_id,
+                "printer_name": printer_names.get(printer_id, "") if printer_id is not None else (model_label or ""),
+                "target_model": None if printer_id is not None else model_label,
+                "printer_model": printer_models.get(printer_id) if printer_id is not None else model_label,
+                "_first": index,
+                "entries": {},
+            }
+        else:
+            group["_first"] = min(group["_first"], index)
+        return group
+
+    def add_entry(group: dict, kind: str, subkey: object, job: dict, detail: str | None = None) -> None:
+        key = (kind, subkey)
+        entry = group["entries"].get(key)
+        if entry is None:
+            entry = group["entries"][key] = {
+                "kind": kind, "jobs": [], "detail": detail, "printers": [], "plate_capacity": None,
+            }
+        if all(j["id"] != job["id"] for j in entry["jobs"]):
+            entry["jobs"].append({
+                "id": job["id"],
+                "name": job["name"],
+                "can_start": kind == "start_staged" and job["can_start"],
+            })
+
+    for pid, capacity in plate_changer_empty.items():
+        waiting = [job for job in jobs if pid in job["printer_ids"] and job["trashed_file"] is None]
+        if not waiting:
+            continue
+        group = group_for(pid, None, None, index_of[waiting[0]["id"]])
+        for job in waiting:
+            add_entry(group, "plate_changer_empty", (), job)
+        group["entries"][("plate_changer_empty", ())]["plate_capacity"] = capacity
+
+    for job in jobs:
+        index = index_of[job["id"]]
+        if job["trashed_file"] is not None:
+            if job["pinned_id"] is None or job["pinned_id"] in printer_names:
+                group = group_for(job["pinned_id"], job["model_key"], job["model_label"], index)
+                add_entry(group, "restore_file", job["trashed_file"], job, detail=job["trashed_file"])
+            continue
+        if job["manual_start"]:
+            group = group_for(job["pinned_id"], job["model_key"], job["model_label"], index)
+            add_entry(group, "start_staged", (), job)
+
+    out_groups = []
+    count = 0
+    for group in sorted(groups.values(), key=lambda g: g["_first"]):
+        entries = []
+        for kind in _TODO_KIND_ORDER:
+            for (k, _sub), entry in group["entries"].items():
+                if k != kind:
+                    continue
+                entries.append({
+                    "kind": entry["kind"],
+                    "jobs": entry["jobs"],
+                    "detail": entry["detail"],
+                    "printers": entry["printers"],
+                    "plate_capacity": entry["plate_capacity"],
+                    "filaments": [],
+                })
+        if not entries:
+            continue
+        count += len(entries)
+        out_groups.append({
+            "printer_id": group["printer_id"],
+            "printer_name": group["printer_name"],
+            "target_model": group["target_model"],
+            "printer_model": group["printer_model"],
+            "entries": entries,
+        })
+    return 200, {"count": count, "groups": out_groups}
+
+
 def queue_create(payload: object, actor: dict) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -17399,6 +17618,18 @@ class Handler(BaseHTTPRequestHandler):
             return uid if uid > 0 else -1
 
         if method == "GET":
+            if segs == ["todo"]:
+                access = ownership("queue:read_all", "queue:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                actor = build_actor(caller)
+                uid = _queue_actor_user(actor)
+                owner = None if read_all else (uid if uid > 0 else -1)
+                self._result(*queue_todo(owner, bool(caller.get("auth_enabled")),
+                                         caller_can("queue:update_all"), caller_can("queue:update_own"),
+                                         caller_can("queue:start_unreviewed"), uid))
+                return True
             if segs == ["history"]:
                 access = ownership("queue:read_all", "queue:read_own")
                 if access is None:

@@ -3976,6 +3976,34 @@ bool parse_queue_history_filters(httpd_req_t *req, bool *has_printer, int64_t *p
   return true;
 }
 
+bool queue_permission_allowed(httpd_req_t *req, const char *perm) {
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  bam_auth_caller_t caller = {};
+  int status = 500;
+  bool www = false;
+  char detail[256] = "";
+  const char *const perms[] = {perm};
+  return bam_auth_authorize(authorization.c_str(), api_key.c_str(), perms, 1, false, false, &caller, &status, &www,
+                            detail, sizeof(detail));
+}
+
+esp_err_t queue_todo_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  if (!(segs.size() == 1 && segs[0] == "todo")) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:read_all", "queue:read_own", &access, &send_err)) return send_err;
+  const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+  const bool can_update_all = queue_permission_allowed(req, "queue:update_all");
+  const bool can_update_own = queue_permission_allowed(req, "queue:update_own");
+  const bool can_start_unreviewed = queue_permission_allowed(req, "queue:start_unreviewed");
+  int status = 500;
+  cJSON *resp = bam_queue_todo_json(owner, access.auth_enabled, can_update_all, can_update_own,
+                                    can_start_unreviewed, access.user_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t queue_history_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
   if (!(segs.size() == 1 && segs[0] == "history")) return send_error_json(req, 404, "Not Found");
@@ -5483,6 +5511,8 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/queue/duplicate", HTTP_POST, queue_duplicate_handler);
   register_uri(s_httpd, "/api/v1/queue/history", HTTP_GET, queue_history_get_handler);
   register_uri(s_httpd, "/api/v1/queue/history/", HTTP_GET, queue_history_get_handler);
+  register_uri(s_httpd, "/api/v1/queue/todo", HTTP_GET, queue_todo_handler);
+  register_uri(s_httpd, "/api/v1/queue/todo/", HTTP_GET, queue_todo_handler);
   register_uri(s_httpd, "/api/v1/queue/history/clear", HTTP_POST, queue_history_clear_handler);
   register_uri(s_httpd, "/api/v1/queue/history/clear/", HTTP_POST, queue_history_clear_handler);
   register_uri(s_httpd, "/api/v1/queue/*", HTTP_GET, queue_get_handler);

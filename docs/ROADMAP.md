@@ -224,6 +224,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: queue todo** (`GET /queue/todo`, `docs/QUEUE.md`): grouped
+      start_staged/restore_file/plate_changer_empty entries, archive/library/id names,
+      static printer/model/location matching, scheduled/printing exclusion and
+      permission/API-key dependent can_start (live-state kinds omitted); simulator +
+      `tests/test_simulator_queue_todo.py`.
 - [x] **Phase 2c: queue history** (`GET /queue/history`, `POST /queue/history/clear`,
       `docs/QUEUE.md`): history statuses, printer/status/location/label filters (escaped
       substring), date/name/printer sorting + reverse, paging, scoped locations list,
@@ -398,7 +403,7 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       (GET hides others as 404, PATCH/DELETE/cancel 403 own-only messages); schema v11
       (`print_queue`, 25 tables), simulator + preview `Queue: N (M offen)` +
       `tests/test_simulator_queue.py`; dispatch/start/stop, scheduler, batches, variants,
-      bulk/duplicate/history implemented; todo, batches/variants, queue WS events deferred.
+      bulk/duplicate/history/todo implemented; batches/variants and queue WS events deferred.
 - [x] **Phase 2c: library files core** (`components/bam_library/`, `/api/v1/library/files*`,
       contract in `docs/LIBRARY.md`): managed 3MF upload (filename validation, metadata +
       thumbnail extraction via `bam_threemf`, `print_name` stripped, SHA-256 duplicate

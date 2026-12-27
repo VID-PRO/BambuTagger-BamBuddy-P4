@@ -1045,6 +1045,177 @@ void bind_text_binds(sqlite3_stmt *st, const std::vector<std::string> &binds, si
   }
 }
 
+struct TodoPrinterRow {
+  int64_t id = 0;
+  std::string name, model, location;
+  bool active = false;
+  bool has_capacity = false;
+  int64_t capacity = 0;
+  bool has_remaining = false;
+  int64_t remaining = 0;
+};
+
+struct TodoJob {
+  int64_t id = 0;
+  std::string name;
+  std::set<int64_t> printer_ids;
+  bool has_pinned = false;
+  int64_t pinned_id = 0;
+  bool has_model_label = false;
+  std::string model_key;
+  std::string model_label;
+  bool manual_start = false;
+  bool can_start = false;
+  bool has_trashed = false;
+  std::string trashed_file;
+};
+
+struct TodoJobRef {
+  int64_t id = 0;
+  std::string name;
+  bool can_start = false;
+};
+
+struct TodoEntry {
+  std::string kind;
+  std::string subkey;
+  std::vector<TodoJobRef> jobs;
+  bool has_detail = false;
+  std::string detail;
+  bool has_capacity = false;
+  int64_t plate_capacity = 0;
+};
+
+struct TodoGroup {
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  std::string model_key;
+  std::string printer_name;
+  bool has_target_model = false;
+  std::string target_model;
+  bool has_printer_model = false;
+  std::string printer_model;
+  size_t first_index = 0;
+  std::vector<TodoEntry> entries;
+};
+
+std::string todo_model_key(const std::string &raw) {
+  if (trim_copy_local(raw).empty()) return "";
+  return lower_copy_local(normalize_model_name(raw));
+}
+
+bool todo_scheduled_later(const std::string &raw) {
+  if (raw.empty()) return false;
+  std::string norm;
+  if (!parse_scheduled_time(raw, &norm)) return false;
+  const std::string now = format_sqlite_datetime_utc(time(nullptr));
+  return norm > now;
+}
+
+std::string todo_metadata_print_name(const std::string &raw) {
+  if (raw.empty()) return "";
+  cJSON *obj = cJSON_ParseWithLength(raw.data(), raw.size());
+  if (obj == nullptr) return "";
+  std::string out;
+  if (cJSON_IsObject(obj)) {
+    const cJSON *pn = cJSON_GetObjectItemCaseSensitive(obj, "print_name");
+    if (cJSON_IsString(pn) && pn->valuestring != nullptr && pn->valuestring[0] != '\0') out = pn->valuestring;
+  }
+  cJSON_Delete(obj);
+  return out;
+}
+
+TodoGroup &todo_group_for(std::vector<TodoGroup> &groups, bool has_printer, int64_t printer_id,
+                          const std::string &model_key, bool has_model_label, const std::string &model_label,
+                          size_t index, const std::map<int64_t, std::string> &printer_names,
+                          const std::map<int64_t, std::string> &printer_models) {
+  for (auto &g : groups) {
+    if (g.has_printer == has_printer) {
+      if (has_printer && g.printer_id == printer_id) {
+        g.first_index = std::min(g.first_index, index);
+        return g;
+      }
+      if (!has_printer && g.model_key == model_key) {
+        g.first_index = std::min(g.first_index, index);
+        return g;
+      }
+    }
+  }
+  TodoGroup g;
+  g.has_printer = has_printer;
+  g.printer_id = printer_id;
+  g.model_key = model_key;
+  if (has_printer) {
+    const auto it = printer_names.find(printer_id);
+    g.printer_name = it != printer_names.end() ? it->second : "";
+    const auto mit = printer_models.find(printer_id);
+    if (mit != printer_models.end() && !mit->second.empty()) {
+      g.has_printer_model = true;
+      g.printer_model = mit->second;
+    }
+  } else {
+    g.printer_name = has_model_label ? model_label : "";
+    if (has_model_label) {
+      g.has_target_model = true;
+      g.target_model = model_label;
+      g.has_printer_model = true;
+      g.printer_model = model_label;
+    }
+  }
+  g.first_index = index;
+  groups.push_back(std::move(g));
+  return groups.back();
+}
+
+void todo_add_entry(TodoGroup &group, const std::string &kind, const std::string &subkey, const TodoJob &job,
+                    bool has_detail, const std::string &detail, bool has_capacity, int64_t capacity) {
+  TodoEntry *entry = nullptr;
+  for (auto &e : group.entries) {
+    if (e.kind == kind && e.subkey == subkey) {
+      entry = &e;
+      break;
+    }
+  }
+  if (entry == nullptr) {
+    TodoEntry e;
+    e.kind = kind;
+    e.subkey = subkey;
+    e.has_detail = has_detail;
+    e.detail = detail;
+    e.has_capacity = has_capacity;
+    e.plate_capacity = capacity;
+    group.entries.push_back(std::move(e));
+    entry = &group.entries.back();
+  } else {
+    if (has_detail) {
+      entry->has_detail = true;
+      entry->detail = detail;
+    }
+    if (has_capacity) {
+      entry->has_capacity = true;
+      entry->plate_capacity = capacity;
+    }
+  }
+  for (const auto &j : entry->jobs) {
+    if (j.id == job.id) return;
+  }
+  TodoJobRef ref;
+  ref.id = job.id;
+  ref.name = job.name;
+  ref.can_start = kind == "start_staged" && job.can_start;
+  entry->jobs.push_back(std::move(ref));
+}
+
+int todo_kind_rank(const std::string &kind) {
+  static const char *const kOrder[] = {"plate_clear",         "plate_changer_empty", "no_sd_card",
+                                       "sensor_interlock",    "power_on_failed",     "last_print_failed",
+                                       "restore_file",        "load_filament",       "start_staged"};
+  for (int i = 0; i < 9; i++) {
+    if (kind == kOrder[i]) return i;
+  }
+  return 9;
+}
+
 }  // namespace
 
 extern "C" {
@@ -2820,6 +2991,216 @@ cJSON *bam_queue_history_clear_json(bool has_printer_filter, int64_t printer_id,
   cJSON_AddNumberToObject(o, "kept", 0);
   if (status != nullptr) *status = 200;
   return o;
+}
+
+cJSON *bam_queue_todo_json(int64_t owner_user_id, bool auth_enabled, bool can_update_all, bool can_update_own,
+                           bool can_start_unreviewed, int64_t actor_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  std::vector<TodoPrinterRow> printers;
+  std::map<int64_t, std::string> printer_names;
+  std::map<int64_t, std::string> printer_models;
+  std::map<int64_t, int64_t> plate_changer_empty;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT id, name, model, location, is_active, plate_capacity, plates_remaining "
+                           "FROM printers ORDER BY id;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        TodoPrinterRow p;
+        p.id = sqlite3_column_int64(st, 0);
+        p.name = col_text_local(st, 1);
+        p.model = col_text_local(st, 2);
+        p.location = col_text_local(st, 3);
+        p.active = sqlite3_column_int(st, 4) != 0;
+        p.has_capacity = col_has_local(st, 5);
+        p.capacity = sqlite3_column_int64(st, 5);
+        p.has_remaining = col_has_local(st, 6);
+        p.remaining = sqlite3_column_int64(st, 6);
+        if (p.has_capacity && (!p.has_remaining || p.remaining <= 0)) {
+          plate_changer_empty[p.id] = p.capacity;
+        }
+        printer_names[p.id] = p.name;
+        if (!p.model.empty()) printer_models[p.id] = p.model;
+        printers.push_back(std::move(p));
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  std::vector<TodoJob> jobs;
+  {
+    std::string sql =
+        "SELECT q.id, q.printer_id, q.target_model, q.target_location, q.manual_start, q.created_by_id, "
+        "q.archive_id, q.library_file_id, q.scheduled_time, a.id, a.print_name, a.filename, a.deleted_at, "
+        "lf.id, lf.filename, lf.file_metadata, lf.deleted_at "
+        "FROM print_queue q LEFT JOIN print_archives a ON a.id = q.archive_id "
+        "LEFT JOIN library_files lf ON lf.id = q.library_file_id "
+        "WHERE q.status = 'pending'";
+    if (owner_user_id > 0) sql += " AND q.created_by_id = " + std::to_string(owner_user_id);
+    else if (owner_user_id < 0) sql += " AND 1=0";
+    sql += " ORDER BY q.position, q.id;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const std::string scheduled = col_text_local(st, 8);
+        if (todo_scheduled_later(scheduled)) continue;
+        TodoJob job;
+        job.id = sqlite3_column_int64(st, 0);
+        const bool has_printer = col_has_local(st, 1);
+        const int64_t printer_id = sqlite3_column_int64(st, 1);
+        const bool has_target_model = col_has_local(st, 2);
+        const std::string target_model = col_text_local(st, 2);
+        const bool has_target_location = col_has_local(st, 3);
+        const std::string target_location = col_text_local(st, 3);
+        job.manual_start = sqlite3_column_int(st, 4) != 0;
+        const bool has_creator = col_has_local(st, 5);
+        const int64_t creator_id = sqlite3_column_int64(st, 5);
+        const bool has_archive_id = col_has_local(st, 6);
+        const int64_t archive_id = sqlite3_column_int64(st, 6);
+        const bool has_library_id = col_has_local(st, 7);
+        const int64_t library_id = sqlite3_column_int64(st, 7);
+        const bool has_a = col_has_local(st, 9);
+        const std::string a_print_name = col_text_local(st, 10);
+        const std::string a_filename = col_text_local(st, 11);
+        const bool a_deleted = col_has_local(st, 12);
+        const bool has_lf = col_has_local(st, 13);
+        const std::string lf_filename = col_text_local(st, 14);
+        const std::string lf_metadata = col_text_local(st, 15);
+        const bool lf_deleted = col_has_local(st, 16);
+        std::string display;
+        if (has_a && !a_deleted) {
+          display = !a_print_name.empty() ? a_print_name : a_filename;
+        }
+        if (display.empty() && has_lf) {
+          display = todo_metadata_print_name(lf_metadata);
+          if (display.empty()) display = lf_filename;
+        }
+        if (display.empty()) {
+          if (has_archive_id) display = "File #" + std::to_string(archive_id);
+          else if (has_library_id) display = "File #" + std::to_string(library_id);
+          else display = "#" + std::to_string(job.id);
+        }
+        job.name = display;
+        if (has_printer) {
+          if (printer_names.find(printer_id) == printer_names.end()) continue;
+          job.has_pinned = true;
+          job.pinned_id = printer_id;
+          job.printer_ids.insert(printer_id);
+        } else {
+          const std::string key = todo_model_key(target_model);
+          job.model_key = key;
+          if (has_target_model && !target_model.empty()) {
+            job.has_model_label = true;
+            job.model_label = target_model;
+          }
+          if (!key.empty()) {
+            for (const auto &p : printers) {
+              if (!p.active || p.model.empty()) continue;
+              if (todo_model_key(p.model) != key) continue;
+              if (has_target_location && !target_location.empty() && p.location != target_location) continue;
+              job.printer_ids.insert(p.id);
+            }
+          }
+        }
+        if (has_lf && lf_deleted) {
+          job.has_trashed = true;
+          job.trashed_file = lf_filename;
+        }
+        if (job.manual_start) {
+          if (!auth_enabled || can_update_all) {
+            job.can_start = true;
+          } else if (can_update_own && can_start_unreviewed) {
+            job.can_start = !has_creator || (actor_user_id > 0 && creator_id == actor_user_id);
+          }
+        }
+        jobs.push_back(std::move(job));
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  std::map<int64_t, size_t> index_of;
+  for (size_t i = 0; i < jobs.size(); i++) index_of[jobs[i].id] = i;
+  std::vector<TodoGroup> groups;
+  for (const auto &kv : plate_changer_empty) {
+    std::vector<const TodoJob *> waiting;
+    for (const auto &job : jobs) {
+      if (job.printer_ids.find(kv.first) != job.printer_ids.end() && !job.has_trashed) waiting.push_back(&job);
+    }
+    if (waiting.empty()) continue;
+    TodoGroup &g = todo_group_for(groups, true, kv.first, "", false, "", index_of[waiting[0]->id], printer_names,
+                                  printer_models);
+    for (const TodoJob *job : waiting) {
+      todo_add_entry(g, "plate_changer_empty", "", *job, false, "", true, kv.second);
+    }
+  }
+  for (size_t i = 0; i < jobs.size(); i++) {
+    const TodoJob &job = jobs[i];
+    if (job.has_trashed) {
+      if (!job.has_pinned || printer_names.find(job.pinned_id) != printer_names.end()) {
+        TodoGroup &g = todo_group_for(groups, job.has_pinned, job.pinned_id, job.model_key, job.has_model_label,
+                                      job.model_label, i, printer_names, printer_models);
+        todo_add_entry(g, "restore_file", job.trashed_file, job, true, job.trashed_file, false, 0);
+      }
+      continue;
+    }
+    if (job.manual_start) {
+      TodoGroup &g = todo_group_for(groups, job.has_pinned, job.pinned_id, job.model_key, job.has_model_label,
+                                    job.model_label, i, printer_names, printer_models);
+      todo_add_entry(g, "start_staged", "", job, false, "", false, 0);
+    }
+  }
+  std::stable_sort(groups.begin(), groups.end(), [](const TodoGroup &a, const TodoGroup &b) {
+    return a.first_index < b.first_index;
+  });
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) return nullptr;
+  cJSON *group_arr = cJSON_CreateArray();
+  int total_entries = 0;
+  for (const auto &g : groups) {
+    cJSON *go = cJSON_CreateObject();
+    if (g.has_printer) cJSON_AddNumberToObject(go, "printer_id", static_cast<double>(g.printer_id));
+    else cJSON_AddNullToObject(go, "printer_id");
+    cJSON_AddStringToObject(go, "printer_name", g.printer_name.c_str());
+    if (g.has_target_model) cJSON_AddStringToObject(go, "target_model", g.target_model.c_str());
+    else cJSON_AddNullToObject(go, "target_model");
+    if (g.has_printer_model) cJSON_AddStringToObject(go, "printer_model", g.printer_model.c_str());
+    else cJSON_AddNullToObject(go, "printer_model");
+    cJSON *entries = cJSON_CreateArray();
+    for (int rank = 0; rank < 10; rank++) {
+      for (const auto &e : g.entries) {
+        if (todo_kind_rank(e.kind) != rank) continue;
+        cJSON *eo = cJSON_CreateObject();
+        cJSON_AddStringToObject(eo, "kind", e.kind.c_str());
+        cJSON *jarr = cJSON_CreateArray();
+        for (const auto &jr : e.jobs) {
+          cJSON *jo = cJSON_CreateObject();
+          cJSON_AddNumberToObject(jo, "id", static_cast<double>(jr.id));
+          cJSON_AddStringToObject(jo, "name", jr.name.c_str());
+          cJSON_AddBoolToObject(jo, "can_start", jr.can_start);
+          cJSON_AddItemToArray(jarr, jo);
+        }
+        cJSON_AddItemToObject(eo, "jobs", jarr);
+        if (e.has_detail) cJSON_AddStringToObject(eo, "detail", e.detail.c_str());
+        else cJSON_AddNullToObject(eo, "detail");
+        cJSON_AddItemToObject(eo, "printers", cJSON_CreateArray());
+        if (e.has_capacity) cJSON_AddNumberToObject(eo, "plate_capacity", static_cast<double>(e.plate_capacity));
+        else cJSON_AddNullToObject(eo, "plate_capacity");
+        cJSON_AddItemToObject(eo, "filaments", cJSON_CreateArray());
+        cJSON_AddItemToArray(entries, eo);
+        total_entries++;
+      }
+    }
+    cJSON_AddItemToObject(go, "entries", entries);
+    cJSON_AddItemToArray(group_arr, go);
+  }
+  cJSON_AddNumberToObject(root, "count", total_entries);
+  cJSON_AddItemToObject(root, "groups", group_arr);
+  if (status != nullptr) *status = 200;
+  return root;
 }
 
 }  // extern "C"

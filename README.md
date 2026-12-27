@@ -254,7 +254,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   gate, `clears_plate` permission, `manual_start` review gate), cancel, delete (`printing` blocked),
   reorder (`queue:update_all`), own/all ownership (`queue:*_all|own`, API keys `can_queue`/
   `can_read_status`); simulator + `tests/test_simulator_queue.py` (dispatch/start/stop, batches,
-  variants, todo deferred; history/bulk/duplicate implemented; library-file sources since the
+  variants deferred; history/todo/bulk/duplicate implemented; library-file sources since the
 library slice)
 - [x] Library files core (`/api/v1/library/files/*`, `components/bam_library`, schema v12 added
   `library_files`; now schema v15 /  30 tables): multipart 3MF upload (FAT32-safe filename validation, PNG
@@ -541,6 +541,10 @@ library slice)
   groups by hash/owner/project, busy/recent/running/queued and conflicting-file skips,
   run/queue/folder moves, photo merge, flattened aliases, soft-delete; simulator +
   `tests/test_simulator_archive_merge.py`
+- [x] Queue todo list (`GET /api/v1/queue/todo`): grouped start_staged/restore_file/
+  plate_changer_empty entries, name fallbacks, model/location matching, scheduled exclusion,
+  permission-dependent can_start and API-key scopes; simulator +
+  `tests/test_simulator_queue_todo.py`
 - [x] Queue history (`GET /api/v1/queue/history`, `POST /api/v1/queue/history/clear`):
   printer/status/location/label filters, date/name/printer sorting with reverse,
   paging, scoped locations list, ownership/API-key gates and filtered clear (batchless
@@ -554,7 +558,7 @@ library slice)
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), archive merge/search/stats +
   `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
-  batches/cross-model variants/todo (+ toasts), library variant-group queue matching,
+  batches/cross-model variants (+ toasts), library variant-group queue matching,
   external folders/sweeper/non-3MF files, remaining media/print routes, filament-requirements
   slicer preview/geometry/additive-nozzle extras, printer/filament scope enforcement including
   WS event filtering
