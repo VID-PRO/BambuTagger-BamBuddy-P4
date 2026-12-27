@@ -944,6 +944,130 @@ void bind_opt_text(sqlite3_stmt *st, int idx, bool has, const std::string &v) {
   else sqlite3_bind_null(st, idx);
 }
 
+// ---- printer scope (#1727) -------------------------------------------------
+
+const char *const kQueueModelLimitDetail =
+    "A caller limited to certain printers must queue to a specific printer, not to any printer of a model";
+
+struct PrinterScope {
+  bool unrestricted = true;
+  std::vector<int64_t> ids;  // sorted allowed ids when restricted
+};
+
+PrinterScope printer_scope_for_caller_locked(const bam_auth_caller_t *caller) {
+  PrinterScope scope;
+  bool unrestricted = false;
+  std::vector<int64_t> ids;
+  bam_auth_printer_scope_ids_locked(caller, &unrestricted, &ids);
+  scope.unrestricted = unrestricted;
+  if (!unrestricted) {
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    scope.ids = std::move(ids);
+  }
+  return scope;
+}
+
+bam_auth_caller_t queue_actor_to_caller(const bam_queue_actor_t *actor) {
+  bam_auth_caller_t caller = {};
+  if (actor == nullptr) return caller;
+  caller.auth_enabled = actor->auth_enabled;
+  caller.via_api_key = actor->via_api_key;
+  caller.via_jwt = actor->via_jwt;
+  caller.has_user = actor->has_user;
+  caller.user_id = actor->user_id;
+  std::snprintf(caller.username, sizeof(caller.username), "%.99s", actor->username);
+  caller.is_admin = actor->is_admin;
+  caller.has_api_key = actor->has_api_key;
+  caller.api_key_id = actor->api_key_id;
+  return caller;
+}
+
+PrinterScope printer_scope_for_actor_locked(const bam_queue_actor_t *actor) {
+  if (actor == nullptr) return PrinterScope{};
+  const bam_auth_caller_t caller = queue_actor_to_caller(actor);
+  return printer_scope_for_caller_locked(&caller);
+}
+
+bool scope_allows_printer(const PrinterScope &scope, bool has_printer, int64_t printer_id) {
+  if (scope.unrestricted || !has_printer) return true;
+  return std::binary_search(scope.ids.begin(), scope.ids.end(), printer_id);
+}
+
+bool scope_allows_printer_id(const PrinterScope &scope, int64_t printer_id) {
+  if (scope.unrestricted) return true;
+  return std::binary_search(scope.ids.begin(), scope.ids.end(), printer_id);
+}
+
+bool scope_allows_model_target(const PrinterScope &scope, const bam_queue_actor_t *actor) {
+  if (scope.unrestricted || actor == nullptr || !actor->via_api_key) return true;
+  return false;
+}
+
+std::string printer_scope_in_list(const PrinterScope &scope) {
+  std::string in = "(";
+  for (size_t i = 0; i < scope.ids.size(); i++) {
+    if (i > 0) in += ",";
+    in += std::to_string(scope.ids[i]);
+  }
+  in += ")";
+  return in;
+}
+
+std::string printer_scope_sql(const PrinterScope &scope, const std::string &column, bool strict) {
+  if (scope.unrestricted) return "";
+  if (scope.ids.empty()) return strict ? "1 = 0" : "(" + column + " IS NULL)";
+  const std::string in = column + " IN " + printer_scope_in_list(scope);
+  return strict ? in : "(" + column + " IS NULL OR " + in + ")";
+}
+
+bool archive_in_scope_locked(sqlite3 *db, int64_t archive_id, const PrinterScope &scope) {
+  if (scope.unrestricted) return true;
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT printer_id FROM print_archives WHERE id = ?1 LIMIT 1;", -1, &st, nullptr) !=
+      SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_int64(st, 1, archive_id);
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    has_printer = col_has_local(st, 0);
+    printer_id = sqlite3_column_int64(st, 0);
+  }
+  sqlite3_finalize(st);
+  if (!has_printer || scope_allows_printer_id(scope, printer_id)) return true;
+  if (scope.ids.empty()) return false;
+  const std::string sql =
+      std::string("SELECT 1 FROM print_log_entries WHERE archive_id = ?1 AND printer_id IS NOT NULL "
+                  "AND printer_id IN ") +
+      printer_scope_in_list(scope) + " LIMIT 1;";
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_int64(st, 1, archive_id);
+  const bool found = sqlite3_step(st) == SQLITE_ROW;
+  sqlite3_finalize(st);
+  return found;
+}
+
+bool batch_in_scope_locked(sqlite3 *db, int64_t batch_id, const PrinterScope &scope) {
+  if (scope.unrestricted) return true;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT printer_id FROM print_queue WHERE batch_id = ?1 AND printer_id IS NOT NULL;",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_int64(st, 1, batch_id);
+  bool allowed = true;
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    if (!scope_allows_printer_id(scope, sqlite3_column_int64(st, 0))) {
+      allowed = false;
+      break;
+    }
+  }
+  sqlite3_finalize(st);
+  return allowed;
+}
+
 int64_t actor_user_id(const bam_queue_actor_t *actor) {
   if (actor == nullptr || !actor->auth_enabled || !actor->has_user || actor->user_id <= 0) return 0;
   return actor->user_id;
@@ -1082,7 +1206,8 @@ struct HistoryWhere {
 };
 
 HistoryWhere build_history_where(bool has_printer, int64_t printer_id, const char *status_filter,
-                                 const char *location, const char *label, int64_t owner_user_id) {
+                                 const char *location, const char *label, int64_t owner_user_id,
+                                 const PrinterScope &scope) {
   HistoryWhere h;
   const std::string sf = status_filter != nullptr ? status_filter : "";
   std::vector<std::string> statuses;
@@ -1106,6 +1231,10 @@ HistoryWhere build_history_where(bool has_printer, int64_t printer_id, const cha
     h.sql += " AND q.created_by_id = " + std::to_string(owner_user_id);
   } else if (owner_user_id < 0) {
     h.sql += " AND 1=0";
+  }
+  {
+    const std::string scope_clause = printer_scope_sql(scope, "q.printer_id", false);
+    if (!scope_clause.empty()) h.sql += " AND " + scope_clause;
   }
   if (has_printer) {
     if (printer_id == -1) {
@@ -1952,8 +2081,8 @@ bool batch_refresh_status_locked(sqlite3 *db, int64_t batch_id) {
 }
 
 bool batch_validate_source_locked(sqlite3 *db, bool has_archive, int64_t archive_id, bool has_library,
-                                  int64_t library_id, const bam_queue_actor_t *actor, int *err_status,
-                                  std::string *err_detail) {
+                                  int64_t library_id, const bam_queue_actor_t *actor, const PrinterScope &scope,
+                                  int *err_status, std::string *err_detail) {
   const bool auth = actor != nullptr && actor->auth_enabled;
   const int64_t uid = actor_user_id(actor);
   if (has_archive) {
@@ -1975,6 +2104,11 @@ bool batch_validate_source_locked(sqlite3 *db, bool has_archive, int64_t archive
     }
     sqlite3_finalize(st);
     if (!found || deleted) {
+      *err_status = 404;
+      *err_detail = "Archive not found";
+      return false;
+    }
+    if (!archive_in_scope_locked(db, archive_id, scope)) {
       *err_status = 404;
       *err_detail = "Archive not found";
       return false;
@@ -2203,7 +2337,7 @@ esp_err_t bam_queue_init(const char *data_dir) {
 
 cJSON *bam_queue_list_json(bool has_printer_filter, int64_t printer_id, bool has_target_model_filter,
                            const char *target_model_filter, const char *status_csv, int64_t owner_user_id,
-                           int *status) {
+                           const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   cJSON *arr = cJSON_CreateArray();
@@ -2273,6 +2407,11 @@ cJSON *bam_queue_list_json(bool has_printer_filter, int64_t printer_id, bool has
     sql += ")";
   }
   if (owner_user_id > 0) sql += " AND q.created_by_id = " + std::to_string(owner_user_id);
+  {
+    const PrinterScope scope = printer_scope_for_caller_locked(caller);
+    const std::string scope_clause = printer_scope_sql(scope, "q.printer_id", false);
+    if (!scope_clause.empty()) sql += " AND " + scope_clause;
+  }
   sql += " ORDER BY q.position, q.id;";
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
@@ -2290,13 +2429,20 @@ cJSON *bam_queue_list_json(bool has_printer_filter, int64_t printer_id, bool has
   return arr;
 }
 
-cJSON *bam_queue_get_json(int64_t item_id, int *status) {
+cJSON *bam_queue_get_json(int64_t item_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
-  return fetch_queue_json_locked(db, item_id, status);
+  const PrinterScope scope = printer_scope_for_caller_locked(caller);
+  QueueRow q;
+  if (!fetch_queue_locked(db, item_id, &q) || !scope_allows_printer(scope, q.has_printer, q.printer_id)) {
+    return status_error(404, "Queue item not found", status);
+  }
+  cJSON *o = queue_to_json(q);
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
 }
 
 cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, int *status) {
@@ -2424,11 +2570,18 @@ cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, 
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
+  if (!has_printer && (!target_model.empty() || is_variants) && !scope_allows_model_target(scope, actor)) {
+    return status_error(400, kQueueModelLimitDetail, status);
+  }
   std::vector<ResolvedQueueVariant> resolved_variants;
 
   std::string printer_model;
   bool printer_exists = false;
   if (has_printer) {
+    if (!scope_allows_printer_id(scope, printer_id)) {
+      return status_error(404, "Printer not found", status);
+    }
     if (!printer_lookup_locked(db, printer_id, &printer_model, &printer_exists) || !printer_exists) {
       return status_error(400, "Printer not found", status);
     }
@@ -2480,7 +2633,8 @@ cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, 
     }
     base_clears_plate = lib.clears_plate;
   } else {
-    if (!archive_lookup_locked(db, archive_id, &archive) || !archive.exists || archive.deleted) {
+    if (!archive_lookup_locked(db, archive_id, &archive) || !archive.exists || archive.deleted ||
+        !archive_in_scope_locked(db, archive_id, scope)) {
       return status_error(404, "Archive not found", status);
     }
     if (actor != nullptr && actor->auth_enabled) {
@@ -2596,7 +2750,9 @@ cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, 
       owner = sqlite3_column_int64(bs, 1);
     }
     sqlite3_finalize(bs);
-    if (!found) return status_error(404, "Batch not found", status);
+    if (!found || !batch_in_scope_locked(db, batch_id, scope)) {
+      return status_error(404, "Batch not found", status);
+    }
     if (bstatus != "active" && bstatus != "failed") {
       return status_error(400, "Cannot add items to a non-active batch", status);
     }
@@ -2775,8 +2931,11 @@ cJSON *bam_queue_update_json(int64_t item_id, const cJSON *body, const bam_queue
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   QueueRow q;
-  if (!fetch_queue_locked(db, item_id, &q)) return status_error(404, "Queue item not found", status);
+  if (!fetch_queue_locked(db, item_id, &q) || !scope_allows_printer(scope, q.has_printer, q.printer_id)) {
+    return status_error(404, "Queue item not found", status);
+  }
   if (!can_modify_all) {
     if (!actor_owns(actor, q.has_created_by, q.created_by_id)) {
       return status_error(403, "You can only update your own queue items", status);
@@ -2893,6 +3052,13 @@ cJSON *bam_queue_update_json(int64_t item_id, const cJSON *body, const bam_queue
     if (eff_has_printer && !eff_target.empty()) {
       return status_error(400, "Cannot specify both printer_id and target_model", status);
     }
+    if (!eff_has_printer && !eff_target.empty()) {
+      const bool starts_model = q.manual_start && manual_start_present && !manual_start_val;
+      const bool releases_model = starts_model || q.has_printer || target_model_present;
+      if (releases_model && !scope_allows_model_target(scope, actor)) {
+        return status_error(400, kQueueModelLimitDetail, status);
+      }
+    }
   }
   if (!q.clears_plate && n.clears_plate && actor != nullptr && actor->auth_enabled && !actor->can_clear_plate) {
     return status_error(403, "Setting clears_plate requires printers:clear_plate", status);
@@ -2900,6 +3066,9 @@ cJSON *bam_queue_update_json(int64_t item_id, const cJSON *body, const bam_queue
 
   // Validate changed printer / model.
   if (printer_present) {
+    if (!scope_allows_printer_id(scope, printer_id)) {
+      return status_error(404, "Printer not found", status);
+    }
     if (printer_id <= 0) return status_error(400, "Printer not found", status);
     std::string p_model;
     bool p_exists = false;
@@ -3194,9 +3363,13 @@ cJSON *bam_queue_bulk_update_json(const cJSON *body, const bam_queue_actor_t *ac
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
 
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   std::string bulk_printer_model;
   bool bulk_printer_ok = false;
   if (printer_present) {
+    if (!scope_allows_printer_id(scope, new_printer_id)) {
+      return status_error(404, "Printer not found", status);
+    }
     bool exists = false;
     if (!printer_lookup_locked(db, new_printer_id, &bulk_printer_model, &exists) || !exists) {
       return status_error(400, "Printer not found", status);
@@ -3209,7 +3382,9 @@ cJSON *bam_queue_bulk_update_json(const cJSON *body, const bam_queue_actor_t *ac
   for (int64_t id : item_ids) {
     if (!seen.insert(id).second) continue;
     QueueRow q;
-    if (fetch_queue_locked(db, id, &q)) items.push_back(q);
+    if (fetch_queue_locked(db, id, &q) && scope_allows_printer(scope, q.has_printer, q.printer_id)) {
+      items.push_back(q);
+    }
   }
 
   // Switching clears_plate on for any eligible pending row needs the
@@ -3249,6 +3424,17 @@ cJSON *bam_queue_bulk_update_json(const cJSON *body, const bam_queue_actor_t *ac
         if (!may_start) {
           skipped++;
           continue;
+        }
+      }
+      {
+        const bool new_has_printer = printer_present ? true : (printer_null ? false : q.has_printer);
+        const bool new_has_target = q.has_target_model && !q.target_model.empty();
+        if (!new_has_printer && new_has_target) {
+          const bool starts_model = q.manual_start && manual_start_present && !manual_start;
+          if ((starts_model || q.has_printer) && !scope_allows_model_target(scope, actor)) {
+            skipped++;
+            continue;
+          }
         }
       }
       const int64_t old_pid = q.has_printer ? q.printer_id : 0;
@@ -3364,6 +3550,7 @@ cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *acto
   const bool can_read_all = !auth || actor->can_queue_read_all;
   const bool can_read_own = !auth || actor->can_queue_read_own || actor->can_queue_read_all;
   const int64_t uid = actor_user_id(actor);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   std::vector<int64_t> created;
   bool db_ok = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
   if (db_ok) {
@@ -3376,6 +3563,7 @@ cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *acto
     for (int64_t id : unique_ids) {
       QueueRow q;
       if (!fetch_queue_locked(db, id, &q)) continue;
+      if (!scope_allows_printer(scope, q.has_printer, q.printer_id)) continue;
       if (!can_read_all && !(can_read_own && actor_owns(actor, q.has_created_by, q.created_by_id))) continue;
       if (q.status != "pending" && q.status != "printing" && q.status != "completed" && q.status != "failed" &&
           q.status != "cancelled" && q.status != "skipped") continue;
@@ -3404,6 +3592,7 @@ cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *acto
           }
           sqlite3_finalize(as);
           if (!found || deleted) allowed = false;
+          else if (!archive_in_scope_locked(db, q.archive_id, scope)) allowed = false;
           else if (auth) {
             const bool owns = uid > 0 && has_owner && owner == uid;
             if (!actor->can_archive_read_all && !owns) allowed = false;
@@ -3438,6 +3627,18 @@ cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *acto
           if (!found || deleted) allowed = false;
           else if (auth && !actor->can_library_read_all && !(uid > 0 && has_owner && owner == uid)) allowed = false;
         }
+      }
+      if (allowed && !scope.unrestricted) {
+        bool has_variants = false;
+        sqlite3_stmt *vs = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT 1 FROM print_queue_variants WHERE queue_item_id = ?1 LIMIT 1;", -1, &vs,
+                               nullptr) == SQLITE_OK) {
+          sqlite3_bind_int64(vs, 1, id);
+          has_variants = sqlite3_step(vs) == SQLITE_ROW;
+          sqlite3_finalize(vs);
+        }
+        const bool keeps_printer = q.has_printer && q.target_model.empty() && !has_variants;
+        if (!keeps_printer && !scope_allows_model_target(scope, actor)) allowed = false;
       }
       if (!allowed) continue;
       bool manual_start = q.manual_start;
@@ -3504,14 +3705,16 @@ cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *acto
 }
 
 
-cJSON *bam_queue_resume_printer_json(int64_t printer_id, int *status) {
+cJSON *bam_queue_resume_printer_json(int64_t printer_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_caller_locked(caller);
   bool exists = false;
-  if (!printer_lookup_locked(db, printer_id, nullptr, &exists) || !exists) {
+  if (!scope_allows_printer_id(scope, printer_id) ||
+      !printer_lookup_locked(db, printer_id, nullptr, &exists) || !exists) {
     return status_error(404, "Printer not found", status);
   }
   int acknowledged = 0, restored = 0;
@@ -3549,12 +3752,13 @@ cJSON *bam_queue_resume_printer_json(int64_t printer_id, int *status) {
   return o;
 }
 
-cJSON *bam_queue_resume_model_json(const char *model, int *status) {
+cJSON *bam_queue_resume_model_json(const char *model, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_caller_locked(caller);
   const std::string raw = model != nullptr ? std::string(model) : std::string();
   std::string norm = normalize_model_name(raw);
   if (norm.empty()) norm = raw;
@@ -3563,7 +3767,10 @@ cJSON *bam_queue_resume_model_json(const char *model, int *status) {
   if (sqlite3_prepare_v2(db, "SELECT id FROM printers WHERE lower(model) = lower(?1) AND is_active = 1 ORDER BY id;",
                          -1, &st, nullptr) == SQLITE_OK) {
     sqlite3_bind_text(st, 1, norm.c_str(), -1, SQLITE_TRANSIENT);
-    while (sqlite3_step(st) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(st, 0));
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const int64_t pid = sqlite3_column_int64(st, 0);
+      if (scope_allows_printer_id(scope, pid)) ids.push_back(pid);
+    }
     sqlite3_finalize(st);
   }
   int acknowledged = 0;
@@ -3602,8 +3809,11 @@ cJSON *bam_queue_delete_json(int64_t item_id, const bam_queue_actor_t *actor, bo
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const PrinterScope scope = printer_scope_for_actor_locked(actor);
     QueueRow q;
-    if (!fetch_queue_locked(db, item_id, &q)) return status_error(404, "Queue item not found", status);
+    if (!fetch_queue_locked(db, item_id, &q) || !scope_allows_printer(scope, q.has_printer, q.printer_id)) {
+      return status_error(404, "Queue item not found", status);
+    }
     if (!can_modify_all && !actor_owns(actor, q.has_created_by, q.created_by_id)) {
       return status_error(403, "You can only delete your own queue items", status);
     }
@@ -3633,8 +3843,11 @@ cJSON *bam_queue_cancel_json(int64_t item_id, const bam_queue_actor_t *actor, bo
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const PrinterScope scope = printer_scope_for_actor_locked(actor);
     QueueRow q;
-    if (!fetch_queue_locked(db, item_id, &q)) return status_error(404, "Queue item not found", status);
+    if (!fetch_queue_locked(db, item_id, &q) || !scope_allows_printer(scope, q.has_printer, q.printer_id)) {
+      return status_error(404, "Queue item not found", status);
+    }
     if (!can_modify_all && !actor_owns(actor, q.has_created_by, q.created_by_id)) {
       return status_error(403, "You can only cancel your own queue items", status);
     }
@@ -3660,8 +3873,11 @@ cJSON *bam_queue_start_now_json(int64_t item_id, const bam_queue_actor_t *actor,
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   QueueRow q;
-  if (!fetch_queue_locked(db, item_id, &q)) return status_error(404, "Queue item not found", status);
+  if (!fetch_queue_locked(db, item_id, &q) || !scope_allows_printer(scope, q.has_printer, q.printer_id)) {
+    return status_error(404, "Queue item not found", status);
+  }
   if (!can_modify_all && !actor_owns(actor, q.has_created_by, q.created_by_id)) {
     return status_error(403, "You can only start your own queue items", status);
   }
@@ -3676,8 +3892,11 @@ cJSON *bam_queue_stop_json(int64_t item_id, const bam_queue_actor_t *actor, bool
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   QueueRow q;
-  if (!fetch_queue_locked(db, item_id, &q)) return status_error(404, "Queue item not found", status);
+  if (!fetch_queue_locked(db, item_id, &q) || !scope_allows_printer(scope, q.has_printer, q.printer_id)) {
+    return status_error(404, "Queue item not found", status);
+  }
   if (!can_modify_all && !actor_owns(actor, q.has_created_by, q.created_by_id)) {
     return status_error(403, "You can only stop your own queue items", status);
   }
@@ -3735,8 +3954,11 @@ cJSON *bam_queue_start_json(int64_t item_id, const bam_queue_actor_t *actor, boo
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   QueueRow q;
-  if (!fetch_queue_locked(db, item_id, &q)) return status_error(404, "Queue item not found", status);
+  if (!fetch_queue_locked(db, item_id, &q) || !scope_allows_printer(scope, q.has_printer, q.printer_id)) {
+    return status_error(404, "Queue item not found", status);
+  }
   const int64_t uid = actor_user_id(actor);
   if (!can_modify_all && actor != nullptr && actor->auth_enabled && q.has_created_by &&
       (uid <= 0 || q.created_by_id != uid)) {
@@ -3747,6 +3969,9 @@ cJSON *bam_queue_start_json(int64_t item_id, const bam_queue_actor_t *actor, boo
   if (!may_start) {
     return status_error(403, "This job waits for review: someone who can manage all queue jobs has to start it",
                         status);
+  }
+  if (!q.has_printer && q.has_target_model && !q.target_model.empty() && !scope_allows_model_target(scope, actor)) {
+    return status_error(400, kQueueModelLimitDetail, status);
   }
   if (q.status != "pending") {
     const std::string detail = "Can only start pending items, current status: '" + q.status + "'";
@@ -3769,7 +3994,7 @@ cJSON *bam_queue_start_json(int64_t item_id, const bam_queue_actor_t *actor, boo
   return fetch_queue_json_locked(db, item_id, status);
 }
 
-cJSON *bam_queue_reorder_json(const cJSON *body, int *status) {
+cJSON *bam_queue_reorder_json(const cJSON *body, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
@@ -3794,18 +4019,35 @@ cJSON *bam_queue_reorder_json(const cJSON *body, int *status) {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const PrinterScope scope = printer_scope_for_caller_locked(caller);
+    sqlite3_stmt *find = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT printer_id FROM print_queue WHERE id = ?1 AND status = 'pending';", -1,
+                           &find, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to reorder queue", status);
+    }
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, "UPDATE print_queue SET position = ?1 WHERE id = ?2 AND status = 'pending';", -1, &st,
                            nullptr) != SQLITE_OK) {
+      sqlite3_finalize(find);
       return status_error(500, "Failed to reorder queue", status);
     }
     for (const auto &p : pairs) {
+      sqlite3_reset(find);
+      sqlite3_bind_int64(find, 1, p.first);
+      bool in_scope = false;
+      if (sqlite3_step(find) == SQLITE_ROW) {
+        const bool has_printer = sqlite3_column_type(find, 0) != SQLITE_NULL;
+        const int64_t printer_id = sqlite3_column_int64(find, 0);
+        in_scope = scope_allows_printer(scope, has_printer, printer_id);
+      }
+      if (!in_scope) continue;
       sqlite3_reset(st);
       sqlite3_bind_int64(st, 1, p.second);
       sqlite3_bind_int64(st, 2, p.first);
       sqlite3_step(st);
     }
     sqlite3_finalize(st);
+    sqlite3_finalize(find);
   }
   cJSON *o = cJSON_CreateObject();
   if (o != nullptr) {
@@ -4051,14 +4293,16 @@ cJSON *bam_queue_add_library_files_json(const cJSON *body, const bam_queue_actor
 
 cJSON *bam_queue_history_json(bool has_printer_filter, int64_t printer_id, const char *status_filter,
                               const char *location, const char *label, const char *sort_by, bool reverse,
-                              int64_t limit, int64_t offset, int64_t owner_user_id, int *status) {
+                              int64_t limit, int64_t offset, int64_t owner_user_id,
+                              const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_caller_locked(caller);
   const HistoryWhere hist = build_history_where(has_printer_filter, printer_id, status_filter, location, label,
-                                                owner_user_id);
+                                                owner_user_id, scope);
   int64_t total = 0;
   {
     const std::string sql = "SELECT COUNT(*) FROM print_queue q" + hist.sql + ";";
@@ -4071,7 +4315,7 @@ cJSON *bam_queue_history_json(bool has_printer_filter, int64_t printer_id, const
   }
   std::vector<std::string> locations;
   {
-    const HistoryWhere locq = build_history_where(false, 0, nullptr, nullptr, nullptr, owner_user_id);
+    const HistoryWhere locq = build_history_where(false, 0, nullptr, nullptr, nullptr, owner_user_id, scope);
     const std::string sql = "SELECT DISTINCT q.target_location FROM print_queue q" + locq.sql +
                             " AND q.target_location IS NOT NULL AND q.target_location != '';";
     sqlite3_stmt *st = nullptr;
@@ -4126,14 +4370,16 @@ cJSON *bam_queue_history_json(bool has_printer_filter, int64_t printer_id, const
 }
 
 cJSON *bam_queue_history_clear_json(bool has_printer_filter, int64_t printer_id, const char *status_filter,
-                                    const char *location, const char *label, int64_t owner_user_id, int *status) {
+                                    const char *location, const char *label, int64_t owner_user_id,
+                                    const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_caller_locked(caller);
   const HistoryWhere hist = build_history_where(has_printer_filter, printer_id, status_filter, location, label,
-                                                owner_user_id);
+                                                owner_user_id, scope);
   const std::string sql =
       "DELETE FROM print_queue WHERE id IN (SELECT q.id FROM print_queue q" + hist.sql + ");";
   sqlite3_stmt *st = nullptr;
@@ -4154,12 +4400,14 @@ cJSON *bam_queue_history_clear_json(bool has_printer_filter, int64_t printer_id,
 }
 
 cJSON *bam_queue_todo_json(int64_t owner_user_id, bool auth_enabled, bool can_update_all, bool can_update_own,
-                           bool can_start_unreviewed, int64_t actor_user_id, int *status) {
+                           bool can_start_unreviewed, int64_t actor_user_id,
+                           const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_caller_locked(caller);
   std::vector<TodoPrinterRow> printers;
   std::map<int64_t, std::string> printer_names;
   std::map<int64_t, std::string> printer_models;
@@ -4173,6 +4421,7 @@ cJSON *bam_queue_todo_json(int64_t owner_user_id, bool auth_enabled, bool can_up
       while (sqlite3_step(st) == SQLITE_ROW) {
         TodoPrinterRow p;
         p.id = sqlite3_column_int64(st, 0);
+        if (!scope_allows_printer_id(scope, p.id)) continue;
         p.name = col_text_local(st, 1);
         p.model = col_text_local(st, 2);
         p.location = col_text_local(st, 3);
@@ -4202,6 +4451,10 @@ cJSON *bam_queue_todo_json(int64_t owner_user_id, bool auth_enabled, bool can_up
         "WHERE q.status = 'pending'";
     if (owner_user_id > 0) sql += " AND q.created_by_id = " + std::to_string(owner_user_id);
     else if (owner_user_id < 0) sql += " AND 1=0";
+    {
+      const std::string scope_clause = printer_scope_sql(scope, "q.printer_id", false);
+      if (!scope_clause.empty()) sql += " AND " + scope_clause;
+    }
     sql += " ORDER BY q.position, q.id;";
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
@@ -4276,6 +4529,10 @@ cJSON *bam_queue_todo_json(int64_t owner_user_id, bool auth_enabled, bool can_up
           } else if (can_update_own && can_start_unreviewed) {
             job.can_start = !has_creator || (actor_user_id > 0 && creator_id == actor_user_id);
           }
+        }
+        if (!has_printer && !target_model.empty() && !scope.unrestricted && caller != nullptr &&
+            caller->via_api_key) {
+          job.can_start = false;
         }
         jobs.push_back(std::move(job));
       }
@@ -4365,7 +4622,7 @@ cJSON *bam_queue_todo_json(int64_t owner_user_id, bool auth_enabled, bool can_up
 
 
 cJSON *bam_queue_batches_list_json(const char *status_filter, const char *external_source, const char *external_ref,
-                                   int64_t owner_user_id, int *status) {
+                                   int64_t owner_user_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   cJSON *arr = cJSON_CreateArray();
@@ -4398,6 +4655,18 @@ cJSON *bam_queue_batches_list_json(const char *status_filter, const char *extern
     binds.emplace_back(external_ref);
   }
   if (owner_user_id > 0) sql += " AND b.created_by_id = " + std::to_string(owner_user_id);
+  {
+    const PrinterScope scope = printer_scope_for_caller_locked(caller);
+    if (!scope.unrestricted) {
+      if (scope.ids.empty()) {
+        sql += " AND NOT EXISTS (SELECT 1 FROM print_queue q2 WHERE q2.batch_id = b.id "
+               "AND q2.printer_id IS NOT NULL)";
+      } else {
+        sql += " AND NOT EXISTS (SELECT 1 FROM print_queue q2 WHERE q2.batch_id = b.id "
+               "AND q2.printer_id IS NOT NULL AND q2.printer_id NOT IN " + printer_scope_in_list(scope) + ")";
+      }
+    }
+  }
   sql += " ORDER BY b.created_at DESC, b.id DESC;";
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
@@ -4418,14 +4687,18 @@ cJSON *bam_queue_batches_list_json(const char *status_filter, const char *extern
   return arr;
 }
 
-cJSON *bam_queue_batch_get_json(int64_t batch_id, int64_t owner_user_id, int *status) {
+cJSON *bam_queue_batch_get_json(int64_t batch_id, int64_t owner_user_id, const bam_auth_caller_t *caller,
+                                int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_caller_locked(caller);
   BatchRow row;
-  if (!batch_load_row_locked(db, batch_id, &row)) return status_error(404, "Batch not found", status);
+  if (!batch_load_row_locked(db, batch_id, &row) || !batch_in_scope_locked(db, batch_id, scope)) {
+    return status_error(404, "Batch not found", status);
+  }
   if (owner_user_id < 0 || (owner_user_id > 0 && (!row.has_created_by || row.created_by != owner_user_id))) {
     return status_error(404, "Batch not found", status);
   }
@@ -4523,9 +4796,10 @@ cJSON *bam_queue_batch_create_json(const cJSON *body, const bam_queue_actor_t *a
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   int src_status = 500;
   std::string src_detail;
-  if (!batch_validate_source_locked(db, has_archive, archive_id, has_library, library_id, actor, &src_status,
+  if (!batch_validate_source_locked(db, has_archive, archive_id, has_library, library_id, actor, scope, &src_status,
                                     &src_detail)) {
     return status_error(src_status, src_detail.c_str(), status);
   }
@@ -4611,8 +4885,8 @@ cJSON *bam_queue_batch_create_json(const cJSON *body, const bam_queue_actor_t *a
     for (int64_t item_id : item_ids) {
       if (!seen_ids.insert(item_id).second) continue;
       sqlite3_stmt *qs = nullptr;
-      if (sqlite3_prepare_v2(db, "SELECT status, batch_id, created_by_id FROM print_queue WHERE id = ?1;", -1, &qs,
-                             nullptr) != SQLITE_OK) {
+      if (sqlite3_prepare_v2(db, "SELECT status, batch_id, created_by_id, printer_id FROM print_queue WHERE id = ?1;",
+                             -1, &qs, nullptr) != SQLITE_OK) {
         return fail("Failed to create batch");
       }
       sqlite3_bind_int64(qs, 1, item_id);
@@ -4622,7 +4896,10 @@ cJSON *bam_queue_batch_create_json(const cJSON *body, const bam_queue_actor_t *a
         const bool has_batch = col_has_local(qs, 1);
         const bool has_creator = col_has_local(qs, 2);
         const int64_t creator = sqlite3_column_int64(qs, 2);
+        const bool has_printer = col_has_local(qs, 3);
+        const int64_t item_printer_id = sqlite3_column_int64(qs, 3);
         eligible = stt == "pending" && !has_batch;
+        if (eligible && !scope_allows_printer(scope, has_printer, item_printer_id)) eligible = false;
         if (eligible && auth && !can_all && (!has_creator || creator != uid)) eligible = false;
       }
       sqlite3_finalize(qs);
@@ -4666,8 +4943,11 @@ cJSON *bam_queue_batch_update_json(int64_t batch_id, const cJSON *body, const ba
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   BatchRow row;
-  if (!batch_load_for_write_locked(db, batch_id, actor, &row)) return status_error(404, "Batch not found", status);
+  if (!batch_load_for_write_locked(db, batch_id, actor, &row) || !batch_in_scope_locked(db, batch_id, scope)) {
+    return status_error(404, "Batch not found", status);
+  }
   bool has_name = false, has_status = false, has_proj = false, proj_null = false, has_due = false, due_null = false;
   bool has_notes = false, notes_null = false, plates_present = false;
   std::string name, new_status, due, notes;
@@ -4880,14 +5160,17 @@ cJSON *bam_queue_batch_update_json(int64_t batch_id, const cJSON *body, const ba
   return resp;
 }
 
-cJSON *bam_queue_batch_delete_json(int64_t batch_id, int *status) {
+cJSON *bam_queue_batch_delete_json(int64_t batch_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_caller_locked(caller);
   BatchRow row;
-  if (!batch_load_row_locked(db, batch_id, &row)) return status_error(404, "Batch not found", status);
+  if (!batch_load_row_locked(db, batch_id, &row) || !batch_in_scope_locked(db, batch_id, scope)) {
+    return status_error(404, "Batch not found", status);
+  }
   sqlite3_stmt *st = nullptr;
   int cancelled = 0;
   if (sqlite3_prepare_v2(db,
@@ -4919,8 +5202,11 @@ cJSON *bam_queue_batch_ungroup_json(int64_t batch_id, const bam_queue_actor_t *a
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   BatchRow row;
-  if (!batch_load_row_locked(db, batch_id, &row)) return status_error(404, "Batch not found", status);
+  if (!batch_load_row_locked(db, batch_id, &row) || !batch_in_scope_locked(db, batch_id, scope)) {
+    return status_error(404, "Batch not found", status);
+  }
   const bool auth = actor != nullptr && actor->auth_enabled;
   const bool can_all = !auth || actor->can_queue_update_all;
   const int64_t uid = actor_user_id(actor);
@@ -5000,8 +5286,11 @@ cJSON *bam_queue_batch_dispatch_json(int64_t batch_id, const cJSON *body, const 
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   BatchRow row;
-  if (!batch_load_for_write_locked(db, batch_id, actor, &row)) return status_error(404, "Batch not found", status);
+  if (!batch_load_for_write_locked(db, batch_id, actor, &row) || !batch_in_scope_locked(db, batch_id, scope)) {
+    return status_error(404, "Batch not found", status);
+  }
   if (row.status == "cancelled") return status_error(400, "Cannot dispatch a cancelled batch", status);
   {
     std::vector<int64_t> archive_ids;
@@ -5031,14 +5320,14 @@ cJSON *bam_queue_batch_dispatch_json(int64_t batch_id, const cJSON *body, const 
       if (!exists_active) continue;
       int err_st = 500;
       std::string err_detail;
-      if (!batch_validate_source_locked(db, true, archive_id, false, 0, actor, &err_st, &err_detail)) {
+      if (!batch_validate_source_locked(db, true, archive_id, false, 0, actor, scope, &err_st, &err_detail)) {
         return status_error(err_st, err_detail.c_str(), status);
       }
     }
     for (int64_t library_id : library_ids) {
       int err_st = 500;
       std::string err_detail;
-      if (!batch_validate_source_locked(db, false, 0, true, library_id, actor, &err_st, &err_detail)) {
+      if (!batch_validate_source_locked(db, false, 0, true, library_id, actor, scope, &err_st, &err_detail)) {
         return status_error(err_st, err_detail.c_str(), status);
       }
     }
@@ -5050,6 +5339,7 @@ cJSON *bam_queue_batch_dispatch_json(int64_t batch_id, const cJSON *body, const 
     }
     std::vector<BatchPlateState> stranded;
     int created = 0;
+    std::vector<int64_t> created_ids;
     const bool review = review_required_for(actor);
     const int64_t dispatcher_uid = actor_user_id(actor);
     for (const auto &plate : progress.plates) {
@@ -5130,6 +5420,7 @@ cJSON *bam_queue_batch_dispatch_json(int64_t batch_id, const cJSON *body, const 
           return status_error(500, "Failed to dispatch batch", status);
         }
         created++;
+        created_ids.push_back(sqlite3_last_insert_rowid(db));
         position++;
       }
     }
@@ -5146,6 +5437,35 @@ cJSON *bam_queue_batch_dispatch_json(int64_t batch_id, const cJSON *body, const 
                                  "Queue the plate once from the file, then dispatch the rest from here.";
       sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
       return status_error(400, detail.c_str(), status);
+    }
+    // Clones inherit their template targets; the dispatcher must be allowed them (#1727).
+    if (!created_ids.empty() && !scope.unrestricted) {
+      for (int64_t cid : created_ids) {
+        sqlite3_stmt *cs = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT printer_id FROM print_queue WHERE id = ?1;", -1, &cs, nullptr) !=
+            SQLITE_OK) {
+          sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+          return status_error(500, "Failed to dispatch batch", status);
+        }
+        sqlite3_bind_int64(cs, 1, cid);
+        bool has_row = false, has_printer = false;
+        int64_t clone_printer_id = 0;
+        if (sqlite3_step(cs) == SQLITE_ROW) {
+          has_row = true;
+          has_printer = col_has_local(cs, 0);
+          clone_printer_id = sqlite3_column_int64(cs, 0);
+        }
+        sqlite3_finalize(cs);
+        if (!has_row) continue;
+        if (has_printer && !scope_allows_printer_id(scope, clone_printer_id)) {
+          sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+          return status_error(404, "Printer not found", status);
+        }
+        if (!has_printer && !scope_allows_model_target(scope, actor)) {
+          sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+          return status_error(400, kQueueModelLimitDetail, status);
+        }
+      }
     }
     if (created > 0) batch_refresh_status_locked(db, batch_id);
     if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {

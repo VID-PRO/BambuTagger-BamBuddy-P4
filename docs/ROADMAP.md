@@ -224,6 +224,16 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: printer scope for the print queue** (upstream #1727, `docs/QUEUE.md`):
+      non-strict scope on list/history/history-clear/reorder/todo with NULL-printer rows kept,
+      strict printer filter for todo printer groups, per-item `404 Queue item not found` on
+      get/update/delete/cancel/start/start-now/stop, create/update/bulk printer `404 Printer
+      not found`, model-target refusal for restricted API keys (`400 A caller limited to
+      certain printers...`), archive printed-in-scope check (archive printer or a run on an
+      in-scope printer), bulk/duplicate in-scope-only processing, scope-limited reorder/resume,
+      batches list/get/update/ungroup/delete/dispatch scope (`404 Batch not found`), batch
+      assignment and dispatch clone scope checks; simulator +
+      `tests/test_simulator_printer_scope_queue.py`.
 - [x] **Phase 2c: printer scope for print log, maintenance and assignments** (`docs/
       PRINT_LOG.md`, `docs/MAINTENANCE.md`, `docs/DOMAIN.md`): print log list/clear non-strict
       scope clauses (NULL-printer rows stay), single-entry patch/delete/thumbnail scope 404s,
@@ -561,7 +571,7 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
-      fingerprints, AMS labels); remaining printer-scope filtering on archives/queue/library/
+      fingerprints, AMS labels); remaining printer-scope filtering on archives/library/
       projects/remaining inventory/filament endpoints/WebSocket events and filament rule
       policies.
 - [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library

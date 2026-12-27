@@ -149,7 +149,18 @@ to its queue rows via the `print_queue.archive_id` foreign key.
   variants, printer-scope limits and job-added announcements deferred);
   `batch_id`/`batch_name` reflect the assigned batch (queue create accepts an existing active/failed
   `batch_id` and auto-creates a `<name> ×<quantity>` batch when `quantity > 1` without one);
-  `cost_center_*`, `estimated_cost` stay `null`/empty. Library-file
+  `cost_center_*`, `estimated_cost` stay `null`/empty. Printer scope (#1727) is enforced
+  across queue list/get/history/todo/item routes, create/update/bulk/duplicate, batches and
+  reorder/resume: list/history/todo/clear/reorder use the non-strict scope (NULL-printer items
+  stay visible; out-of-scope ids look like missing rows -> `404 Queue item not found` /
+  `404 Batch not found` / `404 Printer not found`); archive sources must be printed in scope
+  (archive printer NULL or own, or a run on an in-scope printer) else `404 Archive not found`;
+  restricted API keys cannot queue/start/duplicate model-target/variant/unassigned jobs
+  (`400 A caller limited to certain printers must queue to a specific printer, not to any
+  printer of a model`); todo lists only in-scope printers and reports `can_start=false` for
+  model jobs of restricted API keys; batch list/get/update/ungroup/delete/dispatch answer
+  `404 Batch not found` when any member is pinned to an out-of-scope printer; created batch
+  dispatch clones are re-checked against the dispatcher's scope. Library-file
   queue sources (`library_file_id`) exist since the library-files slice (`docs/LIBRARY.md`);
   `library_file_name`/`library_file_thumbnail` and metadata engine fields are filled for them.
   Bulk `POST /api/v1/library/files/add-to-queue` creates pending items from many library files
@@ -160,7 +171,7 @@ to its queue rows via the `print_queue.archive_id` foreign key.
 - **No print defaults from settings**: absent print options default to `auto`/`true`/`false`
   (upstream may take them from Settings -> Print Queue).
 - **No per-plate time re-extraction** on `plate_id` PATCH (cached archive time stays).
-- **No printer scope / filament scope enforcement**; API keys and owner checks work as above.
+- **Filament scope is not enforced yet**; printer scope is enforced as described above.
 - **Projects/cost centers/finance budgets** not implemented: `project_id` -> `404 Project not
   found`, `cost_center_id`/`estimated_cost` accepted but stored `null`; `batch_id` -> `404
   Batch not found`.

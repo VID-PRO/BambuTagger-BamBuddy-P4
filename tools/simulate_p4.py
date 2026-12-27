@@ -3894,6 +3894,41 @@ def _printer_scope_where(scope: set[int] | None, column: str, args: list[object]
     return f"({column} IS NULL OR {column} IN ({marks}))"
 
 
+_QUEUE_MODEL_LIMIT_DETAIL = ("A caller limited to certain printers must queue to a specific printer, "
+                              "not to any printer of a model")
+
+
+def _archive_allows_scope(con: sqlite3.Connection, archive_id: int, archive_printer_id: object,
+                          scope: set[int] | None) -> bool:
+    """Printed_in_scope (#1727): archive printer NULL/own, or any run on an in-scope printer."""
+    if scope is None:
+        return True
+    if archive_printer_id is None or int(archive_printer_id) in scope:
+        return True
+    if not scope:
+        return False
+    marks = ",".join("?" * len(scope))
+    row = con.execute(
+        f"SELECT 1 FROM print_log_entries WHERE archive_id = ? AND printer_id IS NOT NULL "
+        f"AND printer_id IN ({marks}) LIMIT 1", [archive_id, *sorted(scope)]).fetchone()
+    return row is not None
+
+
+def _batch_in_scope(con: sqlite3.Connection, batch_id: int, scope: set[int] | None) -> bool:
+    if scope is None:
+        return True
+    rows = con.execute("SELECT printer_id FROM print_queue WHERE batch_id = ? AND printer_id IS NOT NULL",
+                       (batch_id,)).fetchall()
+    return all(int(r["printer_id"]) in scope for r in rows)
+
+
+def _queue_model_target_allowed(actor: dict | None, scope: set[int] | None) -> bool:
+    """ensure_model_target_allowed: restricted API keys may not queue any-model jobs."""
+    if scope is None or not actor or not actor.get("via_api_key"):
+        return True
+    return False
+
+
 def _caller_sees_printer_secrets(caller: dict | None) -> bool:
     if not caller or not caller.get("auth_enabled"):
         return True
@@ -15479,13 +15514,14 @@ def _queue_row_json(row: sqlite3.Row) -> dict:
     return out
 
 
-def queue_get(item_id: int) -> tuple[int, object]:
+def queue_get(item_id: int, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
-        if row is None:
+        if row is None or not _printer_scope_allows(scope, row["printer_id"]):
             return 404, {"detail": "Queue item not found"}
         return 200, _queue_row_json(row)
     finally:
@@ -15493,7 +15529,7 @@ def queue_get(item_id: int) -> tuple[int, object]:
 
 
 def queue_list(has_printer: bool, printer_id: int | None, target_model: str | None,
-               status_csv: str | None, owner_user_id: int | None) -> tuple[int, object]:
+               status_csv: str | None, owner_user_id: int | None, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     sql = _QUEUE_SELECT + " WHERE 1=1"
@@ -15534,6 +15570,10 @@ def queue_list(has_printer: bool, printer_id: int | None, target_model: str | No
     sql += " ORDER BY q.position, q.id"
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
+        scope_clause = _printer_scope_where(scope, "q.printer_id", args)
+        if scope_clause is not None:
+            sql = sql.replace(" ORDER BY q.position, q.id", " AND " + scope_clause + " ORDER BY q.position, q.id")
         rows = con.execute(sql, args).fetchall()
         return 200, [_queue_row_json(r) for r in rows]
     finally:
@@ -15544,8 +15584,8 @@ _QUEUE_HISTORY_STATUSES = ("completed", "failed", "skipped", "cancelled")
 
 
 def _queue_history_where(has_printer: bool, printer_id: int | None, status: str | None,
-                         location: str | None, label: str | None,
-                         owner_user_id: int | None) -> tuple[str, list]:
+                         location: str | None, label: str | None, owner_user_id: int | None,
+                         scope: set[int] | None = None) -> tuple[str, list]:
     if status is None or status == "":
         statuses = list(_QUEUE_HISTORY_STATUSES)
     elif status in _QUEUE_HISTORY_STATUSES:
@@ -15559,6 +15599,9 @@ def _queue_history_where(has_printer: bool, printer_id: int | None, status: str 
     if owner_user_id is not None:
         where += " AND q.created_by_id = ?"
         args.append(owner_user_id)
+    scope_clause = _printer_scope_where(scope, "q.printer_id", args)
+    if scope_clause is not None:
+        where += " AND " + scope_clause
     if has_printer:
         if printer_id == -1:
             where += " AND q.printer_id IS NULL"
@@ -15579,10 +15622,24 @@ def _queue_history_where(has_printer: bool, printer_id: int | None, status: str 
 
 def queue_history(has_printer: bool, printer_id: int | None, status: str | None,
                   location: str | None, label: str | None, sort_by: str, reverse: bool,
-                  limit: int, offset: int, owner_user_id: int | None) -> tuple[int, object]:
+                  limit: int, offset: int, owner_user_id: int | None,
+                  caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
-    where, args = _queue_history_where(has_printer, printer_id, status, location, label, owner_user_id)
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        return _queue_history_run(con, has_printer, printer_id, status, location, label, sort_by, reverse,
+                                  limit, offset, owner_user_id, scope)
+    finally:
+        con.close()
+
+
+def _queue_history_run(con: sqlite3.Connection, has_printer: bool, printer_id: int | None, status: str | None,
+                       location: str | None, label: str | None, sort_by: str, reverse: bool,
+                       limit: int, offset: int, owner_user_id: int | None,
+                       scope: set[int] | None) -> tuple[int, object]:
+    where, args = _queue_history_where(has_printer, printer_id, status, location, label, owner_user_id, scope)
     if sort_by == "name":
         archive_name = ("CASE WHEN a.deleted_at IS NULL THEN "
                         "COALESCE(NULLIF(a.print_name, ''), a.filename) ELSE NULL END")
@@ -15595,33 +15652,33 @@ def queue_history(has_printer: bool, printer_id: int | None, status: str | None,
     else:
         direction = "ASC" if reverse else "DESC"
         order = f"coalesce(q.completed_at, q.created_at) {direction}, q.id {direction}"
-    con = db_connect()
-    try:
-        total = int(con.execute("SELECT COUNT(*) AS c FROM print_queue q" + where, args).fetchone()["c"])
-        rows = con.execute(f"{_QUEUE_SELECT}{where} ORDER BY {order} LIMIT ? OFFSET ?",
-                           [*args, limit, offset]).fetchall()
-        loc_where = " WHERE q.status IN (?,?,?,?)"
-        loc_args: list = list(_QUEUE_HISTORY_STATUSES)
-        if owner_user_id is not None:
-            loc_where += " AND q.created_by_id = ?"
-            loc_args.append(owner_user_id)
-        loc_where += " AND q.target_location IS NOT NULL AND q.target_location != ''"
-        loc_rows = con.execute("SELECT DISTINCT q.target_location FROM print_queue q" + loc_where,
-                               loc_args).fetchall()
-        locations = sorted(str(r["target_location"]) for r in loc_rows if r["target_location"])
-        return 200, {"items": [_queue_row_json(r) for r in rows], "total": total, "locations": locations}
-    finally:
-        con.close()
+    total = int(con.execute("SELECT COUNT(*) AS c FROM print_queue q" + where, args).fetchone()["c"])
+    rows = con.execute(f"{_QUEUE_SELECT}{where} ORDER BY {order} LIMIT ? OFFSET ?",
+                       [*args, limit, offset]).fetchall()
+    loc_where = " WHERE q.status IN (?,?,?,?)"
+    loc_args: list = list(_QUEUE_HISTORY_STATUSES)
+    if owner_user_id is not None:
+        loc_where += " AND q.created_by_id = ?"
+        loc_args.append(owner_user_id)
+    loc_scope_clause = _printer_scope_where(scope, "q.printer_id", loc_args)
+    if loc_scope_clause is not None:
+        loc_where += " AND " + loc_scope_clause
+    loc_where += " AND q.target_location IS NOT NULL AND q.target_location != ''"
+    loc_rows = con.execute("SELECT DISTINCT q.target_location FROM print_queue q" + loc_where,
+                           loc_args).fetchall()
+    locations = sorted(str(r["target_location"]) for r in loc_rows if r["target_location"])
+    return 200, {"items": [_queue_row_json(r) for r in rows], "total": total, "locations": locations}
 
 
 def queue_history_clear(has_printer: bool, printer_id: int | None, status: str | None,
                         location: str | None, label: str | None,
-                        owner_user_id: int | None) -> tuple[int, object]:
+                        owner_user_id: int | None, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
-    where, args = _queue_history_where(has_printer, printer_id, status, location, label, owner_user_id)
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
+        where, args = _queue_history_where(has_printer, printer_id, status, location, label, owner_user_id, scope)
         cur = con.execute("DELETE FROM print_queue WHERE id IN "
                           "(SELECT q.id FROM print_queue q" + where + ")", args)
         cleared = max(int(cur.rowcount), 0)
@@ -15659,11 +15716,13 @@ def _todo_library_display(metadata_raw: object, filename: object) -> str | None:
 
 
 def queue_todo(owner_user_id: int | None, auth_enabled: bool, can_update_all: bool,
-               can_update_own: bool, can_start_unreviewed: bool, actor_user_id: int) -> tuple[int, object]:
+               can_update_own: bool, can_start_unreviewed: bool, actor_user_id: int,
+               caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         sql = (
             "SELECT q.id, q.printer_id, q.target_model, q.target_location, q.manual_start, "
             "q.created_by_id, q.archive_id, q.library_file_id, q.scheduled_time, "
@@ -15677,11 +15736,14 @@ def queue_todo(owner_user_id: int | None, auth_enabled: bool, can_update_all: bo
         if owner_user_id is not None:
             sql += " AND q.created_by_id = ?"
             args.append(owner_user_id)
+        scope_clause = _printer_scope_where(scope, "q.printer_id", args)
+        if scope_clause is not None:
+            sql += " AND " + scope_clause
         sql += " ORDER BY q.position, q.id"
         rows = con.execute(sql, args).fetchall()
-        printers = con.execute(
+        printers = [r for r in con.execute(
             "SELECT id, name, model, location, is_active, plate_capacity, plates_remaining "
-            "FROM printers ORDER BY id").fetchall()
+            "FROM printers ORDER BY id").fetchall() if _printer_scope_allows(scope, int(r["id"]))]
     finally:
         con.close()
     printer_names = {int(r["id"]): (r["name"] or "") for r in printers}
@@ -15757,6 +15819,9 @@ def queue_todo(owner_user_id: int | None, auth_enabled: bool, can_update_all: bo
         if row["lf_id"] is not None and row["lf_deleted_at"] is not None:
             trashed = row["lf_filename"] or ""
         manual_start = bool(row["manual_start"])
+        model_allowed = True
+        if pinned is None and target_model and scope is not None and caller and caller.get("via_api_key"):
+            model_allowed = False
         jobs.append({
             "id": int(row["id"]),
             "name": display_name(row),
@@ -15765,7 +15830,7 @@ def queue_todo(owner_user_id: int | None, auth_enabled: bool, can_update_all: bo
             "model_key": model_key,
             "model_label": model_label,
             "manual_start": manual_start,
-            "can_start": manual_start and can_start_for(row["created_by_id"]),
+            "can_start": manual_start and model_allowed and can_start_for(row["created_by_id"]),
             "trashed_file": trashed,
         })
     index_of = {job["id"]: i for i, job in enumerate(jobs)}
@@ -16058,13 +16123,15 @@ def _batch_actor_uid(actor: dict | None) -> int:
 
 
 def _batch_validate_source(con: sqlite3.Connection, archive_id: int | None, library_file_id: int | None,
-                           actor: dict | None) -> tuple[int | None, object]:
+                           actor: dict | None, scope: set[int] | None = None) -> tuple[int | None, object]:
     auth = bool(actor and actor.get("auth_enabled"))
     uid = _batch_actor_uid(actor)
     if archive_id is not None:
-        ar = con.execute("SELECT id, created_by_id, deleted_at FROM print_archives WHERE id = ?",
+        ar = con.execute("SELECT id, created_by_id, deleted_at, printer_id FROM print_archives WHERE id = ?",
                          (archive_id,)).fetchone()
         if ar is None or ar["deleted_at"] is not None:
+            return 404, {"detail": "Archive not found"}
+        if not _archive_allows_scope(con, archive_id, ar["printer_id"], scope):
             return 404, {"detail": "Archive not found"}
         if auth:
             owns = uid > 0 and ar["created_by_id"] is not None and int(ar["created_by_id"]) == uid
@@ -16151,7 +16218,8 @@ def batch_create(payload: object, actor: dict | None) -> tuple[int, object]:
         return 404, {"detail": "Project not found"}
     con = db_connect()
     try:
-        src_status, src_body = _batch_validate_source(con, archive_id, library_file_id, actor)
+        scope = _printer_scope_for_caller(con, actor)
+        src_status, src_body = _batch_validate_source(con, archive_id, library_file_id, actor, scope)
         if src_status is not None:
             return src_status, src_body
         if ext_source is not None:
@@ -16182,9 +16250,12 @@ def batch_create(payload: object, actor: dict | None) -> tuple[int, object]:
             actor_uid = _batch_actor_uid(actor)
             can_all = bool(actor and actor.get("can_queue_update_all"))
             for item_id in dict.fromkeys(item_ids):
-                row = con.execute("SELECT id, status, batch_id, created_by_id FROM print_queue WHERE id = ?",
-                                  (item_id,)).fetchone()
+                row = con.execute(
+                    "SELECT id, status, batch_id, created_by_id, printer_id FROM print_queue WHERE id = ?",
+                    (item_id,)).fetchone()
                 if row is None or row["status"] != "pending" or row["batch_id"] is not None:
+                    continue
+                if not _printer_scope_allows(scope, row["printer_id"]):
                     continue
                 if actor is not None and actor.get("auth_enabled") and not can_all \
                         and (row["created_by_id"] is None or int(row["created_by_id"]) != actor_uid):
@@ -16204,8 +16275,9 @@ def batch_get(batch_id: int, actor: dict | None, read_all: bool) -> tuple[int, o
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = _batch_row(con, batch_id)
-        if row is None:
+        if row is None or not _batch_in_scope(con, batch_id, scope):
             return 404, {"detail": "Batch not found"}
         if not read_all and actor is not None and actor.get("auth_enabled"):
             uid = _batch_actor_uid(actor)
@@ -16242,6 +16314,20 @@ def batch_list(status: str | None, ext_source: str | None, ext_ref: str | None,
     sql += " ORDER BY b.created_at DESC, b.id DESC"
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
+        if scope is not None:
+            if not scope:
+                sql = sql.replace(" ORDER BY b.created_at DESC, b.id DESC",
+                                  " AND NOT EXISTS (SELECT 1 FROM print_queue q2 WHERE q2.batch_id = b.id "
+                                  "AND q2.printer_id IS NOT NULL) ORDER BY b.created_at DESC, b.id DESC")
+            else:
+                marks = ",".join("?" * len(scope))
+                sql = sql.replace(
+                    " ORDER BY b.created_at DESC, b.id DESC",
+                    f" AND NOT EXISTS (SELECT 1 FROM print_queue q2 WHERE q2.batch_id = b.id "
+                    f"AND q2.printer_id IS NOT NULL AND q2.printer_id NOT IN ({marks})) "
+                    "ORDER BY b.created_at DESC, b.id DESC")
+                args.extend(sorted(scope))
         rows = con.execute(sql, args).fetchall()
         return 200, [_batch_response(con, r) for r in rows]
     finally:
@@ -16255,8 +16341,9 @@ def batch_update(batch_id: int, payload: object, actor: dict | None) -> tuple[in
         return 422, {"detail": "Invalid request"}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = _batch_load_for_write(con, batch_id, actor)
-        if row is None:
+        if row is None or not _batch_in_scope(con, batch_id, scope):
             return 404, {"detail": "Batch not found"}
         sets: list[str] = []
         args: list = []
@@ -16335,13 +16422,14 @@ def batch_update(batch_id: int, payload: object, actor: dict | None) -> tuple[in
         con.close()
 
 
-def batch_delete(batch_id: int) -> tuple[int, object]:
+def batch_delete(batch_id: int, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": "STORAGE_NOT_READY"}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         row = _batch_row(con, batch_id)
-        if row is None:
+        if row is None or not _batch_in_scope(con, batch_id, scope):
             return 404, {"detail": "Batch not found"}
         cur = con.execute(
             "UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP "
@@ -16359,8 +16447,9 @@ def batch_ungroup(batch_id: int, actor: dict | None) -> tuple[int, object]:
         return 503, {"detail": "STORAGE_NOT_READY"}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = _batch_row(con, batch_id)
-        if row is None:
+        if row is None or not _batch_in_scope(con, batch_id, scope):
             return 404, {"detail": "Batch not found"}
         auth = bool(actor and actor.get("auth_enabled"))
         uid = _batch_actor_uid(actor)
@@ -16403,8 +16492,9 @@ def batch_dispatch(batch_id: int, payload: object, actor: dict | None) -> tuple[
         return 422, {"detail": "Invalid request"}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = _batch_load_for_write(con, batch_id, actor)
-        if row is None:
+        if row is None or not _batch_in_scope(con, batch_id, scope):
             return 404, {"detail": "Batch not found"}
         if row["status"] == "cancelled":
             return 400, {"detail": "Cannot dispatch a cancelled batch"}
@@ -16414,12 +16504,12 @@ def batch_dispatch(batch_id: int, payload: object, actor: dict | None) -> tuple[
             ar_row = con.execute("SELECT id, deleted_at FROM print_archives WHERE id = ?",
                                  (ar["archive_id"],)).fetchone()
             if ar_row is not None and ar_row["deleted_at"] is None:
-                st, body = _batch_validate_source(con, int(ar["archive_id"]), None, actor)
+                st, body = _batch_validate_source(con, int(ar["archive_id"]), None, actor, scope)
                 if st is not None:
                     return st, body
         for lf in con.execute("SELECT DISTINCT library_file_id FROM print_queue WHERE batch_id = ? "
                               "AND library_file_id IS NOT NULL", (batch_id,)).fetchall():
-            st, body = _batch_validate_source(con, None, int(lf["library_file_id"]), actor)
+            st, body = _batch_validate_source(con, None, int(lf["library_file_id"]), actor, scope)
             if st is not None:
                 return st, body
         progress = _batch_progress(con, batch_id)
@@ -16492,6 +16582,18 @@ def batch_dispatch(batch_id: int, payload: object, actor: dict | None) -> tuple[
                 con.rollback()
                 return 400, {"detail": f"{names} {verb} no queued or finished run to copy settings from. "
                                        "Queue the plate once from the file, then dispatch the rest from here."}
+            # Clones inherit their template targets; the dispatcher must be allowed them (#1727).
+            if created_ids and scope is not None:
+                for cid in created_ids:
+                    c_row = con.execute("SELECT printer_id FROM print_queue WHERE id = ?", (cid,)).fetchone()
+                    if c_row is None:
+                        continue
+                    if c_row["printer_id"] is not None and not _printer_scope_allows(scope, c_row["printer_id"]):
+                        con.rollback()
+                        return 404, {"detail": "Printer not found"}
+                    if c_row["printer_id"] is None and not _queue_model_target_allowed(actor, scope):
+                        con.rollback()
+                        return 400, {"detail": _QUEUE_MODEL_LIMIT_DETAIL}
             if created_ids:
                 _batch_refresh_status(con, batch_id)
             con.commit()
@@ -16801,8 +16903,14 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
     variant_values: list[dict] = []
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
+        if (not has_printer and (target_model or is_variants)
+                and not _queue_model_target_allowed(actor, scope)):
+            return 400, {"detail": _QUEUE_MODEL_LIMIT_DETAIL}
         printer_model = None
         if has_printer:
+            if not _printer_scope_allows(scope, printer_id):
+                return 404, {"detail": "Printer not found"}
             row = con.execute("SELECT model FROM printers WHERE id = ?", (printer_id,)).fetchone()
             if row is None:
                 return 400, {"detail": "Printer not found"}
@@ -16852,9 +16960,10 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
             base_clears = bool(lf["clears_plate"])
         elif not is_variants:
             ar = con.execute(
-                "SELECT created_by_id, deleted_at, sliced_for_model, filament_type, print_time_seconds, filename "
-                "FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
-            if ar is None or ar["deleted_at"] is not None:
+                "SELECT created_by_id, deleted_at, sliced_for_model, filament_type, print_time_seconds, filename, "
+                "printer_id FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+            if ar is None or ar["deleted_at"] is not None \
+                    or not _archive_allows_scope(con, archive_id, ar["printer_id"], scope):
                 return 404, {"detail": "Archive not found"}
             if actor.get("auth_enabled"):
                 owns = _queue_actor_user(actor) > 0 and ar["created_by_id"] is not None \
@@ -16907,7 +17016,7 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
         if requested_batch_id is not None:
             b_row = con.execute("SELECT id, status, created_by_id FROM print_batches WHERE id = ?",
                                 (requested_batch_id,)).fetchone()
-            if b_row is None:
+            if b_row is None or not _batch_in_scope(con, requested_batch_id, scope):
                 return 404, {"detail": "Batch not found"}
             if b_row["status"] not in ("active", "failed"):
                 return 400, {"detail": "Cannot add items to a non-active batch"}
@@ -16988,7 +17097,7 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
         con.commit()
     finally:
         con.close()
-    return queue_get(first_id)
+    return queue_get(first_id, actor)
 
 
 def _queue_item_sliced_for(con: sqlite3.Connection, row: sqlite3.Row) -> str:
@@ -17019,8 +17128,9 @@ def queue_update(item_id: int, payload: object, actor: dict, can_modify_all: boo
         return 422, {"detail": "Invalid request"}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
-        if row is None:
+        if row is None or not _printer_scope_allows(scope, row["printer_id"]):
             return 404, {"detail": "Queue item not found"}
         if not can_modify_all and not _queue_actor_owns(actor, row):
             return 403, {"detail": "You can only update your own queue items"}
@@ -17154,11 +17264,18 @@ def queue_update(item_id: int, payload: object, actor: dict, can_modify_all: boo
             eff_target = row["target_model"] or ""
         if eff_has_printer and eff_target:
             return 400, {"detail": "Cannot specify both printer_id and target_model"}
+        if not eff_has_printer and eff_target:
+            starts_model = bool(row["manual_start"]) and manual_start_present and not manual_start_val
+            releases_model = (starts_model or row["printer_id"] is not None or target_model_present)
+            if releases_model and not _queue_model_target_allowed(actor, scope):
+                return 400, {"detail": _QUEUE_MODEL_LIMIT_DETAIL}
         if not row["clears_plate"] and data["clears_plate"] and actor.get("auth_enabled") \
                 and not actor.get("can_clear_plate"):
             return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
 
         if printer_present:
+            if not _printer_scope_allows(scope, printer_val):
+                return 404, {"detail": "Printer not found"}
             if printer_val <= 0:
                 return 400, {"detail": "Printer not found"}
             p_row = con.execute("SELECT model FROM printers WHERE id = ?", (printer_val,)).fetchone()
@@ -17222,7 +17339,7 @@ def queue_update(item_id: int, payload: object, actor: dict, can_modify_all: boo
         con.commit()
     finally:
         con.close()
-    return queue_get(item_id)
+    return queue_get(item_id, actor)
 
 
 def queue_bulk_update(payload: object, actor: dict | None, can_modify_all: bool) -> tuple[int, object]:
@@ -17313,8 +17430,11 @@ def queue_bulk_update(payload: object, actor: dict | None, can_modify_all: bool)
         return 400, {"detail": "No fields to update"}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         bulk_model: str | None = None
         if "printer_id" in update and update["printer_id"] is not None:
+            if not _printer_scope_allows(scope, update["printer_id"]):
+                return 404, {"detail": "Printer not found"}
             pr = con.execute("SELECT model FROM printers WHERE id = ?", (update["printer_id"],)).fetchone()
             if pr is None:
                 return 400, {"detail": "Printer not found"}
@@ -17326,7 +17446,7 @@ def queue_bulk_update(payload: object, actor: dict | None, can_modify_all: bool)
                 continue
             seen.add(iid)
             row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (iid,)).fetchone()
-            if row is not None:
+            if row is not None and _printer_scope_allows(scope, row["printer_id"]):
                 rows.append(dict(row))
         if update.get("clears_plate") is True:
             for row in rows:
@@ -17350,6 +17470,14 @@ def queue_bulk_update(payload: object, actor: dict | None, can_modify_all: bool)
                     not _queue_review_required(actor)
                     and (row["created_by_id"] is None or row["created_by_id"] == _queue_actor_user(actor)))
                 if not may_start:
+                    skipped += 1
+                    continue
+            new_printer_val = update["printer_id"] if "printer_id" in update else row["printer_id"]
+            new_target_val = update["target_model"] if "target_model" in update else row["target_model"]
+            if new_printer_val is None and new_target_val:
+                starts_model = bool(row["manual_start"]) and "manual_start" in update and not update["manual_start"]
+                if (starts_model or row["printer_id"] is not None) \
+                        and not _queue_model_target_allowed(actor, scope):
                     skipped += 1
                     continue
             rebinds = "printer_id" in update and update["printer_id"] != row["printer_id"]
@@ -17418,13 +17546,14 @@ def queue_duplicate(payload: object, actor: dict | None) -> tuple[int, object]:
     uid = _queue_actor_user(actor)
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         pos_row = con.execute("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM print_queue").fetchone()
         position = int(pos_row["p"])
         created: list[int] = []
         duplicable = ("pending", "printing", "completed", "failed", "cancelled", "skipped")
         for item_id in unique_ids:
             row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
-            if row is None:
+            if row is None or not _printer_scope_allows(scope, row["printer_id"]):
                 continue
             if not can_read_all and not (can_read_own and _queue_actor_owns(actor, row)):
                 continue
@@ -17434,9 +17563,10 @@ def queue_duplicate(payload: object, actor: dict | None) -> tuple[int, object]:
                 continue
             allowed = True
             if row["archive_id"] is not None:
-                ar = con.execute("SELECT created_by_id, deleted_at FROM print_archives WHERE id = ?",
+                ar = con.execute("SELECT created_by_id, deleted_at, printer_id FROM print_archives WHERE id = ?",
                                  (row["archive_id"],)).fetchone()
-                if ar is None or ar["deleted_at"] is not None:
+                if ar is None or ar["deleted_at"] is not None \
+                        or not _archive_allows_scope(con, int(row["archive_id"]), ar["printer_id"], scope):
                     allowed = False
                 elif auth:
                     owns = uid > 0 and ar["created_by_id"] is not None and ar["created_by_id"] == uid
@@ -17456,6 +17586,11 @@ def queue_duplicate(payload: object, actor: dict | None) -> tuple[int, object]:
                     allowed = False
                 elif auth and not actor.get("can_library_read_all") and not (
                         uid > 0 and lf["created_by_id"] is not None and lf["created_by_id"] == uid):
+                    allowed = False
+            if allowed and scope is not None:
+                keeps_printer = (row["printer_id"] is not None and not row["target_model"]
+                                 and not variant_lf_ids)
+                if not keeps_printer and not _queue_model_target_allowed(actor, scope):
                     allowed = False
             if not allowed:
                 continue
@@ -17498,12 +17633,14 @@ def queue_duplicate(payload: object, actor: dict | None) -> tuple[int, object]:
     return 200, {"created_ids": created, "skipped_count": len(unique_ids) - len(created)}
 
 
-def queue_resume_printer(printer_id: int) -> tuple[int, object]:
+def queue_resume_printer(printer_id: int, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
-        if con.execute("SELECT 1 FROM printers WHERE id = ?", (printer_id,)).fetchone() is None:
+        scope = _printer_scope_for_caller(con, caller)
+        if not _printer_scope_allows(scope, printer_id) \
+                or con.execute("SELECT 1 FROM printers WHERE id = ?", (printer_id,)).fetchone() is None:
             return 404, {"detail": "Printer not found"}
         ack = con.execute(
             "UPDATE print_queue SET gate_acknowledged = 1 WHERE printer_id = ? AND "
@@ -17518,16 +17655,17 @@ def queue_resume_printer(printer_id: int) -> tuple[int, object]:
     return 200, {"acknowledged": int(ack), "restored": int(restored)}
 
 
-def queue_resume_model(model: object) -> tuple[int, object]:
+def queue_resume_model(model: object, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     raw = model if isinstance(model, str) else ""
     norm = _queue_normalize_model(raw) or raw
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         ids = [int(r["id"]) for r in con.execute(
             "SELECT id FROM printers WHERE lower(model) = lower(?) AND is_active = 1 ORDER BY id",
-            (norm,)).fetchall()]
+            (norm,)).fetchall() if _printer_scope_allows(scope, int(r["id"]))]
         acknowledged = 0
         for pid in ids:
             acknowledged += con.execute(
@@ -17545,8 +17683,9 @@ def queue_start(item_id: int, actor: dict | None, can_modify_all: bool,
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
-        if row is None:
+        if row is None or not _printer_scope_allows(scope, row["printer_id"]):
             return 404, {"detail": "Queue item not found"}
         uid = _queue_actor_user(actor)
         if (not can_modify_all and actor and actor.get("auth_enabled")
@@ -17558,6 +17697,9 @@ def queue_start(item_id: int, actor: dict | None, can_modify_all: bool,
                          and (row["created_by_id"] is None or row["created_by_id"] == uid)))
         if not may_start:
             return 403, {"detail": "This job waits for review: someone who can manage all queue jobs has to start it"}
+        if row["printer_id"] is None and row["target_model"] \
+                and not _queue_model_target_allowed(actor, scope):
+            return 400, {"detail": _QUEUE_MODEL_LIMIT_DETAIL}
         if (row["status"] or "pending") != "pending":
             return 400, {"detail": f"Can only start pending items, current status: '{row['status']}'"}
         con.execute(
@@ -17568,7 +17710,7 @@ def queue_start(item_id: int, actor: dict | None, can_modify_all: bool,
         con.commit()
     finally:
         con.close()
-    return queue_get(item_id)
+    return queue_get(item_id, actor)
 
 
 def queue_start_now(item_id: int, actor: dict | None, can_modify_all: bool) -> tuple[int, object]:
@@ -17576,10 +17718,12 @@ def queue_start_now(item_id: int, actor: dict | None, can_modify_all: bool) -> t
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
+        allowed = row is not None and _printer_scope_allows(scope, row["printer_id"])
     finally:
         con.close()
-    if row is None:
+    if not allowed:
         return 404, {"detail": "Queue item not found"}
     if not can_modify_all and not _queue_actor_owns(actor, row):
         return 403, {"detail": "You can only start your own queue items"}
@@ -17591,8 +17735,9 @@ def queue_stop(item_id: int, actor: dict | None, can_modify_all: bool) -> tuple[
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
-        if row is None:
+        if row is None or not _printer_scope_allows(scope, row["printer_id"]):
             return 404, {"detail": "Queue item not found"}
         if not can_modify_all and not _queue_actor_owns(actor, row):
             return 403, {"detail": "You can only stop your own queue items"}
@@ -17621,8 +17766,9 @@ def queue_delete(item_id: int, actor: dict, can_modify_all: bool) -> tuple[int, 
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
-        if row is None:
+        if row is None or not _printer_scope_allows(scope, row["printer_id"]):
             return 404, {"detail": "Queue item not found"}
         if not can_modify_all and not _queue_actor_owns(actor, row):
             return 403, {"detail": "You can only delete your own queue items"}
@@ -17640,8 +17786,9 @@ def queue_cancel(item_id: int, actor: dict, can_modify_all: bool) -> tuple[int, 
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
-        if row is None:
+        if row is None or not _printer_scope_allows(scope, row["printer_id"]):
             return 404, {"detail": "Queue item not found"}
         if not can_modify_all and not _queue_actor_owns(actor, row):
             return 403, {"detail": "You can only cancel your own queue items"}
@@ -17655,7 +17802,7 @@ def queue_cancel(item_id: int, actor: dict, can_modify_all: bool) -> tuple[int, 
     return 200, {"message": "Queue item cancelled"}
 
 
-def queue_reorder(payload: object) -> tuple[int, object]:
+def queue_reorder(payload: object, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
@@ -17675,7 +17822,12 @@ def queue_reorder(payload: object) -> tuple[int, object]:
         pairs.append((int(item["id"]), pos))
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         for item_id, pos in pairs:
+            row = con.execute("SELECT printer_id FROM print_queue WHERE id = ? AND status = 'pending'",
+                              (item_id,)).fetchone()
+            if row is None or not _printer_scope_allows(scope, row["printer_id"]):
+                continue
             con.execute("UPDATE print_queue SET position = ? WHERE id = ? AND status = 'pending'", (pos, item_id))
         con.commit()
     finally:
@@ -22366,6 +22518,10 @@ class Handler(BaseHTTPRequestHandler):
             return {
                 "auth_enabled": bool(caller.get("auth_enabled")),
                 "via_api_key": bool(caller.get("via_api_key")),
+                "via_jwt": bool(caller.get("via_jwt")),
+                "is_admin": bool(caller.get("is_admin")),
+                "api_key_id": caller.get("api_key_id"),
+                "username": caller.get("username", ""),
                 "has_user": bool(caller.get("has_user")),
                 "user_id": int(caller.get("user_id") or 0),
                 "can_archive_read_all": caller_can("archives:read_all"),
@@ -22428,7 +22584,7 @@ class Handler(BaseHTTPRequestHandler):
                 owner = None if read_all else (uid if uid > 0 else -1)
                 self._result(*queue_todo(owner, bool(caller.get("auth_enabled")),
                                          caller_can("queue:update_all"), caller_can("queue:update_own"),
-                                         caller_can("queue:start_unreviewed"), uid))
+                                         caller_can("queue:start_unreviewed"), uid, caller))
                 return True
             if segs == ["history"]:
                 access = ownership("queue:read_all", "queue:read_own")
@@ -22469,7 +22625,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(422, "Invalid request")
                     return True
                 self._result(*queue_history(has_printer, printer_id, status, location, label, sort_by,
-                                            reverse, limit, offset, history_owner(caller, read_all)))
+                                            reverse, limit, offset, history_owner(caller, read_all), caller))
                 return True
             if not segs:
                 access = ownership("queue:read_all", "queue:read_own")
@@ -22487,7 +22643,8 @@ class Handler(BaseHTTPRequestHandler):
                 status_csv = params.get("status") if "status" in params else None
                 owner = None if read_all else (_queue_actor_user({"auth_enabled": True, "has_user": caller.get("has_user"),
                                                                    "user_id": caller.get("user_id")}) or None)
-                self._result(*queue_list(printer_id is not None, printer_id, target_model, status_csv, owner))
+                self._result(*queue_list(printer_id is not None, printer_id, target_model, status_csv, owner,
+                                         caller))
                 return True
             if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
                 archive_id = int(segs[0])
@@ -22495,7 +22652,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                status, body = queue_get(archive_id)
+                status, body = queue_get(archive_id, caller)
                 if status == 200 and not read_all:
                     uid = _queue_actor_user({"auth_enabled": True, "has_user": caller.get("has_user"),
                                              "user_id": caller.get("user_id")})
@@ -22542,6 +22699,10 @@ class Handler(BaseHTTPRequestHandler):
             actor = {
                 "auth_enabled": bool(caller.get("auth_enabled")),
                 "via_api_key": bool(caller.get("via_api_key")),
+                "via_jwt": bool(caller.get("via_jwt")),
+                "is_admin": bool(caller.get("is_admin")),
+                "api_key_id": caller.get("api_key_id"),
+                "username": caller.get("username", ""),
                 "has_user": bool(caller.get("has_user")),
                 "user_id": int(caller.get("user_id") or 0),
                 "can_start_unreviewed": caller_can("queue:start_unreviewed"),
@@ -22556,7 +22717,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
-                self._result(*batch_delete(int(segs[1])))
+                self._result(*batch_delete(int(segs[1]), res["caller"]))
                 return True
             if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
                 self._error(404, "Not Found")
@@ -22569,6 +22730,10 @@ class Handler(BaseHTTPRequestHandler):
             actor = {
                 "auth_enabled": bool(caller.get("auth_enabled")),
                 "via_api_key": bool(caller.get("via_api_key")),
+                "via_jwt": bool(caller.get("via_jwt")),
+                "is_admin": bool(caller.get("is_admin")),
+                "api_key_id": caller.get("api_key_id"),
+                "username": caller.get("username", ""),
                 "has_user": bool(caller.get("has_user")),
                 "user_id": int(caller.get("user_id") or 0),
             }
@@ -22630,7 +22795,8 @@ class Handler(BaseHTTPRequestHandler):
                         owner = -1
                     elif owner < 0:
                         owner = owner
-                self._result(*queue_history_clear(has_printer, printer_id, status, location, label, owner))
+                self._result(*queue_history_clear(has_printer, printer_id, status, location, label, owner,
+                                                  read_caller))
                 return True
             if not segs:
                 res = self._authorize(("queue:create",))
@@ -22662,7 +22828,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = read_json_body()
                 if payload is None:
                     return True
-                self._result(*queue_reorder(payload))
+                self._result(*queue_reorder(payload, res["caller"]))
                 return True
             if len(segs) == 3 and segs[0] == "printer" and segs[2] == "resume":
                 if not re.fullmatch(r"-?\d{1,18}", segs[1]):
@@ -22672,14 +22838,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
-                self._result(*queue_resume_printer(int(segs[1])))
+                self._result(*queue_resume_printer(int(segs[1]), res["caller"]))
                 return True
             if len(segs) == 3 and segs[0] == "model" and segs[2] == "resume":
                 res = self._authorize(("queue:update_all",))
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
-                self._result(*queue_resume_model(unquote(segs[1])))
+                self._result(*queue_resume_model(unquote(segs[1]), res["caller"]))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 \
                     and segs[1] in ("start-now", "stop", "start"):
@@ -22715,6 +22881,10 @@ class Handler(BaseHTTPRequestHandler):
                 actor = {
                     "auth_enabled": bool(caller.get("auth_enabled")),
                     "via_api_key": bool(caller.get("via_api_key")),
+                    "via_jwt": bool(caller.get("via_jwt")),
+                    "is_admin": bool(caller.get("is_admin")),
+                    "api_key_id": caller.get("api_key_id"),
+                    "username": caller.get("username", ""),
                     "has_user": bool(caller.get("has_user")),
                     "user_id": int(caller.get("user_id") or 0),
                 }

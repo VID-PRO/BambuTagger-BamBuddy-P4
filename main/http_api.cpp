@@ -3959,8 +3959,13 @@ void queue_actor_from(const std::string &authorization, const std::string &api_k
   *actor = {};
   actor->auth_enabled = caller.auth_enabled;
   actor->via_api_key = caller.via_api_key;
+  actor->via_jwt = caller.via_jwt;
   actor->has_user = caller.has_user;
+  actor->is_admin = caller.is_admin;
+  actor->has_api_key = caller.has_api_key;
   actor->user_id = caller.user_id;
+  actor->api_key_id = caller.api_key_id;
+  std::snprintf(actor->username, sizeof(actor->username), "%.99s", caller.username);
   actor->can_archive_read_all = request_caller_can(authorization, api_key, "archives:read_all");
   actor->can_archive_reprint_all = request_caller_can(authorization, api_key, "archives:reprint_all");
   actor->can_archive_reprint_own = request_caller_can(authorization, api_key, "archives:reprint_own");
@@ -3976,10 +3981,16 @@ void queue_actor_from(const std::string &authorization, const std::string &api_k
 // update rules need (review gate, clears_plate permission).
 void queue_actor_from_access(httpd_req_t *req, const OwnershipAccess &access, bam_queue_actor_t *actor) {
   *actor = {};
+  const bam_auth_caller_t &caller = access.caller;
   actor->auth_enabled = access.auth_enabled;
   actor->via_api_key = access.via_api_key;
+  actor->via_jwt = caller.via_jwt;
   actor->has_user = access.user_id > 0;
+  actor->is_admin = caller.is_admin;
+  actor->has_api_key = caller.has_api_key;
   actor->user_id = access.user_id;
+  actor->api_key_id = caller.api_key_id;
+  std::snprintf(actor->username, sizeof(actor->username), "%.99s", caller.username);
   const std::string authorization = get_header(req, "Authorization");
   const std::string api_key = get_header(req, "X-API-Key");
   actor->can_start_unreviewed = request_caller_can(authorization, api_key, "queue:start_unreviewed");
@@ -4065,7 +4076,7 @@ esp_err_t queue_batches_list_handler(httpd_req_t *req) {
   const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
   int status_code = 500;
   cJSON *resp = bam_queue_batches_list_json(status.c_str(), has_es ? ext_source.c_str() : nullptr,
-                                            has_er ? ext_ref.c_str() : nullptr, owner, &status_code);
+                                            has_er ? ext_ref.c_str() : nullptr, owner, &access.caller, &status_code);
   return send_api_result(req, resp, status_code, false);
 }
 
@@ -4080,7 +4091,7 @@ esp_err_t queue_batch_get_handler(httpd_req_t *req) {
   if (!ownership_gate(req, "queue:read_all", "queue:read_own", &access, &send_err)) return send_err;
   const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
   int status = 500;
-  cJSON *resp = bam_queue_batch_get_json(batch_id, owner, &status);
+  cJSON *resp = bam_queue_batch_get_json(batch_id, owner, &access.caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -4128,10 +4139,11 @@ esp_err_t queue_batch_delete_handler(httpd_req_t *req) {
     return send_error_json(req, 404, "Not Found");
   }
   static const char *const perms[] = {"queue:delete_all"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_queue_batch_delete_json(batch_id, &status);
+  cJSON *resp = bam_queue_batch_delete_json(batch_id, &caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -4180,7 +4192,7 @@ esp_err_t queue_todo_handler(httpd_req_t *req) {
   const bool can_start_unreviewed = queue_permission_allowed(req, "queue:start_unreviewed");
   int status = 500;
   cJSON *resp = bam_queue_todo_json(owner, access.auth_enabled, can_update_all, can_update_own,
-                                    can_start_unreviewed, access.user_id, &status);
+                                    can_start_unreviewed, access.user_id, &access.caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -4219,7 +4231,8 @@ esp_err_t queue_history_get_handler(httpd_req_t *req) {
   const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
   int status = 500;
   cJSON *resp = bam_queue_history_json(has_printer, printer_id, status_filter.c_str(), location.c_str(),
-                                       label.c_str(), sort_by.c_str(), reverse, limit, offset, owner, &status);
+                                       label.c_str(), sort_by.c_str(), reverse, limit, offset, owner, &access.caller,
+                                       &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -4246,7 +4259,7 @@ esp_err_t queue_history_clear_handler(httpd_req_t *req) {
   }
   int status = 500;
   cJSON *resp = bam_queue_history_clear_json(has_printer, printer_id, status_filter.c_str(), location.c_str(),
-                                             label.c_str(), owner, &status);
+                                             label.c_str(), owner, &read_access.caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -4270,7 +4283,7 @@ esp_err_t queue_list_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_queue_list_json(has_printer, printer_id, has_tm, target_model.c_str(),
                                     has_status ? status_csv.c_str() : nullptr,
-                                    access.read_all ? 0 : access.user_id, &status);
+                                    access.read_all ? 0 : access.user_id, &access.caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -4297,7 +4310,7 @@ esp_err_t queue_get_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "queue:read_all", "queue:read_own", &access, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_queue_get_json(id, &status);
+  cJSON *resp = bam_queue_get_json(id, &access.caller, &status);
   if (status == 200 && !queue_owned(resp, access)) {
     cJSON_Delete(resp);
     return send_error_json(req, 404, "Queue item not found");
@@ -4355,12 +4368,13 @@ esp_err_t queue_duplicate_handler(httpd_req_t *req) {
 
 esp_err_t queue_reorder_handler(httpd_req_t *req) {
   static const char *const perms[] = {"queue:update_all"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_queue_reorder_json(doc, &status);
+  cJSON *resp = bam_queue_reorder_json(doc, &caller, &status);
   cJSON_Delete(doc);
   return send_api_result(req, resp, status, false);
 }
@@ -4372,19 +4386,21 @@ esp_err_t queue_post_handler(httpd_req_t *req) {
     int64_t printer_id = 0;
     if (!parse_signed_int_str(segs[1], &printer_id)) return send_error_json(req, 404, "Not Found");
     static const char *const perms[] = {"queue:update_all"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
     int status = 500;
-    cJSON *resp = bam_queue_resume_printer_json(printer_id, &status);
+    cJSON *resp = bam_queue_resume_printer_json(printer_id, &caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 3 && segs[0] == "model" && segs[2] == "resume") {
     static const char *const perms[] = {"queue:update_all"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
     const std::string model = url_decode_path(segs[1]);
     int status = 500;
-    cJSON *resp = bam_queue_resume_model_json(model.c_str(), &status);
+    cJSON *resp = bam_queue_resume_model_json(model.c_str(), &caller, &status);
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
