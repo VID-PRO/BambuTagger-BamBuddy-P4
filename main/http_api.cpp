@@ -2466,6 +2466,18 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "reprint") {
+    static const char *const perms[] = {"queue:create"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    std::string v;
+    int64_t printer_id = 0;
+    if (!query_value(req, "printer_id", v) || !parse_signed_int_str(v, &printer_id)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    return send_error_json(req, 410,
+                           "Direct archive reprint has been removed. Create a print queue item with POST /queue/.");
+  }
   if (segs.size() == 1 && segs[0] == "no-3mf-warning") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -3080,6 +3092,29 @@ esp_err_t queue_post_handler(httpd_req_t *req) {
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) &&
+      (segs[1] == "start-now" || segs[1] == "stop" || segs[1] == "start")) {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "queue:update_all", "queue:update_own", &access, &send_err)) return send_err;
+    bool skip_check = false;
+    if (segs[1] == "start") {
+      std::string v;
+      if (query_value(req, "skip_filament_check", v) && !parse_bool_query_value(v, &skip_check)) {
+        return send_error_json(req, 422, "Invalid request");
+      }
+    }
+    bam_queue_actor_t actor = {};
+    queue_actor_from_access(req, access, &actor);
+    int status = 500;
+    int64_t closed_archive = 0;
+    cJSON *resp = nullptr;
+    if (segs[1] == "start-now") resp = bam_queue_start_now_json(id, &actor, access.read_all, &status);
+    else if (segs[1] == "stop") resp = bam_queue_stop_json(id, &actor, access.read_all, &closed_archive, &status);
+    else resp = bam_queue_start_json(id, &actor, access.read_all, skip_check, &status);
+    if (closed_archive > 0) ws_archive_updated_by_id(closed_archive);
+    return send_api_result(req, resp, status, false);
+  }
   if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "cancel")) {
     return send_error_json(req, 404, "Not Found");
   }

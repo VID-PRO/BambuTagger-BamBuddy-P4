@@ -274,6 +274,17 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `library_files_changed` via `/api/v1/ws`, `docs/REALTIME.md`): archive upload/patch/
       favorite/delete/source/F3D/upload-source and library mutation broadcasts; simulator +
       `tests/test_simulator_realtime_archive_library.py`.
+- [x] **Phase 2c: queue manual start DB path** (`POST /queue/{id}/start`, `docs/QUEUE.md`):
+      ownership/claim, review gate, pending-only check, `skip_filament_check` query/flag,
+      `manual_start`/`filament_short` clear, updated item response; simulator +
+      `tests/test_simulator_queue_start.py`.
+- [x] **Phase 2c: queue start-now + stop DB paths** (`POST /queue/{id}/start-now`,
+      `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
+      offline cancellation queue/archive reconciliation + archive_updated event; simulator +
+      `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive reprint deprecation stub** (`POST /archives/{id}/reprint`):
+      `queue:create` gate, required `printer_id` query validation, fixed `410` detail;
+      simulator + `tests/test_simulator_archive_reprint.py`.
 - [x] **Phase 2c: archive F3D attachment** (`POST/GET/DELETE /api/v1/archives/{id}/f3d`,
       `docs/ARCHIVES.md`): `.f3d` upload under `f3d/`, replacement and delete clearing
       `f3d_path`, download with octet-stream/stored disposition, ownership/API-key gates;

@@ -322,6 +322,15 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   unknown ids, non-pending/ownership skips, printer rebind/mismatch/same-printer/null-printer
   resolution clearing, message composition, review-gate and clears_plate pre-check permissions,
   own-only/update-all/API-key gates and SD-missing paths
+- `tests/test_simulator_queue_start.py` - queue start flag/query parsing, pending clearing
+  skip persistence, status errors, review gate, own-only/unowned claim/ownership, API-key
+  scopes and SD-missing paths
+- `tests/test_simulator_queue_start_stop.py` - start-now not-preheating 409/ownership/404,
+  stop pending/status errors, printing cancellation offline error message + archive
+  reconcile/archive_updated event, non-printing archive untouched, own-only/update-all/API-key
+  gates and SD-missing paths
+- `tests/test_simulator_archive_reprint.py` - legacy reprint stub query validation, 410 detail,
+  malformed id 404, `queue:create` permission and API-key `can_queue` gates
 - `tests/test_simulator_realtime_archive_library.py` - WebSocket delivery of archive_created
   (printer/null), archive_updated on PATCH/favorite/source/F3D/upload-source/delete, and
   library_files_changed for file/folder/trash mutations plus JWT ws-token connection; GETs

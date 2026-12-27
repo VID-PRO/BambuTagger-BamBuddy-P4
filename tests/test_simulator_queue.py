@@ -461,7 +461,8 @@ class QueueTestCase(unittest.TestCase):
                          (400, {"detail": "Can only update pending items"}))
         self.assertEqual(self.req("POST", "/api/v1/queue/9999/cancel")[:2],
                          (404, {"detail": "Queue item not found"}))
-        self.assertEqual(self.req("POST", f"/api/v1/queue/{q4['id']}/start")[:2], (404, {"detail": "Not Found"}))
+        self.assertEqual(self.req("POST", f"/api/v1/queue/{q4['id']}/start")[:2],
+                         (400, {"detail": "Can only start pending items, current status: 'cancelled'"}))
         # Reorder keeps cancelled rows untouched (position stays 2).
         self.req("POST", "/api/v1/queue/reorder", payload={"items": [{"id": q4["id"], "position": 99}]})
         self.assertEqual(self.req("GET", f"/api/v1/queue/{q4['id']}")[1]["position"], 2)

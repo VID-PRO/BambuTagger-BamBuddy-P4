@@ -10532,6 +10532,83 @@ def queue_resume_model(model: object) -> tuple[int, object]:
     return 200, {"acknowledged": int(acknowledged), "printers": len(ids)}
 
 
+def queue_start(item_id: int, actor: dict | None, can_modify_all: bool,
+                skip_filament_check: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Queue item not found"}
+        uid = _queue_actor_user(actor)
+        if (not can_modify_all and actor and actor.get("auth_enabled")
+                and row["created_by_id"] is not None
+                and (uid <= 0 or row["created_by_id"] != uid)):
+            return 403, {"detail": "You can only start your own queue items"}
+        may_start = (can_modify_all or not actor or not actor.get("auth_enabled")
+                     or (not _queue_review_required(actor)
+                         and (row["created_by_id"] is None or row["created_by_id"] == uid)))
+        if not may_start:
+            return 403, {"detail": "This job waits for review: someone who can manage all queue jobs has to start it"}
+        if (row["status"] or "pending") != "pending":
+            return 400, {"detail": f"Can only start pending items, current status: '{row['status']}'"}
+        con.execute(
+            "UPDATE print_queue SET manual_start = 0, filament_short = 0, "
+            "skip_filament_check = CASE WHEN ? THEN 1 ELSE skip_filament_check END, "
+            "created_by_id = COALESCE(created_by_id, ?) WHERE id = ?",
+            (1 if skip_filament_check else 0, uid if uid > 0 else None, item_id))
+        con.commit()
+    finally:
+        con.close()
+    return queue_get(item_id)
+
+
+def queue_start_now(item_id: int, actor: dict | None, can_modify_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        return 404, {"detail": "Queue item not found"}
+    if not can_modify_all and not _queue_actor_owns(actor, row):
+        return 403, {"detail": "You can only start your own queue items"}
+    return 409, {"detail": "This job is not preheating"}
+
+
+def queue_stop(item_id: int, actor: dict | None, can_modify_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Queue item not found"}
+        if not can_modify_all and not _queue_actor_owns(actor, row):
+            return 403, {"detail": "You can only stop your own queue items"}
+        status = row["status"] or "pending"
+        if status != "printing":
+            return 400, {"detail": f"Can only stop items that are printing, current status: '{status}'"}
+        con.execute("UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP, "
+                    "error_message = 'Stopped by user (printer was offline)' WHERE id = ?", (item_id,))
+        closed = None
+        if row["archive_id"] is not None:
+            cur = con.execute("UPDATE print_archives SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP, "
+                              "failure_reason = 'userCancelled' WHERE id = ? AND status = 'printing'",
+                              (row["archive_id"],))
+            if cur.rowcount > 0:
+                closed = int(row["archive_id"])
+        con.commit()
+    finally:
+        con.close()
+    if closed is not None:
+        _ws_archive_updated_by_id(closed)
+    return 200, {"message": "Queue item cancelled (printer was offline)"}
+
+
 def queue_delete(item_id: int, actor: dict, can_modify_all: bool) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -12714,6 +12791,17 @@ class Handler(BaseHTTPRequestHandler):
                 ws_broadcast_archive_updated(ws_pid)
             return True
         if method == "POST":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "reprint":
+                res = self._authorize(("queue:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                raw_pid = params.get("printer_id")
+                if raw_pid is None or not re.match(r"^-?\d{1,18}$", raw_pid or ""):
+                    self._error(422, "Invalid request")
+                    return True
+                self._error(410, "Direct archive reprint has been removed. Create a print queue item with POST /queue/.")
+                return True
             if segs == ["purge"]:
                 res = self._authorize(("archives:purge",))
                 if not res["allowed"]:
@@ -14341,6 +14429,31 @@ class Handler(BaseHTTPRequestHandler):
                     gate_failure(res)
                     return True
                 self._result(*queue_resume_model(unquote(segs[1])))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 \
+                    and segs[1] in ("start-now", "stop", "start"):
+                item_id = int(segs[0])
+                access = ownership("queue:update_all", "queue:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                skip_flag = False
+                if segs[1] == "start" and "skip_filament_check" in params:
+                    lowered = params["skip_filament_check"].lower()
+                    if lowered in ("true", "1", "yes", "on"):
+                        skip_flag = True
+                    elif lowered in ("false", "0", "no", "off"):
+                        skip_flag = False
+                    else:
+                        self._error(422, "Invalid request")
+                        return True
+                actor = build_actor(caller)
+                if segs[1] == "start-now":
+                    self._result(*queue_start_now(item_id, actor, read_all))
+                elif segs[1] == "stop":
+                    self._result(*queue_stop(item_id, actor, read_all))
+                else:
+                    self._result(*queue_start(item_id, actor, read_all, skip_flag))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "cancel":
                 item_id = int(segs[0])

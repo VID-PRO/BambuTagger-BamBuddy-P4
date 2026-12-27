@@ -445,6 +445,19 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `archive_updated` on PATCH/favorite/delete/source/F3D/upload-source, `library_files_changed`
   on library file/folder/tag/variant/move/bulk/purge/trash mutations (GETs/settings silent);
   simulator + `tests/test_simulator_realtime_archive_library.py`
+- [x] Archive reprint deprecation stub (`POST /api/v1/archives/{id}/reprint?printer_id=N`):
+  `queue:create` gate (API keys `can_queue`), required signed-int `printer_id` query (`422
+  Invalid request`), fixed `410 Direct archive reprint has been removed...` response; simulator
+  + `tests/test_simulator_archive_reprint.py`
+- [x] Queue start-now + stop DB paths (`POST /api/v1/queue/{id}/start-now|stop`; schema stays
+  v15 / 30 tables): ownership/404 checks, start-now 409 not-preheating, stop printing-only
+  validation + offline cancellation error/`completed_at`, linked printing archive cancelled
+  with `userCancelled` + archive_updated event, API-key scopes; simulator +
+  `tests/test_simulator_queue_start_stop.py`
+- [x] Queue manual start DB path (`POST /api/v1/queue/{id}/start`; schema stays v15 / 30
+  tables): ownership + review gate, pending-only validation, `skip_filament_check` query/flag
+  persistence, clears `manual_start`/`filament_short`, claims unowned `created_by_id`,
+  returns updated item; simulator + `tests/test_simulator_queue_start.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

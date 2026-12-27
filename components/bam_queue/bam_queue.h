@@ -60,6 +60,19 @@ cJSON *bam_queue_resume_printer_json(int64_t printer_id, int *status);
 cJSON *bam_queue_resume_model_json(const char *model, int *status);
 cJSON *bam_queue_delete_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
 cJSON *bam_queue_cancel_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
+// POST /queue/{id}/start-now: ownership check then 409 This job is not preheating
+// (no scheduler preheat stage exists on the P4).
+cJSON *bam_queue_start_now_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
+// POST /queue/{id}/stop: printing items only; printer offline in this slice ->
+// queue cancelled with offline error, printing linked archive marked cancelled
+// (closed_archive_id out for archive_updated broadcast).
+cJSON *bam_queue_stop_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all,
+                           int64_t *closed_archive_id, int *status);
+// POST /queue/{id}/start: ownership (unowned claimable by own-only callers), review
+// gate, pending-only check, clears manual_start/filament_short, persists
+// skip_filament_check and claims created_by_id; returns the updated queue item.
+cJSON *bam_queue_start_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all,
+                            bool skip_filament_check, int *status);
 cJSON *bam_queue_reorder_json(const cJSON *body, int *status);
 
 #ifdef __cplusplus

@@ -2257,6 +2257,122 @@ cJSON *bam_queue_cancel_json(int64_t item_id, const bam_queue_actor_t *actor, bo
   return o;
 }
 
+
+cJSON *bam_queue_start_now_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  QueueRow q;
+  if (!fetch_queue_locked(db, item_id, &q)) return status_error(404, "Queue item not found", status);
+  if (!can_modify_all && !actor_owns(actor, q.has_created_by, q.created_by_id)) {
+    return status_error(403, "You can only start your own queue items", status);
+  }
+  return status_error(409, "This job is not preheating", status);
+}
+
+cJSON *bam_queue_stop_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all,
+                           int64_t *closed_archive_id, int *status) {
+  if (closed_archive_id != nullptr) *closed_archive_id = 0;
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  QueueRow q;
+  if (!fetch_queue_locked(db, item_id, &q)) return status_error(404, "Queue item not found", status);
+  if (!can_modify_all && !actor_owns(actor, q.has_created_by, q.created_by_id)) {
+    return status_error(403, "You can only stop your own queue items", status);
+  }
+  if (q.status != "printing") {
+    const std::string detail = "Can only stop items that are printing, current status: '" + q.status + "'";
+    return status_error(400, detail.c_str(), status);
+  }
+  if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to stop queue item", status);
+  }
+  bool ok = true;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP, "
+                           "error_message = 'Stopped by user (printer was offline)' WHERE id = ?1;",
+                           -1, &st, nullptr) != SQLITE_OK) ok = false;
+    else {
+      sqlite3_bind_int64(st, 1, item_id);
+      ok = sqlite3_step(st) == SQLITE_DONE;
+      sqlite3_finalize(st);
+    }
+  }
+  int64_t closed = 0;
+  if (ok && q.has_archive) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "UPDATE print_archives SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP, "
+                           "failure_reason = 'userCancelled' WHERE id = ?1 AND status = 'printing';",
+                           -1, &st, nullptr) != SQLITE_OK) ok = false;
+    else {
+      sqlite3_bind_int64(st, 1, q.archive_id);
+      ok = sqlite3_step(st) == SQLITE_DONE;
+      if (ok && sqlite3_changes(db) > 0) closed = q.archive_id;
+      sqlite3_finalize(st);
+    }
+  }
+  if (!ok || sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    return status_error(500, "Failed to stop queue item", status);
+  }
+  if (closed_archive_id != nullptr) *closed_archive_id = closed;
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "message", "Queue item cancelled (printer was offline)");
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+
+cJSON *bam_queue_start_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all,
+                            bool skip_filament_check, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  QueueRow q;
+  if (!fetch_queue_locked(db, item_id, &q)) return status_error(404, "Queue item not found", status);
+  const int64_t uid = actor_user_id(actor);
+  if (!can_modify_all && actor != nullptr && actor->auth_enabled && q.has_created_by &&
+      (uid <= 0 || q.created_by_id != uid)) {
+    return status_error(403, "You can only start your own queue items", status);
+  }
+  const bool may_start = can_modify_all || actor == nullptr || !actor->auth_enabled ||
+                         (!review_required_for(actor) && (!q.has_created_by || q.created_by_id == uid));
+  if (!may_start) {
+    return status_error(403, "This job waits for review: someone who can manage all queue jobs has to start it",
+                        status);
+  }
+  if (q.status != "pending") {
+    const std::string detail = "Can only start pending items, current status: '" + q.status + "'";
+    return status_error(400, detail.c_str(), status);
+  }
+  sqlite3_stmt *st = nullptr;
+  const char *sql =
+      "UPDATE print_queue SET manual_start = 0, filament_short = 0, "
+      "skip_filament_check = CASE WHEN ?1 THEN 1 ELSE skip_filament_check END, "
+      "created_by_id = COALESCE(created_by_id, ?2) WHERE id = ?3;";
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to start queue item", status);
+  }
+  sqlite3_bind_int(st, 1, skip_filament_check ? 1 : 0);
+  if (uid > 0) sqlite3_bind_int64(st, 2, uid); else sqlite3_bind_null(st, 2);
+  sqlite3_bind_int64(st, 3, item_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) return status_error(500, "Failed to start queue item", status);
+  return fetch_queue_json_locked(db, item_id, status);
+}
+
 cJSON *bam_queue_reorder_json(const cJSON *body, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
