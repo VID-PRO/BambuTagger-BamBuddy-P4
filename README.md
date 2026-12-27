@@ -515,6 +515,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Archive slim events (`GET /api/v1/archives/slim`): per-run print-log events joined
   with archive estimates, actual-time fallback, date/paging/created_by filters and
   `stats:filter_by_user` gate; simulator + `tests/test_simulator_archive_slim.py`
+- [x] Failure analysis (`GET /api/v1/archives/analysis/failures`): rates, rejects/failures
+  breakdowns incl. deleted-printer names, 24h histogram, recent failures, weekly trend,
+  date/days/project/user filters + `stats:filter_by_user` gate; simulator +
+  `tests/test_simulator_failure_analysis.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

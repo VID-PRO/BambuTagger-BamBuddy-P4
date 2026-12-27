@@ -123,6 +123,12 @@ cJSON *bam_archives_prints_json(const char *date_from, const char *date_to, bool
 // archive print_time_seconds; plate_estimates fallback to the file figure).
 cJSON *bam_archives_slim_json(const char *date_from, const char *date_to, bool has_created_by,
                               int64_t created_by_id, int limit, int offset, int *status);
+// GET /archives/analysis/failures: FailureAnalysisService over print_log_entries
+// (counts, rates, rejects, breakdowns, recent failures, weekly trend).
+cJSON *bam_archives_failure_analysis_json(bool has_days, int64_t days, const char *date_from, const char *date_to,
+                                          bool has_printer, int64_t printer_id, bool has_project,
+                                          int64_t project_id, bool has_created_by, int64_t created_by_id,
+                                          int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

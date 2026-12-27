@@ -329,6 +329,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   stop pending/status errors, printing cancellation offline error message + archive
   reconcile/archive_updated event, non-printing archive untouched, own-only/update-all/API-key
   gates and SD-missing paths
+- `tests/test_simulator_failure_analysis.py` - failure analysis counts/rates/breakdowns/recent/
+  weekly trend, deleted-printer names, project soft-delete + user filters, auth/API keys
 - `tests/test_simulator_archive_slim.py` - `/archives/slim` per-run events, archive estimate join,
   trusted duration 0, date/limit/created_by filters + stats:filter_by_user gate
 - `tests/test_simulator_archive_prints.py` - run timelapse media-token serving + safety checks,

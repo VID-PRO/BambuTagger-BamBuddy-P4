@@ -8357,6 +8357,170 @@ def archive_run_timelapse(archive_id: int, run_id: int) -> tuple[int, object]:
                  "filename": f"{archive['print_name'] or 'timelapse'}{suffix}"}
 
 
+def _parse_date_only(raw: str) -> datetime.datetime | None:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        return None
+    try:
+        d = datetime.date.fromisoformat(raw)
+    except ValueError:
+        return None
+    return datetime.datetime(d.year, d.month, d.day)
+
+
+def failure_analysis(days: int | None, date_from: str | None, date_to: str | None,
+                     printer_id: int | None, project_id: int | None,
+                     created_by_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    non_date = ["status != 'running'"]
+    non_args: list[object] = []
+    if printer_id:
+        non_date.append("printer_id = ?")
+        non_args.append(printer_id)
+    con = db_connect()
+    try:
+        if project_id:
+            archive_ids = [int(r["id"]) for r in con.execute(
+                "SELECT id FROM print_archives WHERE project_id = ? AND deleted_at IS NULL",
+                (project_id,)).fetchall()]
+            if archive_ids:
+                non_date.append("archive_id IN (" + ",".join("?" for _ in archive_ids) + ")")
+                non_args.extend(archive_ids)
+            else:
+                non_date.append("1 = 0")
+        if created_by_id is not None:
+            if created_by_id == -1:
+                non_date.append("created_by_id IS NULL")
+            else:
+                non_date.append("created_by_id = ?")
+                non_args.append(created_by_id)
+        base = list(non_date)
+        base_args = list(non_args)
+        if date_from or date_to:
+            if date_from:
+                dt_from = _parse_date_only(date_from)
+                if dt_from is None:
+                    return 422, {"detail": "Invalid request"}
+                base.append("created_at >= ?")
+                base_args.append(dt_from.strftime("%Y-%m-%d %H:%M:%S"))
+            if date_to:
+                dt_to = _parse_date_only(date_to)
+                if dt_to is None:
+                    return 422, {"detail": "Invalid request"}
+                end = dt_to + datetime.timedelta(days=1) - datetime.timedelta(seconds=1)
+                base.append("created_at <= ?")
+                base_args.append(end.strftime("%Y-%m-%d %H:%M:%S"))
+            range_start = dt_from if date_from else now - datetime.timedelta(days=365)
+            range_end = end if date_to else now
+            effective_days = max((range_end - range_start).days, 1)
+        else:
+            effective_days = days if days is not None else 30
+            cutoff = now - datetime.timedelta(days=effective_days)
+            base.append("created_at >= ?")
+            base_args.append(cutoff.strftime("%Y-%m-%d %H:%M:%S"))
+        where = " AND ".join(base)
+
+        def count(extra: str = "", extra_args: list[object] | None = None) -> int:
+            clause = where + ((" AND " + extra) if extra else "")
+            return int(con.execute(f"SELECT COUNT(*) FROM print_log_entries WHERE {clause}",
+                                   [*base_args, *(extra_args or [])]).fetchone()[0])
+
+        total_prints = count()
+        successful = count("status = 'completed'")
+        failed = count("status IN ('failed', 'aborted')")
+        rejected = count("status = 'completed' AND user_verdict = 'reject'")
+        outcome = successful + failed
+        failure_rate = (failed / outcome * 100) if outcome > 0 else 0
+        yield_rate = ((successful - rejected) / outcome * 100) if outcome > 0 else 0
+
+        def grouped(select_expr: str, extra: str, extra_args: list[object] | None = None,
+                    label_unknown: bool = True) -> dict[str, int]:
+            clause = where + (" AND " + extra if extra else "")
+            rows = con.execute(
+                f"SELECT {select_expr}, COUNT(*) AS c FROM print_log_entries WHERE {clause} "
+                f"GROUP BY {select_expr} ORDER BY c DESC", [*base_args, *(extra_args or [])]).fetchall()
+            out: dict[str, int] = {}
+            for r in rows:
+                key = r[0]
+                if label_unknown:
+                    name = key if key else "Unknown"
+                else:
+                    name = key
+                out[name] = int(r["c"])
+            return out
+
+        rejects_by_reason = grouped("failure_reason", "status = 'completed' AND user_verdict = 'reject'")
+        failures_by_reason = grouped("failure_reason", "status IN ('failed', 'aborted')")
+        failures_by_filament = grouped("filament_type", "status IN ('failed', 'aborted')")
+        failures_by_printer_id = grouped("printer_id", "status IN ('failed', 'aborted') AND printer_id IS NOT NULL",
+                                         label_unknown=False)
+        names: dict[int, str] = {}
+        for r in con.execute("SELECT id, name FROM printers").fetchall():
+            names[int(r["id"])] = r["name"]
+        for pid in failures_by_printer_id:
+            if int(pid) not in names:
+                row = con.execute("SELECT printer_name FROM print_log_entries WHERE printer_id = ? "
+                                  "AND printer_name IS NOT NULL ORDER BY id DESC LIMIT 1", (int(pid),)).fetchone()
+                if row is not None:
+                    names[int(pid)] = row["printer_name"]
+        failures_by_printer = {names.get(int(pid), f"Printer {pid}"): cnt
+                               for pid, cnt in failures_by_printer_id.items()}
+        failures_by_hour = {str(h): 0 for h in range(24)}
+        clause = where + " AND status IN ('failed', 'aborted') AND started_at IS NOT NULL"
+        for r in con.execute(f"SELECT started_at FROM print_log_entries WHERE {clause}", base_args).fetchall():
+            try:
+                hour = int(str(r["started_at"])[11:13])
+            except ValueError:
+                continue
+            if 0 <= hour < 24:
+                failures_by_hour[str(hour)] += 1
+        recent_rows = con.execute(
+            "SELECT archive_id, print_name, failure_reason, filament_type, printer_id, created_at "
+            f"FROM print_log_entries WHERE {where} AND status IN ('failed', 'aborted') "
+            "ORDER BY created_at DESC LIMIT 10", base_args).fetchall()
+        recent_failures = [{
+            "id": int(r["archive_id"]) if r["archive_id"] is not None else None,
+            "print_name": r["print_name"], "failure_reason": r["failure_reason"],
+            "filament_type": r["filament_type"],
+            "printer_id": int(r["printer_id"]) if r["printer_id"] is not None else None,
+            "created_at": _iso(r["created_at"]),
+        } for r in recent_rows]
+        trend: list[dict] = []
+        num_weeks = max(effective_days // 7, 1)
+        non_where = " AND ".join(non_date)
+        for i in range(num_weeks):
+            week_end = now - datetime.timedelta(weeks=i)
+            week_start = week_end - datetime.timedelta(weeks=1)
+            week_clause = (non_where + " AND created_at >= ? AND created_at < ?")
+            week_args = [*non_args, week_start.strftime("%Y-%m-%d %H:%M:%S"),
+                         week_end.strftime("%Y-%m-%d %H:%M:%S")]
+            w_total = int(con.execute(f"SELECT COUNT(*) FROM print_log_entries WHERE {week_clause}",
+                                      week_args).fetchone()[0])
+            w_succ = int(con.execute(
+                f"SELECT COUNT(*) FROM print_log_entries WHERE {week_clause} AND status = 'completed'",
+                week_args).fetchone()[0])
+            w_fail = int(con.execute(
+                f"SELECT COUNT(*) FROM print_log_entries WHERE {week_clause} "
+                "AND status IN ('failed', 'aborted')", week_args).fetchone()[0])
+            w_outcome = w_succ + w_fail
+            w_rate = (w_fail / w_outcome * 100) if w_outcome > 0 else 0
+            trend.append({"week_start": week_start.date().isoformat(), "total_prints": w_total,
+                          "failed_prints": w_fail, "failure_rate": round(w_rate, 1)})
+    finally:
+        con.close()
+    trend.reverse()
+    return 200, {
+        "period_days": effective_days, "total_prints": total_prints,
+        "failed_prints": failed, "failure_rate": round(failure_rate, 1),
+        "rejected_prints": rejected, "yield_rate": round(yield_rate, 1),
+        "rejects_by_reason": rejects_by_reason, "failures_by_reason": failures_by_reason,
+        "failures_by_filament": failures_by_filament,
+        "failures_by_printer": failures_by_printer, "failures_by_hour": failures_by_hour,
+        "recent_failures": recent_failures, "trend": trend,
+    }
+
+
 def archives_slim(date_from: str | None, date_to: str | None, has_created_by: bool,
                   created_by_id: int | None, limit: int, offset: int) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
@@ -13625,6 +13789,38 @@ class Handler(BaseHTTPRequestHandler):
                 owner = None if read_all else (archive_user(caller) or -1)
                 self._result(*archives_search(q, has_printer, printer_id, has_project, project_id, status_filter,
                                               owner, limit, offset))
+                return True
+            if segs == ["analysis", "failures"]:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if "tz" in params and len(params["tz"]) > 64:
+                    self._error(422, "Invalid request")
+                    return True
+                for key in ("date_from", "date_to"):
+                    if key in params and _parse_date_only(params[key]) is None:
+                        self._error(422, "Invalid request")
+                        return True
+                try:
+                    days = int(params["days"]) if "days" in params else None
+                    printer_id = int(params["printer_id"]) if "printer_id" in params else None
+                    project_id = int(params["project_id"]) if "project_id" in params else None
+                    has_cb = "created_by_id" in params
+                    created_by_id = int(params["created_by_id"]) if has_cb else None
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                if has_cb:
+                    perm = self._authorize(("stats:filter_by_user",))
+                    if not perm["allowed"]:
+                        self._error(403, "Permission stats:filter_by_user required")
+                        return True
+                if not read_all:
+                    created_by_id = archive_user(caller) or -1
+                status, body = failure_analysis(days, params.get("date_from"), params.get("date_to"),
+                                                printer_id, project_id, created_by_id)
+                self._result(status, body)
                 return True
             if segs == ["slim"]:
                 access = ownership("archives:read_all", "archives:read_own")

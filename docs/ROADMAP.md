@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: failure analysis** (`GET /archives/analysis/failures`): failure/yield
+      rates, rejects/failures by reason/filament/printer (historic name fallback), 24h
+      histogram, recent failures, weekly trend, date/days/project/user filters and
+      `stats:filter_by_user` gate; simulator + `tests/test_simulator_failure_analysis.py`.
 - [x] **Phase 2c: archive slim events** (`GET /archives/slim`): per-run print-log events
       joined with archive time estimates, duration fallback, date/limit/offset/created_by
       filters + `stats:filter_by_user` gate and ownership pinning; simulator +
