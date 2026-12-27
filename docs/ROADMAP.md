@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive bulk upload** (`POST /archives/upload-bulk`): multi-`files`
+      multipart parsing, per-file `.3mf`/ZIP validation, mixed success/error index reports,
+      prefer-filename/printer/owner handling and `archive_created` events; simulator +
+      `tests/test_simulator_archive_upload_bulk.py`.
 - [x] **Phase 2c: archive hash backfill** (`POST /archives/backfill-hashes`): SHA-256 for
       NULL `content_hash` rows with per-id File not found errors, idempotence, soft-deleted
       inclusion; simulator + `tests/test_simulator_archive_backfill_hashes.py`.

@@ -1974,6 +1974,49 @@ esp_err_t archives_list_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// Extracts every file part named `field_name` from a multipart/form-data body.
+// Returns false only when the multipart structure itself is unreadable; an
+// empty `out` means the structure parsed but carried no matching file part.
+bool parse_multipart_named_files(const std::string &content_type, const std::string &body, const char *field_name,
+                                 std::vector<MultipartFile> *out) {
+  std::string boundary;
+  if (!header_param(content_type, "boundary", boundary) || boundary.empty()) return false;
+  const std::string delim = "--" + boundary;
+  size_t pos = body.find(delim);
+  if (pos == std::string::npos) return false;
+  for (;;) {
+    size_t p = pos + delim.size();
+    if (p + 1 < body.size() && body[p] == '-' && body[p + 1] == '-') break;
+    if (p + 1 < body.size() && body[p] == '\r' && body[p + 1] == '\n') p += 2;
+    else if (p < body.size() && body[p] == '\n') p += 1;
+    else break;
+    const size_t hdr_end = body.find("\r\n\r\n", p);
+    if (hdr_end == std::string::npos) return false;
+    const size_t data_start = hdr_end + 4;
+    const size_t next = body.find("\r\n" + delim, data_start);
+    if (next == std::string::npos) return false;
+    const std::string headers = body.substr(p, hdr_end - p);
+    const std::string lower_headers = archive_lower(headers);
+    const size_t cd_pos = lower_headers.find("content-disposition:");
+    if (cd_pos != std::string::npos) {
+      size_t cd_end = headers.find("\r\n", cd_pos);
+      if (cd_end == std::string::npos) cd_end = headers.size();
+      const std::string disp = headers.substr(cd_pos, cd_end - cd_pos);
+      std::string name, filename;
+      if (header_param(disp, "name", name) && name == field_name && header_param(disp, "filename", filename)) {
+        MultipartFile part;
+        part.found = true;
+        part.filename = filename;
+        part.data = body.data() + data_start;
+        part.size = next - data_start;
+        out->push_back(part);
+      }
+    }
+    pos = next + 2;
+  }
+  return true;
+}
+
 esp_err_t archives_upload_handler(httpd_req_t *req) {
   static const char *const perms[] = {"archives:create"};
   bam_auth_caller_t caller = {};
@@ -2006,6 +2049,98 @@ esp_err_t archives_upload_handler(httpd_req_t *req) {
                                                   caller.has_user ? caller.user_id : 0, &status);
   ws_archive_event_from_json(true, resp, status);
   return send_api_result(req, resp, status, false);
+}
+
+esp_err_t archives_upload_bulk_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"archives:create"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  std::string v;
+  if (query_value(req, "printer_id", v)) {
+    if (!parse_positive_id(v, &printer_id)) return send_error_json(req, 422, "Invalid request");
+    has_printer = true;
+  }
+  bool prefer_filename = false;
+  if (query_value(req, "prefer_filename_for_name", v)) {
+    if (!parse_bool_query_value(v, &prefer_filename)) return send_error_json(req, 422, "Invalid request");
+  }
+  constexpr size_t kMaxBulkUploadBytes = 32 * 1024 * 1024;
+  if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+  if (static_cast<size_t>(req->content_len) > kMaxBulkUploadBytes) {
+    return send_error_json(req, 413, "File too large");
+  }
+  std::string body;
+  if (!read_body_limit(req, kMaxBulkUploadBytes, body)) return send_error_json(req, 400, "Invalid request body");
+  std::vector<MultipartFile> parts;
+  if (!parse_multipart_named_files(get_header(req, "Content-Type"), body, "files", &parts)) {
+    return send_error_json(req, 400, "Invalid request body");
+  }
+  if (parts.empty()) return send_error_json(req, 422, "Invalid request");
+  static const char *const kInvalidZipDetail =
+      "This .3mf file isn't a valid ZIP container. 3MF files are ZIP archives - either the file is corrupted or it's "
+      "raw gcode renamed to .3mf. Re-export from your slicer using its 'Export Plate Sliced File' action.";
+  cJSON *results = cJSON_CreateArray();
+  cJSON *errors = cJSON_CreateArray();
+  int uploaded = 0, failed = 0;
+  auto add_error = [&errors, &failed](int index, const std::string &filename, const char *detail) {
+    cJSON *e = cJSON_CreateObject();
+    if (e != nullptr) {
+      cJSON_AddNumberToObject(e, "index", index);
+      cJSON_AddStringToObject(e, "filename", filename.c_str());
+      cJSON_AddStringToObject(e, "error", detail);
+      cJSON_AddItemToArray(errors, e);
+    }
+    failed++;
+  };
+  for (size_t i = 0; i < parts.size(); i++) {
+    const MultipartFile &part = parts[i];
+    const int index = static_cast<int>(i);
+    const bool suffix_ok = part.filename.size() >= 4 &&
+                           part.filename.compare(part.filename.size() - 4, 4, ".3mf") == 0;
+    if (part.filename.empty() || !suffix_ok) {
+      add_error(index, part.filename.empty() ? "unknown" : part.filename, "Not a .3mf file");
+      continue;
+    }
+    if (part.size < 4 || std::memcmp(part.data, "PK\x03\x04", 4) != 0) {
+      add_error(index, part.filename, kInvalidZipDetail);
+      continue;
+    }
+    int status = 500;
+    cJSON *created = bam_archives_create_from_3mf_json(reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                                       part.filename.c_str(), has_printer, printer_id,
+                                                       prefer_filename, caller.has_user ? caller.user_id : 0,
+                                                       &status);
+    const cJSON *cid = created != nullptr ? cJSON_GetObjectItemCaseSensitive(created, "id") : nullptr;
+    if (status == 200 && cJSON_IsNumber(cid)) {
+      cJSON *r = cJSON_CreateObject();
+      if (r != nullptr) {
+        cJSON_AddNumberToObject(r, "index", index);
+        cJSON_AddStringToObject(r, "filename", part.filename.c_str());
+        cJSON_AddNumberToObject(r, "id", cid->valuedouble);
+        cJSON_AddStringToObject(r, "status", "success");
+        cJSON_AddItemToArray(results, r);
+      }
+      uploaded++;
+      ws_archive_event_from_json(true, created, 200);
+    } else {
+      add_error(index, part.filename, "Failed to process file");
+    }
+    if (created != nullptr) cJSON_Delete(created);
+  }
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) {
+    cJSON_Delete(results);
+    cJSON_Delete(errors);
+    return send_error_json(req, 500, "out of memory");
+  }
+  cJSON_AddNumberToObject(root, "uploaded", uploaded);
+  cJSON_AddNumberToObject(root, "failed", failed);
+  cJSON_AddItemToObject(root, "results", results);
+  cJSON_AddItemToObject(root, "errors", errors);
+  return send_api_result(req, root, 200, false);
 }
 
 int hex_digit_value(char c) {
@@ -2970,6 +3105,7 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
 esp_err_t archives_post_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   if (segs.size() == 1 && segs[0] == "upload") return archives_upload_handler(req);
+  if (segs.size() == 1 && segs[0] == "upload-bulk") return archives_upload_bulk_handler(req);
   if (segs.size() == 1 && segs[0] == "backfill-hashes") {
     static const char *const perms[] = {"archives:update_all"};
     esp_err_t send_err = ESP_OK;

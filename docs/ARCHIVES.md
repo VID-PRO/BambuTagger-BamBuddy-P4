@@ -11,13 +11,15 @@ routes. Schema **v10** adds `print_archives`
 `tests/test_simulator_plates.py`, `tests/test_simulator_archive_qrcode.py`,
 `tests/test_simulator_archive_search.py`, `tests/test_simulator_archive_project_page.py` and
 `tests/test_simulator_archive_last_per_printer.py`,
-`tests/test_simulator_archive_export.py` and `tests/test_simulator_archive_backfill_hashes.py`.
+`tests/test_simulator_archive_export.py`, `tests/test_simulator_archive_backfill_hashes.py`
+and `tests/test_simulator_archive_upload_bulk.py`.
 
 ## Endpoints
 
 | Method | Path | Permission | Notes |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/archives` (and `/`) | `archives:read_all` or `archives:read_own` | `?printer_id=` (positive), `?limit=` 1..500 (default 50), `?offset=` >= 0; ordered `created_at DESC, id DESC`; soft-deleted rows hidden. Own-only callers see rows with `created_by_id ==` their user id only |
+| `POST` | `/api/v1/archives/upload-bulk` | `archives:create` | Multipart body with one or more file parts named `files` (field name must be `files`; none -> `422 Invalid request`, malformed/absent multipart -> `400 Invalid request body`, body cap 32 MiB -> `413 File too large`); query `printer_id` positive int (invalid -> `422`), `prefer_filename_for_name` bool. Each part in request order: filename must be non-empty and end exactly `.3mf` (case-sensitive) else error `{index, filename: <name or \"unknown\">, error: \"Not a .3mf file\"}`; content must start `PK\\x03\\x04` else error with the library invalid-ZIP detail; valid files use archive upload creation (same metadata/name/printer/owner rules; unknown printer or storage/parse failure -> error `\"Failed to process file\"`, no rollback of other files). Returns `200 {"uploaded": N, "failed": M, "results": [{index, filename, id, status: "success"}], "errors": [{index, filename, error}]}` preserving request order within each list; successful files emit `archive_created` events |
 | `POST` | `/api/v1/archives/upload` | `archives:create` | `multipart/form-data` part `file` (file name must end `.3mf`, case-insensitive); `?printer_id=` optional (unknown printer -> `400 Printer not found`); `?prefer_filename_for_name=` bool (`true/1/yes/on`, `false/0/no/off`) |
 | `GET` | `/api/v1/archives/{id}` | `archives:read_all` / `archives:read_own` | Invisible rows answer `404 Archive not found` (no existence leak) |
 | `PATCH` | `/api/v1/archives/{id}` | `archives:update_all` / `archives:update_own` | JSON object <= 16 KiB; fields below; invisible rows `404 Archive not found` |
@@ -158,7 +160,7 @@ when absent from the 3MF; `created_at` is ISO with `T`.
 
 ## Deferred (upstream routes not in this slice)
 
-`/archives/upload-bulk`, `/merge*`, `/slim`, `/prints`,
+`/merge*`, `/slim`, `/prints`,
 `/analysis/failures`, `/compare`, `/stats*` (depends on the print-log
 table), `/{id}/runs*`, `/{id}/timelapse*`,
 `/{id}/printer-media`, `/{id}/media*`, `/recalculate-costs`,

@@ -13790,6 +13790,77 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 self._result(200, {"token": create_slicer_download_token("archive", archive_id)})
                 return True
+            if segs == ["upload-bulk"]:
+                res = self._authorize(("archives:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                caller = res["caller"]
+                printer_id = None
+                if "printer_id" in params:
+                    if bad_positive(params["printer_id"]):
+                        self._error(422, "Invalid request")
+                        return True
+                    printer_id = int(params["printer_id"])
+                prefer = parse_bool_param("prefer_filename_for_name", False)
+                if prefer is None:
+                    self._error(422, "Invalid request")
+                    return True
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                bulk_max = 32 * 1024 * 1024
+                if length > bulk_max:
+                    self._error(413, "File too large")
+                    return True
+                raw = self.rfile.read(length)
+                content_type = self.headers.get("Content-Type", "")
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " + content_type.encode("latin-1", "replace") + b"\r\n"
+                        b"MIME-Version: 1.0\r\n\r\n" + raw)
+                except Exception:
+                    message = None
+                if message is None or not message.is_multipart():
+                    self._error(400, "Invalid request body")
+                    return True
+                parts: list[tuple[str, bytes]] = []
+                for part in message.get_payload():
+                    if part.get_param("name", header="content-disposition") == "files":
+                        filename = part.get_filename()
+                        payload = part.get_payload(decode=True)
+                        if payload is not None:
+                            parts.append((filename or "", payload))
+                if not parts:
+                    self._error(422, "Invalid request")
+                    return True
+                created_by = archive_user(caller)
+                results: list[dict] = []
+                errors: list[dict] = []
+                for index, (filename, content) in enumerate(parts):
+                    if not filename or not filename.endswith(".3mf"):
+                        errors.append({"index": index, "filename": filename or "unknown",
+                                       "error": "Not a .3mf file"})
+                        continue
+                    if not content.startswith(b"PK\x03\x04"):
+                        errors.append({"index": index, "filename": filename, "error": _LIB_INVALID_ZIP})
+                        continue
+                    res_status, created = archives_create(content, filename, printer_id is not None, printer_id,
+                                                          bool(prefer), created_by)
+                    if res_status == 200 and isinstance(created, dict):
+                        results.append({"index": index, "filename": filename, "id": created["id"],
+                                        "status": "success"})
+                        ws_broadcast_archive_created(created.get("printer_id"))
+                    else:
+                        errors.append({"index": index, "filename": filename,
+                                       "error": "Failed to process file"})
+                self._result(200, {"uploaded": len(results), "failed": len(errors),
+                                   "results": results, "errors": errors})
+                return True
             if segs == ["upload"]:
                 res = self._authorize(("archives:create",))
                 if not res["allowed"]:
