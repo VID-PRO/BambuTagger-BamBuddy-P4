@@ -558,6 +558,10 @@ batches implemented; library-file sources since the library slice)
 - [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
   client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
   file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
+- [x] Projects core (schema v23 / 37 tables adds `projects` + `project_bom_items`): CRUD,
+  priorities/status/URL validation, hierarchy/subtree roll-up stats, quick list stats and
+  archive previews, delete reparent/unlink, permission/API-key scopes; simulator +
+  `tests/test_simulator_projects.py` (`docs/PROJECTS.md`)
 - [x] Cross-model queue variants (`print_queue_variants`, schema v22 / 35 tables): `POST
   /api/v1/queue` `variants` validation/resolution, per-candidate settings/requirements,
   first-model item mirror, quantity copies + auto-batch, response variant summaries;
@@ -691,6 +695,7 @@ docs/
   ARCHIVES.md              Phase-2c contract: 3MF print archives upload/metadata/ownership, tags, admin purge, delete queue guard, gcode/slicer tokens, deferred routes
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
   LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, gcode/slicer tokens, folders tree/CRUD/lookups/readme, tags, variant groups, stats/bulk ops + add-to-queue, queue sources
+PROJECTS.md              Phase-2c contract: projects CRUD, hierarchy/tree, stats, archive previews, BOM table
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority

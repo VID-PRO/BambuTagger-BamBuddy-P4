@@ -14,6 +14,7 @@
 
 #include "bam_archives.h"
 #include "bam_library.h"
+#include "bam_projects.h"
 #include "bam_queue.h"
 #include "bam_threemf.h"
 #include "bam_auth.h"
@@ -5458,6 +5459,84 @@ esp_err_t library_files_add_to_queue_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+
+// ---- /api/v1/projects (Phase 2c: schema v23) --------------------------------
+
+void projects_actor_fill(httpd_req_t *req, const bam_auth_caller_t &caller, bam_projects_actor_t *actor) {
+  *actor = {};
+  actor->auth_enabled = caller.auth_enabled;
+  actor->user_id = caller.has_user ? caller.user_id : 0;
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  actor->archives_read_all = request_caller_can(authorization, api_key, "archives:read_all");
+  actor->archives_read_own = request_caller_can(authorization, api_key, "archives:read_own");
+}
+
+esp_err_t projects_read_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/projects");
+  int64_t id = 0;
+  const bool list = segs.empty();
+  const bool get = segs.size() == 1 && parse_positive_id(segs[0], &id);
+  if (!list && !get) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"projects:read"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = nullptr;
+  if (list) {
+    std::string status_filter;
+    query_value(req, "status", status_filter);
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    resp = bam_projects_list_json(status_filter.c_str(), &actor, &status);
+  } else {
+    resp = bam_projects_get_json(id, &status);
+  }
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t projects_create_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/projects");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"projects:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_projects_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t projects_update_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/projects");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"projects:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_projects_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t projects_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/projects");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"projects:delete"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_projects_delete_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -5823,6 +5902,15 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/archives/purge/settings", HTTP_PUT, archives_purge_settings_put_handler);
   register_uri(s_httpd, "/api/v1/archives/purge/settings/", HTTP_PUT, archives_purge_settings_put_handler);
   register_uri(s_httpd, "/api/v1/archives/tags/*", HTTP_PUT, archives_tags_rename_handler);
+
+  // Phase 2c: projects (schema v23 projects + project_bom_items).
+  register_uri(s_httpd, "/api/v1/projects", HTTP_GET, projects_read_handler);
+  register_uri(s_httpd, "/api/v1/projects/", HTTP_GET, projects_read_handler);
+  register_uri(s_httpd, "/api/v1/projects", HTTP_POST, projects_create_handler);
+  register_uri(s_httpd, "/api/v1/projects/", HTTP_POST, projects_create_handler);
+  register_uri(s_httpd, "/api/v1/projects/*", HTTP_GET, projects_read_handler);
+  register_uri(s_httpd, "/api/v1/projects/*", HTTP_PATCH, projects_update_handler);
+  register_uri(s_httpd, "/api/v1/projects/*", HTTP_DELETE, projects_delete_handler);
 
   // Phase 2c: print log (schema v18 print_log_entries).
   register_uri(s_httpd, "/api/v1/print-log", HTTP_GET, print_log_get_handler);

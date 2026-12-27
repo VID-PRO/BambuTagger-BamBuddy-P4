@@ -224,6 +224,12 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: projects core** (schema v23 / 37 tables adds `projects` +
+      `project_bom_items`, `components/bam_projects/`, `docs/PROJECTS.md`): list with quick
+      stats + scoped archive previews + status filter, create/get/PATCH/delete, priorities/
+      statuses/URL validation, parent/descendant tree with cycle guard and subtree roll-up
+      stats, print-log run/queue/BOM aggregates, delete reparent/unlink, `projects:*`
+      permission and API-key scopes; simulator + `tests/test_simulator_projects.py`.
 - [x] **Phase 2c: library ZIP extraction** (`POST /api/v1/library/files/extract-zip`):
       `.zip` upload, nested folder recreation (`preserve_structure`), ZIP-named folder
       (`create_folder_from_zip`, reusable), flat extraction, external-folder gates,
@@ -549,7 +555,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v22 / 35 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v23 / 37 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and

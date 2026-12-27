@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v22, 35 tables, upstream-compatible; see
+Schema created on first open (schema v23, 37 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -384,6 +384,48 @@ CREATE TABLE IF NOT EXISTS print_queue_variants (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_print_queue_variants_queue_item_id ON print_queue_variants (queue_item_id);
+
+-- Phase 2c: projects + project BOM items, schema_version -> '23'
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(255) NOT NULL,
+  description TEXT,
+  color VARCHAR(20),
+  status VARCHAR(20) NOT NULL DEFAULT 'active',
+  url VARCHAR(2048),
+  cover_image_filename VARCHAR(255),
+  target_count INTEGER,
+  target_parts_count INTEGER,
+  target_sets INTEGER,
+  notes TEXT,
+  attachments TEXT,
+  tags TEXT,
+  due_date DATETIME,
+  priority VARCHAR(20) NOT NULL DEFAULT 'normal',
+  budget REAL,
+  is_template BOOLEAN NOT NULL DEFAULT 0,
+  template_source_id INTEGER,
+  parent_id INTEGER REFERENCES projects (id),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_projects_parent_id ON projects (parent_id);
+CREATE TABLE IF NOT EXISTS project_bom_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+  name VARCHAR(255) NOT NULL,
+  quantity_needed INTEGER NOT NULL DEFAULT 1,
+  quantity_acquired INTEGER NOT NULL DEFAULT 0,
+  unit_price REAL,
+  sourcing_url VARCHAR(512),
+  archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  stl_filename VARCHAR(255),
+  remarks TEXT,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_project_bom_items_project_id ON project_bom_items (project_id);
 ```
 
 The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch

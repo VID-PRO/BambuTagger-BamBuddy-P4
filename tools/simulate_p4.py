@@ -694,6 +694,49 @@ CREATE TABLE IF NOT EXISTS print_queue_variants (
 CREATE INDEX IF NOT EXISTS ix_print_queue_variants_queue_item_id ON print_queue_variants (queue_item_id);
 INSERT INTO bam_meta (key, value) VALUES ('schema_version', '22')
   ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 22 THEN '22' ELSE value END;
+-- Phase 2c: projects + project BOM items, schema_version -> '23'
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(255) NOT NULL,
+  description TEXT,
+  color VARCHAR(20),
+  status VARCHAR(20) NOT NULL DEFAULT 'active',
+  url VARCHAR(2048),
+  cover_image_filename VARCHAR(255),
+  target_count INTEGER,
+  target_parts_count INTEGER,
+  target_sets INTEGER,
+  notes TEXT,
+  attachments TEXT,
+  tags TEXT,
+  due_date DATETIME,
+  priority VARCHAR(20) NOT NULL DEFAULT 'normal',
+  budget REAL,
+  is_template BOOLEAN NOT NULL DEFAULT 0,
+  template_source_id INTEGER,
+  parent_id INTEGER REFERENCES projects (id),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_projects_parent_id ON projects (parent_id);
+CREATE TABLE IF NOT EXISTS project_bom_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+  name VARCHAR(255) NOT NULL,
+  quantity_needed INTEGER NOT NULL DEFAULT 1,
+  quantity_acquired INTEGER NOT NULL DEFAULT 0,
+  unit_price REAL,
+  sourcing_url VARCHAR(512),
+  archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  stl_filename VARCHAR(255),
+  remarks TEXT,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_project_bom_items_project_id ON project_bom_items (project_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '23')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 23 THEN '23' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -10538,6 +10581,543 @@ def library_file_create(content: bytes, filename: str, clears_plate: bool, folde
         if con is not None:
             con.close()
 
+
+# ---- Phase 2c: projects (mirrors upstream models/project.py + routes/projects.py) ----
+
+_PROJECT_COLUMNS = ("id, name, description, color, status, url, cover_image_filename, target_count, "
+                    "target_parts_count, target_sets, notes, attachments, tags, due_date, priority, budget, "
+                    "is_template, template_source_id, parent_id, created_at, updated_at")
+_PROJECT_PRIORITIES = ("low", "normal", "high", "urgent")
+_PROJECT_STATUSES = ("active", "completed", "archived")
+_PROJECT_FAILURE_STATUSES = ("failed", "aborted", "cancelled", "stopped")
+
+
+def _project_row(con: sqlite3.Connection, project_id: int) -> sqlite3.Row | None:
+    return con.execute(f"SELECT {_PROJECT_COLUMNS} FROM projects WHERE id = ?", (project_id,)).fetchone()
+
+
+def _project_validate_url(raw: object) -> tuple[bool, object]:
+    if raw is None:
+        return True, None
+    if not isinstance(raw, str):
+        return False, None
+    trimmed = raw.strip()
+    if not trimmed:
+        return True, None
+    lowered = trimmed.lower()
+    if not (lowered.startswith("http://") or lowered.startswith("https://")):
+        return False, None
+    return True, trimmed
+
+
+def _project_totals_for(con: sqlite3.Connection, project_id: int) -> dict[str, float]:
+    row = con.execute(
+        "SELECT COUNT(e.id) AS total_runs, "
+        "COALESCE(SUM(a.quantity), 0) AS total_items, "
+        "COALESCE(SUM(CASE WHEN e.status = 'completed' AND (e.user_verdict IS NULL OR e.user_verdict != 'reject') "
+        "THEN a.quantity ELSE 0 END), 0) AS completed_items, "
+        "COALESCE(SUM(CASE WHEN e.status IN ('failed','aborted','cancelled','stopped') THEN 1 ELSE 0 END), 0) "
+        "AS failed_runs, "
+        "COALESCE(SUM(e.duration_seconds), 0) AS total_time_seconds, "
+        "COALESCE(SUM(e.filament_used_grams), 0) AS total_filament_grams, "
+        "COALESCE(SUM(e.cost), 0) AS filament_cost, "
+        "COALESCE(SUM(e.energy_kwh), 0) AS energy_kwh, "
+        "COALESCE(SUM(e.energy_cost), 0) AS energy_cost, "
+        "COALESCE(SUM(e.wear_cost), 0) AS wear_cost "
+        "FROM print_log_entries e JOIN print_archives a ON a.id = e.archive_id "
+        "WHERE a.project_id = ? AND a.deleted_at IS NULL",
+        (project_id,)).fetchone()
+    qrow = con.execute(
+        "SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS queued, "
+        "COALESCE(SUM(CASE WHEN status = 'printing' THEN 1 ELSE 0 END), 0) AS in_progress "
+        "FROM print_queue WHERE project_id = ?", (project_id,)).fetchone()
+    brow = con.execute(
+        "SELECT COUNT(*) AS total, "
+        "COALESCE(SUM(CASE WHEN quantity_acquired >= quantity_needed THEN 1 ELSE 0 END), 0) AS completed, "
+        "COALESCE(SUM(CASE WHEN unit_price IS NOT NULL THEN unit_price * quantity_needed ELSE 0 END), 0) AS cost "
+        "FROM project_bom_items WHERE project_id = ?", (project_id,)).fetchone()
+    return {
+        "total_runs": int(row["total_runs"] or 0),
+        "total_items": int(row["total_items"] or 0),
+        "completed_items": int(row["completed_items"] or 0),
+        "failed_runs": int(row["failed_runs"] or 0),
+        "total_time_seconds": float(row["total_time_seconds"] or 0),
+        "total_filament_grams": float(row["total_filament_grams"] or 0),
+        "filament_cost": float(row["filament_cost"] or 0),
+        "energy_kwh": float(row["energy_kwh"] or 0),
+        "energy_cost": float(row["energy_cost"] or 0),
+        "wear_cost": float(row["wear_cost"] or 0),
+        "queued_prints": int(qrow["queued"] or 0),
+        "in_progress_prints": int(qrow["in_progress"] or 0),
+        "bom_total_items": int(brow["total"] or 0),
+        "bom_completed_items": int(brow["completed"] or 0),
+        "bom_cost": float(brow["cost"] or 0),
+    }
+
+
+_PROJECT_TOTAL_KEYS = ("total_runs", "total_items", "completed_items", "failed_runs", "total_time_seconds",
+                       "total_filament_grams", "filament_cost", "energy_kwh", "energy_cost", "wear_cost",
+                       "queued_prints", "in_progress_prints", "bom_total_items", "bom_completed_items", "bom_cost")
+
+
+def _project_add_totals(a: dict, b: dict) -> dict:
+    return {k: a.get(k, 0) + b.get(k, 0) for k in _PROJECT_TOTAL_KEYS}
+
+
+def _project_stats_from_totals(totals: dict, target_count: int | None, target_parts_count: int | None) -> dict:
+    progress_percent = None
+    remaining_prints = None
+    if target_count and target_count > 0:
+        progress_percent = round((totals["total_runs"] / target_count) * 100, 1)
+        remaining_prints = max(0, target_count - totals["total_runs"])
+    parts_progress_percent = None
+    remaining_parts = None
+    if target_parts_count and target_parts_count > 0:
+        parts_progress_percent = round((totals["completed_items"] / target_parts_count) * 100, 1)
+        remaining_parts = max(0, target_parts_count - totals["completed_items"])
+    return {
+        "total_archives": int(totals["total_runs"]),
+        "total_items": int(totals["total_items"]),
+        "completed_prints": int(totals["completed_items"]),
+        "failed_prints": int(totals["failed_runs"]),
+        "queued_prints": int(totals["queued_prints"]),
+        "in_progress_prints": int(totals["in_progress_prints"]),
+        "total_print_time_hours": round(totals["total_time_seconds"] / 3600, 2),
+        "total_filament_grams": round(totals["total_filament_grams"], 2),
+        "progress_percent": progress_percent,
+        "parts_progress_percent": parts_progress_percent,
+        "estimated_cost": round(totals["filament_cost"], 2),
+        "total_energy_kwh": round(totals["energy_kwh"], 3),
+        "total_energy_cost": round(totals["energy_cost"], 3),
+        "total_wear_cost": round(totals["wear_cost"], 3),
+        "remaining_prints": remaining_prints,
+        "remaining_parts": remaining_parts,
+        "bom_total_items": int(totals["bom_total_items"]),
+        "bom_completed_items": int(totals["bom_completed_items"]),
+        "bom_cost": round(totals["bom_cost"], 2),
+    }
+
+
+def _project_descendants_from(children: dict[int, list[int]], root_id: int) -> list[int]:
+    found: list[int] = []
+    seen = {root_id}
+    stack = [root_id]
+    while stack:
+        for child in children.get(stack.pop(), ()):  # type: ignore[arg-type]
+            if child in seen:
+                continue
+            seen.add(child)
+            found.append(child)
+            stack.append(child)
+    return found
+
+
+def _project_subtree(con: sqlite3.Connection, root_id: int):
+    rows = con.execute(
+        "SELECT id, parent_id, name, color, status, target_count, target_parts_count FROM projects").fetchall()
+    by_id = {int(r["id"]): r for r in rows}
+    children: dict[int, list[int]] = {}
+    for r in rows:
+        if r["parent_id"] is not None:
+            children.setdefault(int(r["parent_id"]), []).append(int(r["id"]))
+    descendants = _project_descendants_from(children, root_id)
+    if not descendants:
+        return 0, None, []
+    ids = [root_id, *descendants]
+    totals = {pid: _project_totals_for(con, pid) for pid in ids}
+
+    def branch(node_id: int):
+        branch_ids = [node_id, *_project_descendants_from(children, node_id)]
+        summed = {k: 0 for k in _PROJECT_TOTAL_KEYS}
+        for pid in branch_ids:
+            summed = _project_add_totals(summed, totals.get(pid, {k: 0 for k in _PROJECT_TOTAL_KEYS}))
+        return summed, branch_ids
+
+    def summed_target(branch_ids: list[int], attr: str) -> int | None:
+        total = sum(int(by_id[pid][attr] or 0) for pid in branch_ids if pid in by_id)
+        return total or None
+
+    root_totals, _ = branch(root_id)
+    rollup = _project_stats_from_totals(
+        root_totals, summed_target(ids, "target_count"), summed_target(ids, "target_parts_count"))
+    previews = []
+    for child_id in sorted(children.get(root_id, ()), key=lambda cid: by_id[cid]["name"]):
+        child = by_id[child_id]
+        child_totals, child_ids = branch(child_id)
+        cstats = _project_stats_from_totals(
+            child_totals, summed_target(child_ids, "target_count"), summed_target(child_ids, "target_parts_count"))
+        previews.append({
+            "id": child_id,
+            "name": child["name"],
+            "color": child["color"],
+            "status": child["status"],
+            "progress_percent": cstats["progress_percent"],
+            "descendant_count": len(child_ids) - 1,
+            "total_archives": cstats["total_archives"],
+            "completed_prints": cstats["completed_prints"],
+            "total_print_time_hours": cstats["total_print_time_hours"],
+            "total_filament_grams": cstats["total_filament_grams"],
+            "total_cost": round(cstats["estimated_cost"] + cstats["total_energy_cost"]
+                                + cstats["total_wear_cost"] + cstats["bom_cost"], 2),
+        })
+    return len(descendants), rollup, previews
+
+
+def _project_previews(con: sqlite3.Connection, project_id: int, actor: dict | None) -> list[dict]:
+    if actor is None or not actor.get("auth_enabled") or actor.get("archives_read_all"):
+        scope_sql, args = "", [project_id]
+    elif actor.get("archives_read_own") and int(actor.get("user_id") or 0) > 0:
+        scope_sql, args = " AND created_by_id = ?", [project_id, int(actor["user_id"])]
+    else:
+        return []
+    rows = con.execute(
+        "SELECT id, print_name, thumbnail_path, status, filament_type, filament_color FROM print_archives "
+        "WHERE project_id = ? AND deleted_at IS NULL" + scope_sql +
+        " ORDER BY created_at DESC, id DESC LIMIT 6", args).fetchall()
+    return [{
+        "id": int(r["id"]), "print_name": r["print_name"], "thumbnail_path": r["thumbnail_path"],
+        "status": r["status"], "filament_type": r["filament_type"], "filament_color": r["filament_color"],
+    } for r in rows]
+
+
+def _project_due(stored: object) -> str | None:
+    return _iso(stored) if stored is not None else None
+
+
+def _project_attachments(raw: object) -> object:
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _project_list_item(con: sqlite3.Connection, row: sqlite3.Row, actor: dict | None) -> dict:
+    pid = int(row["id"])
+    q = con.execute(
+        "SELECT COUNT(e.id) AS archive_count, COALESCE(SUM(a.quantity), 0) AS total_items, "
+        "COALESCE(SUM(CASE WHEN e.status = 'completed' AND (e.user_verdict IS NULL OR e.user_verdict != 'reject') "
+        "THEN a.quantity ELSE 0 END), 0) AS completed_count, "
+        "COALESCE(SUM(CASE WHEN e.status IN ('failed','aborted','cancelled','stopped') THEN 1 ELSE 0 END), 0) "
+        "AS failed_count "
+        "FROM print_log_entries e JOIN print_archives a ON a.id = e.archive_id "
+        "WHERE a.project_id = ? AND a.deleted_at IS NULL", (pid,)).fetchone()
+    archive_count = int(q["archive_count"] or 0)
+    total_items = int(q["total_items"] or 0)
+    completed_count = int(q["completed_count"] or 0)
+    failed_count = int(q["failed_count"] or 0)
+    queue_count = int(con.execute(
+        "SELECT COUNT(*) FROM print_queue WHERE project_id = ? AND status IN ('pending', 'printing')",
+        (pid,)).fetchone()[0])
+    progress = None
+    if row["target_count"] and row["target_count"] > 0:
+        progress = round((archive_count / row["target_count"]) * 100, 1)
+    child_count = int(con.execute("SELECT COUNT(*) FROM projects WHERE parent_id = ?", (pid,)).fetchone()[0])
+    return {
+        "id": pid,
+        "name": row["name"],
+        "description": row["description"],
+        "color": row["color"],
+        "status": row["status"],
+        "target_count": row["target_count"],
+        "target_parts_count": row["target_parts_count"],
+        "target_sets": row["target_sets"],
+        "budget": row["budget"],
+        "tags": row["tags"],
+        "due_date": _project_due(row["due_date"]),
+        "priority": row["priority"],
+        "created_at": _iso(row["created_at"]),
+        "archive_count": archive_count,
+        "total_items": total_items,
+        "completed_count": completed_count,
+        "failed_count": failed_count,
+        "queue_count": queue_count,
+        "progress_percent": progress,
+        "parent_id": int(row["parent_id"]) if row["parent_id"] is not None else None,
+        "child_count": child_count,
+        "archives": _project_previews(con, pid, actor),
+        "url": row["url"],
+        "cover_image_filename": row["cover_image_filename"],
+    }
+
+
+def _project_full_response(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    pid = int(row["id"])
+    parent_name = None
+    if row["parent_id"] is not None:
+        prow = con.execute("SELECT name FROM projects WHERE id = ?", (row["parent_id"],)).fetchone()
+        if prow is not None:
+            parent_name = prow["name"]
+    stats = _project_stats_from_totals(
+        _project_totals_for(con, pid), row["target_count"], row["target_parts_count"])
+    descendant_count, rollup_stats, children = _project_subtree(con, pid)
+    return {
+        "id": pid,
+        "name": row["name"],
+        "description": row["description"],
+        "color": row["color"],
+        "status": row["status"],
+        "target_count": row["target_count"],
+        "target_parts_count": row["target_parts_count"],
+        "target_sets": row["target_sets"],
+        "notes": row["notes"],
+        "attachments": _project_attachments(row["attachments"]),
+        "tags": row["tags"],
+        "due_date": _project_due(row["due_date"]),
+        "priority": row["priority"],
+        "budget": row["budget"],
+        "is_template": bool(row["is_template"]),
+        "template_source_id": int(row["template_source_id"]) if row["template_source_id"] is not None else None,
+        "parent_id": int(row["parent_id"]) if row["parent_id"] is not None else None,
+        "parent_name": parent_name,
+        "children": children,
+        "descendant_count": descendant_count,
+        "created_at": _iso(row["created_at"]),
+        "updated_at": _iso(row["updated_at"]),
+        "stats": stats,
+        "rollup_stats": rollup_stats,
+        "url": row["url"],
+        "cover_image_filename": row["cover_image_filename"],
+    }
+
+
+def projects_list(status_filter: str | None, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if status_filter:
+            rows = con.execute(
+                f"SELECT {_PROJECT_COLUMNS} FROM projects WHERE status = ? ORDER BY updated_at DESC, id DESC",
+                (status_filter,)).fetchall()
+        else:
+            rows = con.execute(
+                f"SELECT {_PROJECT_COLUMNS} FROM projects ORDER BY updated_at DESC, id DESC").fetchall()
+        return 200, [_project_list_item(con, row, actor) for row in rows]
+    finally:
+        con.close()
+
+
+def projects_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    name = payload.get("name")
+    if not isinstance(name, str):
+        return 422, {"detail": "Invalid request"}
+    vals: dict[str, object] = {
+        "description": None, "color": None, "target_count": None, "target_parts_count": None,
+        "target_sets": None, "notes": None, "tags": None, "due_date": None, "priority": "normal",
+        "budget": None, "parent_id": None, "url": None,
+    }
+    for key in ("description", "color", "notes", "tags"):
+        if key in payload:
+            v = payload[key]
+            if v is not None and not isinstance(v, str):
+                return 422, {"detail": "Invalid request"}
+            vals[key] = v
+    for key in ("target_count", "target_parts_count", "target_sets", "parent_id"):
+        if key in payload:
+            v = payload[key]
+            if v is not None and not _is_int(v):
+                return 422, {"detail": "Invalid request"}
+            vals[key] = v
+    if "budget" in payload and payload["budget"] is not None:
+        v = payload["budget"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return 422, {"detail": "Invalid request"}
+        vals["budget"] = float(v)
+    if "due_date" in payload and payload["due_date"] is not None:
+        parsed = _parse_dt_input(payload["due_date"])
+        if parsed is None:
+            return 422, {"detail": "Invalid request"}
+        vals["due_date"] = parsed
+    if "priority" in payload:
+        if not isinstance(payload["priority"], str):
+            return 422, {"detail": "Invalid request"}
+        vals["priority"] = payload["priority"]
+    if vals["priority"] not in _PROJECT_PRIORITIES:
+        return 400, {"detail": "Invalid priority"}
+    if "url" in payload:
+        good, clean_url = _project_validate_url(payload["url"])
+        if not good:
+            return 422, {"detail": "Invalid request"}
+        vals["url"] = clean_url
+    parent_id = vals["parent_id"] or None
+    vals["parent_id"] = parent_id
+    con = db_connect()
+    try:
+        if parent_id is not None:
+            parent = _project_row(con, int(parent_id))
+            if parent is None:
+                return 400, {"detail": "Parent project not found"}
+        cur = con.execute(
+            "INSERT INTO projects (name, description, color, status, url, target_count, target_parts_count, "
+            "target_sets, notes, tags, due_date, priority, budget, parent_id) "
+            "VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (name, vals["description"], vals["color"], vals["url"], vals["target_count"],
+             vals["target_parts_count"], vals["target_sets"], vals["notes"], vals["tags"], vals["due_date"],
+             vals["priority"], vals["budget"], vals["parent_id"]))
+        con.commit()
+        row = _project_row(con, int(cur.lastrowid))
+        if row is None:
+            return 500, {"detail": "Project creation failed"}
+        return 200, _project_full_response(con, row)
+    finally:
+        con.close()
+
+
+def projects_get(project_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _project_row(con, project_id)
+        if row is None:
+            return 404, {"detail": "Project not found"}
+        return 200, _project_full_response(con, row)
+    finally:
+        con.close()
+
+
+def projects_update(project_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    # Pydantic-style field validation happens before the row lookup.
+    checks: dict[str, object] = {}
+    for key in ("name",):
+        if key in payload:
+            v = payload[key]
+            if v is not None and not isinstance(v, str):
+                return 422, {"detail": "Invalid request"}
+            checks[key] = v
+    for key in ("description", "color", "status", "notes", "priority"):
+        if key in payload:
+            v = payload[key]
+            if v is not None and not isinstance(v, str):
+                return 422, {"detail": "Invalid request"}
+            checks[key] = v
+    for key in ("target_count", "target_parts_count", "target_sets", "parent_id"):
+        if key in payload:
+            v = payload[key]
+            if v is not None and not _is_int(v):
+                return 422, {"detail": "Invalid request"}
+            checks[key] = v
+    if "budget" in payload:
+        v = payload["budget"]
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
+            return 422, {"detail": "Invalid request"}
+        checks["budget"] = None if v is None else float(v)
+    if "tags" in payload:
+        v = payload["tags"]
+        if v is not None and not isinstance(v, str):
+            return 422, {"detail": "Invalid request"}
+        checks["tags"] = v
+    if "due_date" in payload:
+        v = payload["due_date"]
+        if v is not None:
+            parsed = _parse_dt_input(v)
+            if parsed is None:
+                return 422, {"detail": "Invalid request"}
+            checks["due_date"] = parsed
+        else:
+            checks["due_date"] = None
+    if "url" in payload:
+        good, clean_url = _project_validate_url(payload["url"])
+        if not good:
+            return 422, {"detail": "Invalid request"}
+        checks["url"] = clean_url
+    con = db_connect()
+    try:
+        row = _project_row(con, project_id)
+        if row is None:
+            return 404, {"detail": "Project not found"}
+        sets: list[str] = []
+        args: list[object] = []
+        if "name" in checks and checks["name"] is not None:
+            sets.append("name = ?"); args.append(checks["name"])
+        if "description" in checks and checks["description"] is not None:
+            sets.append("description = ?"); args.append(checks["description"])
+        if "color" in checks and checks["color"] is not None:
+            sets.append("color = ?"); args.append(checks["color"])
+        if "status" in checks and checks["status"] is not None:
+            if checks["status"] not in _PROJECT_STATUSES:
+                return 400, {"detail": "Invalid status"}
+            sets.append("status = ?"); args.append(checks["status"])
+        if "target_count" in checks and checks["target_count"] is not None:
+            sets.append("target_count = ?"); args.append(checks["target_count"])
+        if "target_parts_count" in checks and checks["target_parts_count"] is not None:
+            sets.append("target_parts_count = ?"); args.append(checks["target_parts_count"])
+        if "target_sets" in payload:
+            sets.append("target_sets = ?"); args.append(checks.get("target_sets"))
+        if "notes" in checks and checks["notes"] is not None:
+            sets.append("notes = ?"); args.append(checks["notes"])
+        if "tags" in payload:
+            sets.append("tags = ?"); args.append(checks.get("tags"))
+        if "due_date" in payload:
+            sets.append("due_date = ?"); args.append(checks.get("due_date"))
+        if "priority" in checks and checks["priority"] is not None:
+            if checks["priority"] not in _PROJECT_PRIORITIES:
+                return 400, {"detail": "Invalid priority"}
+            sets.append("priority = ?"); args.append(checks["priority"])
+        if "budget" in payload:
+            sets.append("budget = ?"); args.append(checks.get("budget"))
+        if "url" in payload:
+            sets.append("url = ?"); args.append(checks.get("url"))
+        if "parent_id" in payload and checks.get("parent_id") is not None:
+            new_parent = int(checks["parent_id"])
+            if new_parent == project_id:
+                return 400, {"detail": "Project cannot be its own parent"}
+            if new_parent != 0:
+                if _project_row(con, new_parent) is None:
+                    return 400, {"detail": "Parent project not found"}
+                children: dict[int, list[int]] = {}
+                for r in con.execute("SELECT id, parent_id FROM projects WHERE parent_id IS NOT NULL"):
+                    children.setdefault(int(r["parent_id"]), []).append(int(r["id"]))
+                if new_parent in _project_descendants_from(children, project_id):
+                    return 400, {"detail": "Project cannot be moved under one of its own sub-projects"}
+                sets.append("parent_id = ?"); args.append(new_parent)
+            else:
+                sets.append("parent_id = NULL")
+        if sets:
+            sets.append("updated_at = CURRENT_TIMESTAMP")
+            con.execute("UPDATE projects SET " + ", ".join(sets) + " WHERE id = ?", (*args, project_id))
+            con.commit()
+        fresh = _project_row(con, project_id)
+        if fresh is None:
+            return 404, {"detail": "Project not found"}
+        return 200, _project_full_response(con, fresh)
+    finally:
+        con.close()
+
+
+def projects_delete(project_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _project_row(con, project_id)
+        if row is None:
+            return 404, {"detail": "Project not found"}
+        parent_id = row["parent_id"]
+        con.execute("UPDATE projects SET parent_id = ? WHERE parent_id = ?", (parent_id, project_id))
+        con.execute("DELETE FROM project_bom_items WHERE project_id = ?", (project_id,))
+        con.execute("UPDATE print_archives SET project_id = NULL WHERE project_id = ?", (project_id,))
+        con.execute("UPDATE print_queue SET project_id = NULL WHERE project_id = ?", (project_id,))
+        con.execute("UPDATE library_folders SET project_id = NULL WHERE project_id = ?", (project_id,))
+        con.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        con.commit()
+        return 200, {"message": "Project deleted"}
+    finally:
+        con.close()
+
 def _lib_find_writable_folder(con: sqlite3.Connection, name: str, parent_id: int | None,
                                   actor: dict | None) -> int | None:
     if parent_id is None:
@@ -19752,6 +20332,94 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _projects_request(self, path: str, method: str, query: str = "") -> bool:
+        if not (path == "/api/v1/projects" or path.startswith("/api/v1/projects/")):
+            return False
+        segs = [s for s in path.split("/") if s][3:] if path.startswith("/api/v1/projects/") else []
+        params: dict[str, str] = {}
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key:
+                params[unquote(key)] = unquote(value)
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        def preview_actor(caller: dict) -> dict:
+            auth = bool(caller.get("auth_enabled"))
+            uid = int(caller.get("user_id") or 0) if caller.get("has_user") else 0
+            return {
+                "auth_enabled": auth,
+                "user_id": uid,
+                "archives_read_all": (not auth) or caller_can("archives:read_all"),
+                "archives_read_own": (not auth) or caller_can("archives:read_own"),
+            }
+
+        if method == "GET":
+            res = self._authorize(("projects:read",))
+            if not res["allowed"]:
+                gate_failure(res)
+                return True
+            if not segs:
+                actor = preview_actor(res["caller"])
+                status_filter = params.get("status") or None
+                self._result(*projects_list(status_filter, actor))
+                return True
+            if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
+                self._result(*projects_get(int(segs[0])))
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "POST":
+            if segs:
+                self._error(404, "Not Found")
+                return True
+            res = self._authorize(("projects:create",))
+            if not res["allowed"]:
+                gate_failure(res)
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return True
+            self._result(*projects_create(payload))
+            return True
+        if method == "PATCH":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            res = self._authorize(("projects:update",))
+            if not res["allowed"]:
+                gate_failure(res)
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return True
+            self._result(*projects_update(int(segs[0]), payload))
+            return True
+        if method == "DELETE":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            res = self._authorize(("projects:delete",))
+            if not res["allowed"]:
+                gate_failure(res)
+                return True
+            self._result(*projects_delete(int(segs[0])))
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path == "/api/v1/ws":
@@ -19782,6 +20450,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._print_log_request(path, "GET", urlparse(self.path).query):
             return
         if self._maintenance_request(path, "GET", urlparse(self.path).query):
+            return
+        if self._projects_request(path, "GET", urlparse(self.path).query):
             return
         if self._domain_request(path, "GET", urlparse(self.path).query):
             return
@@ -19846,6 +20516,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._maintenance_request(path, method, urlparse(self.path).query):
             return
+        if self._projects_request(path, method, urlparse(self.path).query):
+            return
         if self._domain_request(path, method, urlparse(self.path).query):
             return
         self._error(404, "Not Found")
@@ -19876,6 +20548,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._maintenance_request(parsed.path, "DELETE", parsed.query):
             return
+        if self._projects_request(parsed.path, "DELETE", parsed.query):
+            return
         if self._domain_request(parsed.path, "DELETE", parsed.query):
             return
         self._error(404, "Not Found")
@@ -19897,6 +20571,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._archives_request(parsed.path, "POST", parsed.query):
             return
         if self._maintenance_request(parsed.path, "POST", parsed.query):
+            return
+        if self._projects_request(parsed.path, "POST", parsed.query):
             return
         if self._domain_request(parsed.path, "POST", parsed.query):
             return

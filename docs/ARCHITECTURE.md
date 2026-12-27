@@ -107,9 +107,10 @@ Consequences:
   queue (`print_queue`; schema v11) lives in `components/bam_queue/` - see
   `docs/QUEUE.md`. Managed library files and folders (`library_files` v12, `library_folders`
   v13, tags v14, variant groups v15, archive photos column v16, timelapse path column v17,
-print_log_entries v18, archive_aliases v19 + archive confirm columns v20 + print batches v21 + queue variants v22, 35 tables, stored under `library/`, with
-  trash/restore/purge) live in `components/bam_library/` - see `docs/LIBRARY.md`. Remaining
-  domain models (projects, …), printer connectivity as MQTT/FTPS
+print_log_entries v18, archive_aliases v19 + archive confirm columns v20 + print batches v21 + queue variants v22 + projects/project_bom_items v23, 37 tables, stored under `library/`, with
+  trash/restore/purge) live in `components/bam_library/` - see `docs/LIBRARY.md`. Projects and
+  project BOM items (schema v23) live in `components/bam_projects/` - see `docs/PROJECTS.md`.
+  Remaining domain models (cost centers/budgets/finance, …), printer connectivity as MQTT/FTPS
   client and live slot configuration follow in Phase 2c–4; the realtime WebSocket hub lives in
   `main/ws_hub.{h,cpp}`.
 - API endpoint inventory: `upstream/routes.json` is generated from upstream route files; each
