@@ -10,6 +10,7 @@ idf_component_register(
         bam_queue
         bam_library
         bam_projects
+        bam_finance
         esp_http_server
         esp_eth
         esp_netif

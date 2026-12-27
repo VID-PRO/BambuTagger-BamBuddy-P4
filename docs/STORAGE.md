@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v23, 37 tables, upstream-compatible; see
+Schema created on first open (schema v24, 42 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -426,6 +426,71 @@ CREATE TABLE IF NOT EXISTS project_bom_items (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_project_bom_items_project_id ON project_bom_items (project_id);
+
+-- Phase 2c: finance (cost centers, members, wallets, ledger, reservations), schema_version -> '24'
+CREATE TABLE IF NOT EXISTS cost_centers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code VARCHAR(32) NOT NULL UNIQUE,
+  name VARCHAR(150) NOT NULL,
+  is_active BOOLEAN NOT NULL DEFAULT 1,
+  is_private BOOLEAN NOT NULL DEFAULT 0,
+  owner_user_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  total_budget REAL,
+  monthly_budget REAL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_cost_centers_code ON cost_centers (code);
+CREATE INDEX IF NOT EXISTS ix_cost_centers_name ON cost_centers (name);
+CREATE TABLE IF NOT EXISTS cost_center_members (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cost_center_id INTEGER NOT NULL REFERENCES cost_centers (id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  can_print BOOLEAN NOT NULL DEFAULT 1,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (cost_center_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS ix_cost_center_members_cost_center_id ON cost_center_members (cost_center_id);
+CREATE INDEX IF NOT EXISTS ix_cost_center_members_user_id ON cost_center_members (user_id);
+CREATE TABLE IF NOT EXISTS user_wallets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+  balance REAL NOT NULL DEFAULT 0,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_user_wallets_user_id ON user_wallets (user_id);
+CREATE TABLE IF NOT EXISTS wallet_transactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  cost_center_id INTEGER REFERENCES cost_centers (id) ON DELETE SET NULL,
+  transaction_type VARCHAR(40) NOT NULL CHECK (transaction_type IN ('print_charge', 'deposit', 'withdraw', 'manual_adjustment')),
+  amount REAL NOT NULL,
+  balance_after REAL,
+  description TEXT,
+  created_by_user_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  print_run_id VARCHAR(100),
+  print_archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  print_queue_id INTEGER REFERENCES print_queue (id) ON DELETE SET NULL,
+  is_voided BOOLEAN NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_wallet_transactions_user_id ON wallet_transactions (user_id);
+CREATE INDEX IF NOT EXISTS ix_wallet_transactions_cost_center_id ON wallet_transactions (cost_center_id);
+CREATE INDEX IF NOT EXISTS ix_wallet_transactions_created_at ON wallet_transactions (created_at);
+CREATE TABLE IF NOT EXISTS budget_reservations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cost_center_id INTEGER NOT NULL REFERENCES cost_centers (id) ON DELETE CASCADE,
+  amount REAL NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'active',
+  source_type VARCHAR(50) NOT NULL,
+  source_id INTEGER,
+  print_archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  released_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS ix_budget_reservations_cost_center_id ON budget_reservations (cost_center_id);
+CREATE INDEX IF NOT EXISTS ix_budget_reservations_status ON budget_reservations (status);
+CREATE INDEX IF NOT EXISTS ix_budget_reservations_source_id ON budget_reservations (source_id);
 ```
 
 The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch

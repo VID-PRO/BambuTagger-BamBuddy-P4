@@ -735,8 +735,72 @@ CREATE TABLE IF NOT EXISTS project_bom_items (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_project_bom_items_project_id ON project_bom_items (project_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '23')
-  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 23 THEN '23' ELSE value END;
+-- Phase 2c: finance (cost centers, members, wallets, ledger, reservations), schema_version -> '24'
+CREATE TABLE IF NOT EXISTS cost_centers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code VARCHAR(32) NOT NULL UNIQUE,
+  name VARCHAR(150) NOT NULL,
+  is_active BOOLEAN NOT NULL DEFAULT 1,
+  is_private BOOLEAN NOT NULL DEFAULT 0,
+  owner_user_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  total_budget REAL,
+  monthly_budget REAL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_cost_centers_code ON cost_centers (code);
+CREATE INDEX IF NOT EXISTS ix_cost_centers_name ON cost_centers (name);
+CREATE TABLE IF NOT EXISTS cost_center_members (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cost_center_id INTEGER NOT NULL REFERENCES cost_centers (id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  can_print BOOLEAN NOT NULL DEFAULT 1,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (cost_center_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS ix_cost_center_members_cost_center_id ON cost_center_members (cost_center_id);
+CREATE INDEX IF NOT EXISTS ix_cost_center_members_user_id ON cost_center_members (user_id);
+CREATE TABLE IF NOT EXISTS user_wallets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+  balance REAL NOT NULL DEFAULT 0,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_user_wallets_user_id ON user_wallets (user_id);
+CREATE TABLE IF NOT EXISTS wallet_transactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  cost_center_id INTEGER REFERENCES cost_centers (id) ON DELETE SET NULL,
+  transaction_type VARCHAR(40) NOT NULL CHECK (transaction_type IN ('print_charge', 'deposit', 'withdraw', 'manual_adjustment')),
+  amount REAL NOT NULL,
+  balance_after REAL,
+  description TEXT,
+  created_by_user_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  print_run_id VARCHAR(100),
+  print_archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  print_queue_id INTEGER REFERENCES print_queue (id) ON DELETE SET NULL,
+  is_voided BOOLEAN NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_wallet_transactions_user_id ON wallet_transactions (user_id);
+CREATE INDEX IF NOT EXISTS ix_wallet_transactions_cost_center_id ON wallet_transactions (cost_center_id);
+CREATE INDEX IF NOT EXISTS ix_wallet_transactions_created_at ON wallet_transactions (created_at);
+CREATE TABLE IF NOT EXISTS budget_reservations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cost_center_id INTEGER NOT NULL REFERENCES cost_centers (id) ON DELETE CASCADE,
+  amount REAL NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'active',
+  source_type VARCHAR(50) NOT NULL,
+  source_id INTEGER,
+  print_archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  released_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS ix_budget_reservations_cost_center_id ON budget_reservations (cost_center_id);
+CREATE INDEX IF NOT EXISTS ix_budget_reservations_status ON budget_reservations (status);
+CREATE INDEX IF NOT EXISTS ix_budget_reservations_source_id ON budget_reservations (source_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '24')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 24 THEN '24' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -12289,6 +12353,465 @@ def projects_import_file(content: bytes, filename: str | None, lib_actor: dict |
     finally:
         con.close()
 
+
+# ---- Phase 2c: finance (cost centers, wallets, ledger) -----------------------
+
+def _finance_currency(con: sqlite3.Connection) -> str:
+    return _setting_get(con, "currency") or "USD"
+
+
+def _finance_ensure_defaults(con: sqlite3.Connection, uid: int, username: str) -> None:
+    con.execute("INSERT OR IGNORE INTO user_wallets (user_id, balance) VALUES (?, 0)", (uid,))
+    pc = con.execute(
+        "SELECT id FROM cost_centers WHERE is_private = 1 AND owner_user_id = ? ORDER BY id LIMIT 1",
+        (uid,)).fetchone()
+    if pc is None:
+        cur = con.execute(
+            "INSERT INTO cost_centers (code, name, is_active, is_private, owner_user_id) "
+            "VALUES (?, ?, 1, 1, ?)", (secrets.token_hex(6), username, uid))
+        pc_id = int(cur.lastrowid)
+    else:
+        pc_id = int(pc["id"])
+        con.execute(
+            "UPDATE cost_centers SET name = ?, is_active = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (username, pc_id))
+    con.execute(
+        "INSERT OR IGNORE INTO cost_center_members (cost_center_id, user_id, can_print) VALUES (?, ?, 1)",
+        (pc_id, uid))
+
+
+def _finance_sync_all_defaults(con: sqlite3.Connection) -> None:
+    for row in con.execute("SELECT id, username FROM users ORDER BY id").fetchall():
+        _finance_ensure_defaults(con, int(row["id"]), str(row["username"]))
+    con.commit()
+
+
+def _finance_budget_window_start(con: sqlite3.Connection) -> str:
+    desired_day = 1
+    tz_name = "UTC"
+    raw_day = _setting_get(con, "finance_budget_reset_day")
+    if raw_day is not None:
+        try:
+            parsed = int(str(raw_day).strip())
+            if 1 <= parsed <= 31:
+                desired_day = parsed
+        except ValueError:
+            pass
+    raw_tz = _setting_get(con, "finance_budget_reset_timezone")
+    if raw_tz and str(raw_tz).strip():
+        tz_name = str(raw_tz).strip()
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = datetime.timezone.utc
+    now_local = datetime.datetime.now(tz)
+
+    def clamp_day(year: int, month: int) -> int:
+        return min(max(1, desired_day), calendar.monthrange(year, month)[1])
+
+    cur_reset = clamp_day(now_local.year, now_local.month)
+    if now_local.day >= cur_reset:
+        start_local = datetime.datetime(now_local.year, now_local.month, cur_reset, tzinfo=tz)
+    else:
+        y, m = now_local.year, now_local.month - 1
+        if m == 0:
+            m, y = 12, y - 1
+        start_local = datetime.datetime(y, m, clamp_day(y, m), tzinfo=tz)
+    return start_local.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _finance_center_maps(con: sqlite3.Connection, center_ids: list[int]):
+    if not center_ids:
+        return {}, {}, {}, {}
+    window = _finance_budget_window_start(con)
+    placeholders = ",".join("?" for _ in center_ids)
+    total_usage: dict[int, float] = {}
+    month_usage: dict[int, float] = {}
+    total_balance: dict[int, float] = {}
+    rows = con.execute(
+        "SELECT cost_center_id, "
+        "COALESCE(SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN amount < 0 AND created_at >= ? THEN -amount ELSE 0 END), 0), "
+        "COALESCE(SUM(amount), 0) "
+        "FROM wallet_transactions WHERE is_voided = 0 AND cost_center_id IS NOT NULL "
+        f"AND cost_center_id IN ({placeholders}) GROUP BY cost_center_id",
+        [window, *center_ids]).fetchall()
+    for r in rows:
+        cid = int(r[0])
+        total_usage[cid] = float(r[1] or 0)
+        month_usage[cid] = float(r[2] or 0)
+        total_balance[cid] = float(r[3] or 0)
+    reserved: dict[int, float] = {}
+    rows = con.execute(
+        "SELECT cost_center_id, COALESCE(SUM(amount), 0) FROM budget_reservations "
+        "WHERE status = 'active' "
+        f"AND cost_center_id IN ({placeholders}) GROUP BY cost_center_id", center_ids).fetchall()
+    for r in rows:
+        reserved[int(r[0])] = float(r[1] or 0)
+    rows = con.execute(
+        "SELECT q.cost_center_id, COALESCE(SUM(q.estimated_cost), 0) FROM print_queue q "
+        "WHERE q.status IN ('pending', 'printing') AND q.cost_center_id IS NOT NULL "
+        f"AND q.cost_center_id IN ({placeholders}) "
+        "AND NOT EXISTS (SELECT 1 FROM budget_reservations br WHERE br.status = 'active' "
+        "AND br.source_type = 'print_queue' AND br.source_id = q.id) "
+        "GROUP BY q.cost_center_id", center_ids).fetchall()
+    for r in rows:
+        cid = int(r[0])
+        reserved[cid] = reserved.get(cid, 0.0) + float(r[1] or 0)
+    return total_usage, month_usage, total_balance, reserved
+
+
+def _finance_center_summary(row: sqlite3.Row, can_print: bool, maps) -> dict:
+    total_usage, month_usage, total_balance, reserved = maps
+    cid = int(row["id"])
+    total_budget = row["total_budget"]
+    monthly_budget = row["monthly_budget"]
+    if monthly_budget is not None:
+        mode, limit, used = "monthly", float(monthly_budget), month_usage.get(cid, 0.0)
+    elif total_budget is not None:
+        mode, limit, used = "total", float(total_budget), total_usage.get(cid, 0.0)
+    else:
+        mode, limit, used = "none", None, None
+    available = max(0.0, limit - used - reserved.get(cid, 0.0)) if (limit is not None and used is not None) else None
+    return {
+        "id": cid, "name": row["name"], "is_private": bool(row["is_private"]),
+        "owner_user_id": int(row["owner_user_id"]) if row["owner_user_id"] is not None else None,
+        "is_active": bool(row["is_active"]),
+        "total_balance": total_balance.get(cid, 0.0),
+        "total_budget": float(total_budget) if total_budget is not None else None,
+        "monthly_budget": float(monthly_budget) if monthly_budget is not None else None,
+        "budget_mode": mode, "budget_limit": limit, "budget_used": used,
+        "budget_available": available, "can_print": bool(can_print),
+    }
+
+
+def _finance_center_summary_by_id(con: sqlite3.Connection, cc_id: int, can_print: bool = True) -> dict | None:
+    row = con.execute("SELECT * FROM cost_centers WHERE id = ?", (cc_id,)).fetchone()
+    if row is None:
+        return None
+    maps = _finance_center_maps(con, [cc_id])
+    return _finance_center_summary(row, can_print, maps)
+
+
+def _finance_balance_payload(con: sqlite3.Connection, user_id: int) -> dict:
+    currency = _finance_currency(con)
+    row = con.execute("SELECT balance, updated_at FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
+    if row is not None:
+        return {"user_id": user_id, "balance": float(row["balance"] or 0.0), "currency": currency,
+                "updated_at": _iso(row["updated_at"]) if row["updated_at"] else None}
+    bal = con.execute(
+        "SELECT COALESCE(SUM(t.amount), 0) FROM wallet_transactions t "
+        "LEFT JOIN cost_centers c ON c.id = t.cost_center_id "
+        "WHERE t.user_id = ? AND t.is_voided = 0 AND (t.cost_center_id IS NULL OR "
+        "(c.is_private = 1 AND c.owner_user_id = ?))", (user_id, user_id)).fetchone()[0]
+    return {"user_id": user_id, "balance": round(float(bal or 0.0), 2), "currency": currency,
+            "updated_at": None}
+
+
+def _finance_member_response(row: sqlite3.Row) -> dict:
+    return {"id": int(row["id"]), "cost_center_id": int(row["cost_center_id"]),
+            "user_id": int(row["user_id"]), "can_print": bool(row["can_print"]),
+            "created_at": _iso(row["created_at"])}
+
+
+def finance_me_balance(uid: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        user = _load_user_by_id(con, uid)
+        if user is None:
+            return 404, {"detail": "User not found"}
+        _finance_ensure_defaults(con, uid, user["username"])
+        con.commit()
+        return 200, _finance_balance_payload(con, uid)
+    finally:
+        con.close()
+
+
+def finance_user_balance(user_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        user = _load_user_by_id(con, user_id)
+        if user is None:
+            return 404, {"detail": "User not found"}
+        _finance_ensure_defaults(con, user_id, user["username"])
+        con.commit()
+        return 200, _finance_balance_payload(con, user_id)
+    finally:
+        con.close()
+
+
+def finance_my_cost_centers(uid: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        user = _load_user_by_id(con, uid)
+        if user is None:
+            return 404, {"detail": "User not found"}
+        _finance_ensure_defaults(con, uid, user["username"])
+        con.commit()
+        rows = con.execute(
+            "SELECT c.*, m.user_id AS member_user_id, m.can_print AS member_can_print "
+            "FROM cost_centers c LEFT JOIN cost_center_members m "
+            "ON m.cost_center_id = c.id AND m.user_id = ? "
+            "WHERE c.is_active = 1 AND ((c.is_private = 1 AND c.owner_user_id = ?) "
+            "OR m.user_id IS NOT NULL) ORDER BY c.is_private DESC, c.name ASC", (uid, uid)).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        maps = _finance_center_maps(con, ids)
+        out = []
+        for r in rows:
+            is_owner_private = bool(r["is_private"]) and r["owner_user_id"] == uid
+            can_print = True if is_owner_private else bool(r["member_can_print"])
+            out.append(_finance_center_summary(r, can_print, maps))
+        return 200, out
+    finally:
+        con.close()
+
+
+def finance_cost_centers_list(include_inactive: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        _finance_sync_all_defaults(con)
+        sql = "SELECT * FROM cost_centers"
+        if not include_inactive:
+            sql += " WHERE is_active = 1"
+        sql += " ORDER BY is_private DESC, name ASC, id ASC"
+        rows = con.execute(sql).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        maps = _finance_center_maps(con, ids)
+        return 200, [_finance_center_summary(r, True, maps) for r in rows]
+    finally:
+        con.close()
+
+
+def _finance_parse_optional_money(payload: dict, key: str) -> tuple[bool, object]:
+    if key not in payload or payload[key] is None:
+        return True, None
+    v = payload[key]
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False, 422
+    if float(v) < 0:
+        return False, 422
+    return True, float(v)
+
+
+def finance_cost_centers_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    name = payload.get("name")
+    if not isinstance(name, str) or len(name) < 1 or len(name) > 150:
+        return 422, {"detail": "Invalid request"}
+    ok, total_budget = _finance_parse_optional_money(payload, "total_budget")
+    if not ok:
+        return 422, {"detail": "Invalid request"}
+    ok, monthly_budget = _finance_parse_optional_money(payload, "monthly_budget")
+    if not ok:
+        return 422, {"detail": "Invalid request"}
+    is_active = True
+    if "is_active" in payload:
+        if not isinstance(payload["is_active"], bool):
+            return 422, {"detail": "Invalid request"}
+        is_active = payload["is_active"]
+    if monthly_budget is not None:
+        total_budget = None
+    elif total_budget is not None:
+        monthly_budget = None
+    con = db_connect()
+    try:
+        cur = con.execute(
+            "INSERT INTO cost_centers (code, name, is_active, is_private, owner_user_id, total_budget, "
+            "monthly_budget) VALUES (?, ?, ?, 0, NULL, ?, ?)",
+            (secrets.token_hex(6), name.strip(), 1 if is_active else 0, total_budget, monthly_budget))
+        con.commit()
+        summary = _finance_center_summary_by_id(con, int(cur.lastrowid), True)
+        return 200, summary
+    finally:
+        con.close()
+
+
+def finance_cost_centers_get(cc_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        _finance_sync_all_defaults(con)
+        row = con.execute("SELECT * FROM cost_centers WHERE id = ?", (cc_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Cost center not found"}
+        maps = _finance_center_maps(con, [cc_id])
+        out = _finance_center_summary(row, True, maps)
+        members = con.execute(
+            "SELECT * FROM cost_center_members WHERE cost_center_id = ? ORDER BY id", (cc_id,)).fetchall()
+        out["members"] = [_finance_member_response(m) for m in members]
+        return 200, out
+    finally:
+        con.close()
+
+
+def finance_cost_centers_update(cc_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    checks: dict[str, object] = {}
+    if "name" in payload and payload["name"] is not None:
+        v = payload["name"]
+        if not isinstance(v, str) or len(v) < 1 or len(v) > 150:
+            return 422, {"detail": "Invalid request"}
+        checks["name"] = v
+    if "is_active" in payload and payload["is_active"] is not None:
+        if not isinstance(payload["is_active"], bool):
+            return 422, {"detail": "Invalid request"}
+        checks["is_active"] = payload["is_active"]
+    con = db_connect()
+    try:
+        row = con.execute("SELECT * FROM cost_centers WHERE id = ?", (cc_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Cost center not found"}
+        if bool(row["is_private"]):
+            return 400, {"detail": "Private cost centers cannot be deactivated or renamed; "
+                                   "set their budget to 0 to prevent printing"}
+        name = checks.get("name", row["name"])
+        is_active = checks.get("is_active", bool(row["is_active"]))
+        con.execute("UPDATE cost_centers SET name = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (str(name).strip(), 1 if is_active else 0, cc_id))
+        con.commit()
+        return 200, _finance_center_summary_by_id(con, cc_id, True)
+    finally:
+        con.close()
+
+
+def finance_cost_centers_budgets(cc_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    ok, total_budget = _finance_parse_optional_money(payload, "total_budget")
+    if not ok:
+        return 422, {"detail": "Invalid request"}
+    ok, monthly_budget = _finance_parse_optional_money(payload, "monthly_budget")
+    if not ok:
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT * FROM cost_centers WHERE id = ?", (cc_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Cost center not found"}
+        if monthly_budget is not None:
+            total_budget = None
+        elif total_budget is not None:
+            monthly_budget = None
+        else:
+            total_budget = None
+            monthly_budget = None
+        con.execute(
+            "UPDATE cost_centers SET total_budget = ?, monthly_budget = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE id = ?", (total_budget, monthly_budget, cc_id))
+        con.commit()
+        return 200, _finance_center_summary_by_id(con, cc_id, True)
+    finally:
+        con.close()
+
+
+def finance_cost_centers_member_upsert(cc_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    uid = payload.get("user_id")
+    if not _is_int(uid):
+        return 422, {"detail": "Invalid request"}
+    can_print = True
+    if "can_print" in payload:
+        if not isinstance(payload["can_print"], bool):
+            return 422, {"detail": "Invalid request"}
+        can_print = payload["can_print"]
+    con = db_connect()
+    try:
+        center = con.execute("SELECT * FROM cost_centers WHERE id = ?", (cc_id,)).fetchone()
+        if center is None:
+            return 404, {"detail": "Cost center not found"}
+        if bool(center["is_private"]):
+            return 400, {"detail": "Private cost center memberships cannot be modified"}
+        if _load_user_by_id(con, int(uid)) is None:
+            return 404, {"detail": "User not found"}
+        existing = con.execute(
+            "SELECT * FROM cost_center_members WHERE cost_center_id = ? AND user_id = ?",
+            (cc_id, int(uid))).fetchone()
+        if existing is None:
+            cur = con.execute(
+                "INSERT INTO cost_center_members (cost_center_id, user_id, can_print) VALUES (?, ?, ?)",
+                (cc_id, int(uid), 1 if can_print else 0))
+            member_id = int(cur.lastrowid)
+        else:
+            con.execute("UPDATE cost_center_members SET can_print = ? WHERE id = ?",
+                        (1 if can_print else 0, int(existing["id"])))
+            member_id = int(existing["id"])
+        con.commit()
+        row = con.execute("SELECT * FROM cost_center_members WHERE id = ?", (member_id,)).fetchone()
+        return 200, _finance_member_response(row)
+    finally:
+        con.close()
+
+
+def finance_cost_centers_delete(cc_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        center = con.execute("SELECT * FROM cost_centers WHERE id = ?", (cc_id,)).fetchone()
+        if center is None:
+            return 404, {"detail": "Cost center not found"}
+        if bool(center["is_private"]):
+            return 400, {"detail": "Private cost centers cannot be deleted"}
+        if con.execute(
+                "SELECT 1 FROM wallet_transactions WHERE cost_center_id = ? AND is_voided = 0 LIMIT 1",
+                (cc_id,)).fetchone() is not None:
+            return 400, {"detail": "Cost center cannot be deleted while transactions reference it"}
+        if con.execute(
+                "SELECT 1 FROM budget_reservations WHERE cost_center_id = ? AND status = 'active' LIMIT 1",
+                (cc_id,)).fetchone() is not None:
+            return 400, {"detail": "Cost center cannot be deleted while active budget reservations reference it"}
+        con.execute("UPDATE wallet_transactions SET cost_center_id = NULL WHERE cost_center_id = ?", (cc_id,))
+        con.execute("DELETE FROM budget_reservations WHERE cost_center_id = ?", (cc_id,))
+        con.execute("DELETE FROM cost_center_members WHERE cost_center_id = ?", (cc_id,))
+        con.execute("DELETE FROM cost_centers WHERE id = ?", (cc_id,))
+        con.commit()
+        return 200, {"status": "success"}
+    finally:
+        con.close()
+
+
+def finance_cost_centers_member_remove(cc_id: int, uid: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        center = con.execute("SELECT * FROM cost_centers WHERE id = ?", (cc_id,)).fetchone()
+        if center is None:
+            return 404, {"detail": "Cost center not found"}
+        if bool(center["is_private"]):
+            return 400, {"detail": "Private cost center memberships cannot be modified"}
+        member = con.execute(
+            "SELECT id FROM cost_center_members WHERE cost_center_id = ? AND user_id = ?",
+            (cc_id, uid)).fetchone()
+        if member is None:
+            return 404, {"detail": "Membership not found"}
+        con.execute("DELETE FROM cost_center_members WHERE id = ?", (int(member["id"]),))
+        con.commit()
+        return 200, {"status": "success"}
+    finally:
+        con.close()
+
 def _lib_find_writable_folder(con: sqlite3.Connection, name: str, parent_id: int | None,
                                   actor: dict | None) -> int | None:
     if parent_id is None:
@@ -21847,6 +22370,187 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _finance_request(self, path: str, method: str, query: str = "") -> bool:
+        if not (path == "/api/v1/finance" or path.startswith("/api/v1/finance/")):
+            return False
+        segs = [s for s in path.split("/") if s][3:] if path.startswith("/api/v1/finance/") else []
+        params: dict[str, str] = {}
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key:
+                params[unquote(key)] = unquote(value)
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def numeric(item: str) -> int | None:
+            if item.isdigit() and 0 < int(item) < 10**18:
+                return int(item)
+            return None
+
+        def read_body_object():
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return None
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return None
+            return payload
+
+        def auth_jwt(perm: str | None = None):
+            res = self._authorize(()) if perm is None else self._authorize((perm,))
+            if not res["allowed"]:
+                gate_failure(res)
+                return None
+            caller = res["caller"]
+            if not (caller.get("auth_enabled") and caller.get("via_jwt") and caller.get("has_user")):
+                self._error(401, "Authentication required")
+                return None
+            return caller
+
+        def require_admin_finance():
+            caller = auth_jwt(None)
+            if caller is None:
+                return None
+            con = db_connect()
+            try:
+                user = _load_user_by_id(con, int(caller["user_id"]))
+            finally:
+                con.close()
+            if user is None or not any(_has_permission(user, p) for p in (
+                    "cost_centers:read_all", "cost_centers:modify", "cost_centers:create")):
+                self._error(403, "Missing required permissions for cost center administration")
+                return None
+            return caller
+
+        def user_name(uid: int) -> str | None:
+            con = db_connect()
+            try:
+                user = _load_user_by_id(con, uid)
+            finally:
+                con.close()
+            return None if user is None else str(user["username"])
+
+        if method == "GET":
+            if segs == ["me", "balance"]:
+                caller = auth_jwt("cost_centers:read_own")
+                if caller is None:
+                    return True
+                self._result(*finance_me_balance(int(caller["user_id"])))
+                return True
+            if len(segs) == 3 and segs[0] == "users" and numeric(segs[1]) is not None and segs[2] == "balance":
+                caller = auth_jwt("cost_centers:read_all")
+                if caller is None:
+                    return True
+                self._result(*finance_user_balance(int(segs[1])))
+                return True
+            if segs == ["cost-centers", "mine"]:
+                res = self._authorize(())
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                caller = res["caller"]
+                if not caller.get("auth_enabled"):
+                    self._error(401, "Authentication required")
+                    return True
+                if caller.get("via_api_key"):
+                    if not self._authorize(("queue:create",))["allowed"]:
+                        self._error(403, "API key cannot queue prints")
+                        return True
+                    if not caller.get("has_user"):
+                        self._result(200, [])
+                        return True
+                if not caller.get("has_user"):
+                    self._error(401, "Authentication required")
+                    return True
+                self._result(*finance_my_cost_centers(int(caller.get("user_id") or 0)))
+                return True
+            if segs == ["cost-centers"]:
+                if require_admin_finance() is None:
+                    return True
+                include_inactive = False
+                if "include_inactive" in params:
+                    raw = params["include_inactive"].lower()
+                    if raw in ("true", "1", "yes", "on"):
+                        include_inactive = True
+                    elif raw in ("false", "0", "no", "off"):
+                        include_inactive = False
+                    else:
+                        self._error(422, "Invalid request")
+                        return True
+                self._result(*finance_cost_centers_list(include_inactive))
+                return True
+            if len(segs) == 2 and segs[0] == "cost-centers" and numeric(segs[1]) is not None:
+                if require_admin_finance() is None:
+                    return True
+                self._result(*finance_cost_centers_get(int(segs[1])))
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "POST":
+            if segs == ["cost-centers"]:
+                caller = auth_jwt("cost_centers:create")
+                if caller is None:
+                    return True
+                payload = read_body_object()
+                if payload is None:
+                    return True
+                self._result(*finance_cost_centers_create(payload))
+                return True
+            if (len(segs) == 3 and segs[0] == "cost-centers" and numeric(segs[1]) is not None
+                    and segs[2] == "members"):
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                payload = read_body_object()
+                if payload is None:
+                    return True
+                self._result(*finance_cost_centers_member_upsert(int(segs[1]), payload))
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "PATCH":
+            if (len(segs) == 2 and segs[0] == "cost-centers" and numeric(segs[1]) is not None):
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                payload = read_body_object()
+                if payload is None:
+                    return True
+                self._result(*finance_cost_centers_update(int(segs[1]), payload))
+                return True
+            if (len(segs) == 3 and segs[0] == "cost-centers" and numeric(segs[1]) is not None
+                    and segs[2] == "budgets"):
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                payload = read_body_object()
+                if payload is None:
+                    return True
+                self._result(*finance_cost_centers_budgets(int(segs[1]), payload))
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "DELETE":
+            if len(segs) == 2 and segs[0] == "cost-centers" and numeric(segs[1]) is not None:
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                self._result(*finance_cost_centers_delete(int(segs[1])))
+                return True
+            if (len(segs) == 4 and segs[0] == "cost-centers" and numeric(segs[1]) is not None
+                    and segs[2] == "members" and numeric(segs[3]) is not None):
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                self._result(*finance_cost_centers_member_remove(int(segs[1]), int(segs[3])))
+                return True
+            self._error(404, "Not Found")
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path == "/api/v1/ws":
@@ -21879,6 +22583,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._maintenance_request(path, "GET", urlparse(self.path).query):
             return
         if self._projects_request(path, "GET", urlparse(self.path).query):
+            return
+        if self._finance_request(path, "GET", urlparse(self.path).query):
             return
         if self._domain_request(path, "GET", urlparse(self.path).query):
             return
@@ -21945,6 +22651,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._projects_request(path, method, urlparse(self.path).query):
             return
+        if self._finance_request(path, method, urlparse(self.path).query):
+            return
         if self._domain_request(path, method, urlparse(self.path).query):
             return
         self._error(404, "Not Found")
@@ -21977,6 +22685,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._projects_request(parsed.path, "DELETE", parsed.query):
             return
+        if self._finance_request(parsed.path, "DELETE", parsed.query):
+            return
         if self._domain_request(parsed.path, "DELETE", parsed.query):
             return
         self._error(404, "Not Found")
@@ -22000,6 +22710,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._maintenance_request(parsed.path, "POST", parsed.query):
             return
         if self._projects_request(parsed.path, "POST", parsed.query):
+            return
+        if self._finance_request(parsed.path, "POST", parsed.query):
             return
         if self._domain_request(parsed.path, "POST", parsed.query):
             return

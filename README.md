@@ -558,6 +558,11 @@ batches implemented; library-file sources since the library slice)
 - [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
   client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
   file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
+- [x] Finance cost centers & wallets (schema v24 / 42 tables adds `cost_centers`,
+  `cost_center_members`, `user_wallets`, `wallet_transactions`, `budget_reservations`):
+  user defaults, balances/currency, cost-center CRUD/budgets/members, usage/reserved math,
+  permission/admin/API-key gates; simulator + `tests/test_simulator_finance_cost_centers.py`
+  (`docs/FINANCE.md`)
 - [x] Project export/import: `/projects/{id}/export?format=json|zip`, `/projects/import`,
   `/projects/import/file` (JSON/ZIP, linked library files, path safety, scopes); simulator +
   `tests/test_simulator_projects_export.py`
@@ -705,6 +710,7 @@ docs/
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
   LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, gcode/slicer tokens, folders tree/CRUD/lookups/readme, tags, variant groups, stats/bulk ops + add-to-queue, queue sources
 PROJECTS.md              Phase-2c contract: projects CRUD, hierarchy/tree, stats, archive previews, BOM table
+FINANCE.md               Phase-2c contract: finance defaults, cost centers, budgets, balances, ledger tables
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority

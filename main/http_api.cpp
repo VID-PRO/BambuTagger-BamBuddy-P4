@@ -15,6 +15,7 @@
 #include "bam_archives.h"
 #include "bam_library.h"
 #include "bam_projects.h"
+#include "bam_finance.h"
 #include "bam_queue.h"
 #include "bam_threemf.h"
 #include "bam_auth.h"
@@ -5784,6 +5785,155 @@ esp_err_t projects_delete_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+
+// ---- /api/v1/finance (Phase 2c: schema v24) --------------------------------
+
+bool finance_authenticated(httpd_req_t *req, const char *perm, bam_auth_caller_t *caller, esp_err_t *send_err) {
+  static const char *const none[] = {nullptr};
+  const char *perms[1] = {perm};
+  if (!gate_or_respond(req, perm != nullptr ? perms : none, perm != nullptr ? 1 : 0, false, false, caller,
+                       send_err)) {
+    return false;
+  }
+  if (!caller->auth_enabled || !caller->via_jwt || !caller->has_user) {
+    *send_err = send_error_json(req, 401, "Authentication required");
+    return false;
+  }
+  return true;
+}
+
+bool finance_admin_gate(httpd_req_t *req, esp_err_t *send_err) {
+  bam_auth_caller_t caller = {};
+  if (!finance_authenticated(req, nullptr, &caller, send_err)) return false;
+  bamauth::DbLock lock;
+  bamauth::UserRow user;
+  const bool ok = bamauth::load_user_by_id_locked(caller.user_id, user) && user.is_active;
+  const bool allowed = ok && (user.has_permission("cost_centers:read_all") || user.has_permission("cost_centers:modify") ||
+                              user.has_permission("cost_centers:create"));
+  if (!allowed) {
+    *send_err = send_error_json(req, 403, "Missing required permissions for cost center administration");
+    return false;
+  }
+  return true;
+}
+
+esp_err_t finance_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/finance");
+  esp_err_t send_err = ESP_OK;
+  int64_t id = 0;
+  int status = 500;
+  cJSON *resp = nullptr;
+  if (segs.size() == 2 && segs[0] == "me" && segs[1] == "balance") {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:read_own", &caller, &send_err)) return send_err;
+    resp = bam_finance_me_balance_json(caller.user_id, &status);
+  } else if (segs.size() == 3 && segs[0] == "users" && parse_positive_id(segs[1], &id) && segs[2] == "balance") {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:read_all", &caller, &send_err)) return send_err;
+    resp = bam_finance_user_balance_json(id, &status);
+  } else if (segs.size() == 2 && segs[0] == "cost-centers" && segs[1] == "mine") {
+    static const char *const none[] = {nullptr};
+    bam_auth_caller_t caller = {};
+    if (!gate_or_respond(req, none, 0, false, false, &caller, &send_err)) return send_err;
+    if (!caller.auth_enabled) return send_error_json(req, 401, "Authentication required");
+    if (caller.via_api_key) {
+      const std::string authorization = get_header(req, "Authorization");
+      const std::string api_key = get_header(req, "X-API-Key");
+      if (!request_caller_can(authorization, api_key, "queue:create")) {
+        return send_error_json(req, 403, "API key cannot queue prints");
+      }
+      if (!caller.has_user) {
+        cJSON *arr = cJSON_CreateArray();
+        return send_api_result(req, arr, 200, false);
+      }
+    }
+    if (!caller.has_user) return send_error_json(req, 401, "Authentication required");
+    resp = bam_finance_my_cost_centers_json(caller.user_id, &status);
+  } else if (segs.size() == 1 && segs[0] == "cost-centers") {
+    if (!finance_admin_gate(req, &send_err)) return send_err;
+    bool include_inactive = false;
+    std::string v;
+    if (query_value(req, "include_inactive", v) && !parse_bool_query_value(v, &include_inactive)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    resp = bam_finance_cost_centers_list_json(include_inactive, &status);
+  } else if (segs.size() == 2 && segs[0] == "cost-centers" && parse_positive_id(segs[1], &id)) {
+    if (!finance_admin_gate(req, &send_err)) return send_err;
+    resp = bam_finance_cost_center_get_json(id, &status);
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t finance_post_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/finance");
+  esp_err_t send_err = ESP_OK;
+  int64_t id = 0;
+  int status = 500;
+  cJSON *resp = nullptr;
+  if (segs.size() == 1 && segs[0] == "cost-centers") {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:create", &caller, &send_err)) return send_err;
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    resp = bam_finance_cost_center_create_json(doc, &status);
+    cJSON_Delete(doc);
+  } else if (segs.size() == 3 && segs[0] == "cost-centers" && parse_positive_id(segs[1], &id) &&
+             segs[2] == "members") {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:modify", &caller, &send_err)) return send_err;
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    resp = bam_finance_cost_center_member_upsert_json(id, doc, &status);
+    cJSON_Delete(doc);
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t finance_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/finance");
+  int64_t id = 0;
+  if (!(segs.size() >= 2 && segs[0] == "cost-centers" && parse_positive_id(segs[1], &id))) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  bool budgets = segs.size() == 3 && segs[2] == "budgets";
+  if (!(segs.size() == 2 || budgets)) return send_error_json(req, 404, "Not Found");
+  esp_err_t send_err = ESP_OK;
+  bam_auth_caller_t caller = {};
+  if (!finance_authenticated(req, "cost_centers:modify", &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = budgets ? bam_finance_cost_center_budgets_json(id, doc, &status)
+                        : bam_finance_cost_center_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t finance_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/finance");
+  int64_t id = 0, uid = 0;
+  int mode = -1;
+  if (segs.size() == 2 && segs[0] == "cost-centers" && parse_positive_id(segs[1], &id)) {
+    mode = 0;
+  } else if (segs.size() == 4 && segs[0] == "cost-centers" && parse_positive_id(segs[1], &id) &&
+             segs[2] == "members" && parse_positive_id(segs[3], &uid)) {
+    mode = 1;
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
+  esp_err_t send_err = ESP_OK;
+  bam_auth_caller_t caller = {};
+  if (!finance_authenticated(req, "cost_centers:modify", &caller, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = mode == 0 ? bam_finance_cost_center_delete_json(id, &status)
+                          : bam_finance_cost_center_member_remove_json(id, uid, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -6159,6 +6309,12 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/projects/*", HTTP_POST, projects_create_handler);
   register_uri(s_httpd, "/api/v1/projects/*", HTTP_PATCH, projects_update_handler);
   register_uri(s_httpd, "/api/v1/projects/*", HTTP_DELETE, projects_delete_handler);
+
+  // Phase 2c: finance (schema v24 cost centers/wallets/ledger).
+  register_uri(s_httpd, "/api/v1/finance/*", HTTP_GET, finance_get_handler);
+  register_uri(s_httpd, "/api/v1/finance/*", HTTP_POST, finance_post_handler);
+  register_uri(s_httpd, "/api/v1/finance/*", HTTP_PATCH, finance_patch_handler);
+  register_uri(s_httpd, "/api/v1/finance/*", HTTP_DELETE, finance_delete_handler);
 
   // Phase 2c: print log (schema v18 print_log_entries).
   register_uri(s_httpd, "/api/v1/print-log", HTTP_GET, print_log_get_handler);

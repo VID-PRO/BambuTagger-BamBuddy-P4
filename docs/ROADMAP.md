@@ -224,6 +224,14 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: finance cost centers & wallets** (schema v24 / 42 tables adds
+      `cost_centers`, `cost_center_members`, `user_wallets`, `wallet_transactions`,
+      `budget_reservations`; `components/bam_finance/`, `docs/FINANCE.md`): per-user finance
+      defaults (wallet + private cost center + membership), wallet/user balances with
+      currency setting, my cost centers, admin cost-center list/get/create/update/budgets/
+      members/delete, budget usage/reserved calculation (reservations + open queue
+      estimates + monthly reset window), finance permission/admin gates and API-key rules;
+      simulator + `tests/test_simulator_finance_cost_centers.py`.
 - [x] **Phase 2c: project export/import** (`docs/PROJECTS.md`): JSON + ZIP export
       (project.json + linked library files/thumbnails, library read scopes), JSON import
       validation + BOM/folder linking, ZIP/JSON file import with file classification and
@@ -568,7 +576,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v23 / 37 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v24 / 42 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and
