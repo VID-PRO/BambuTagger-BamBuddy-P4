@@ -676,13 +676,31 @@ batches implemented; library-file sources since the library slice)
   notification HTTP transports on the P4 / live event dispatch, cloud/HA/Spoolman, server-side
   slicing/geometry preview/STL/PDF thumbnails, remaining media routes for library/printer
   images/icons and runtime variant dispatch
-- [ ] Remaining `/api/v1/*` routes/models (OIDC/LDAP flows, long-lived tokens, ...) and
+- [ ] Remaining `/api/v1/*` routes/models (LDAP/OIDC SSO flows, long-lived tokens, ...) and
   API conformance harness extensions
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
 > Firmware compiles with ESP-IDF 5.5.1 (`idf.py set-target esp32p4 && idf.py build`).
 > Hardware runtime verification (SD mount, Ethernet link, SQLite on SD, auth flow, SPA
 > serving) is still pending. Build outputs are in `build/` (ignored by git).
+
+## Deploy / microSD bundle / CI
+
+See [docs/DEPLOY.md](docs/DEPLOY.md) for the full deployment flow. Short version:
+
+```powershell
+idf.py set-target esp32p4
+idf.py build                     # -> build/BambuTagger-BamBuddy-P4.bin
+python scripts/build_spa.py      # optional: branded upstream SPA -> .upstream/bambuddy/static
+python scripts/build_sd_bundle.py --out dist/bambuddy-sd --zip dist/bambuddy-sd.zip
+# copy dist/bambuddy-sd/* to SD:/bambuddy, insert card, flash the board:
+idf.py -p COMx flash monitor
+python scripts/verify_release.py --skip-git   # static checks used by CI
+```
+
+The firmware creates `bambuddy.db`, `.jwt_secret` and `.mfa_encryption_key` on the card at first
+boot; back them up together (schema v27 / 47 tables). Persistent data lives only on the microSD
+card (`/sdcard/bambuddy`), never in flash.
 
 ## Build (ESP-IDF 5.5+)
 
@@ -778,6 +796,8 @@ docs/
   ARCHIVES.md              Phase-2c contract: 3MF print archives upload/metadata/ownership, tags, admin purge, delete queue guard, gcode/slicer tokens, deferred routes
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
   LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, gcode/slicer tokens, folders tree/CRUD/lookups/readme, tags, variant groups, stats/bulk ops + add-to-queue, queue sources
+  NOTIFICATIONS.md         Phase-3 contract: notification providers/logs/templates, app messages, user email prefs, sweepers
+  DEPLOY.md                Build, flash, microSD bundle, backup/restore, verification and CI guide
 PROJECTS.md              Phase-2c contract: projects CRUD, hierarchy/tree, stats, archive previews, BOM table
 FINANCE.md               Phase-2c contract: finance defaults, cost centers, budgets, balances, ledger tables
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
@@ -798,6 +818,12 @@ upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
 tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives(+tags/purge/gcode)/queue/library contract, incl. gcode/slicer tokens, folders/tags/variants/bulk ops/add-to-queue)
+scripts/build_spa.py          build upstream SPA + branding overlay into .upstream/bambuddy/static
+scripts/apply_spa_branding.py idempotent BambuTagger branding overlay (logo stack, repo links, icons)
+scripts/spa_smoke.mjs         headless-Chrome SPA route smoke test (CDP, no npm deps)
+scripts/build_sd_bundle.py    stage /sdcard/bambuddy layout (+ optional zip) for deployment
+scripts/conformance_report.py fixture vs upstream/routes.json coverage report (docs/upstream/CONFORMANCE.md)
+scripts/verify_release.py     fast static checks for CI (compile, JSON, conformance, schema, git whitespace)
 scripts/export_readme_pdf.py  headless README -> BambuTagger-BamBuddy-P4.pdf export (run before pushing)
 .upstream/                 git-ignored blobless upstream git cache
 ```

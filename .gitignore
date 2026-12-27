@@ -15,6 +15,10 @@ upstream/reports/*.tmp
 # Host simulator data (.sim/bambuddy.db)
 .sim/
 
+# Host-built SD deploy bundles
+# (recreate with scripts/build_sd_bundle.py)
+dist/
+
 # Python tooling
 __pycache__/
 *.pyc

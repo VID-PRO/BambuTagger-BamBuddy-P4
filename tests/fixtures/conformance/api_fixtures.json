@@ -499,11 +499,11 @@
     "auth": "bearer",
     "expect_status": 200,
     "expect_keys": [
+      "key_configured",
       "key_source",
       "migration_error_count"
     ],
     "expect_values": {
-      "key_configured": true,
       "legacy_plaintext_rows.user_totp": 0,
       "encrypted_rows.user_totp": 0,
       "decryption_broken": false

@@ -15,7 +15,9 @@ ADMIN_PASSWORD, USER_PASSWORD = "Admin123!", "Userpass1!"
 def zbytes(title: str = "T") -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("Metadata/project_settings.config", json.dumps({"title": title}))
+        # Fixed timestamp keeps the helper deterministic across a clock tick.
+        info = zipfile.ZipInfo("Metadata/project_settings.config", date_time=(2024, 1, 1, 0, 0, 0))
+        zf.writestr(info, json.dumps({"title": title}))
     return buf.getvalue()
 
 
