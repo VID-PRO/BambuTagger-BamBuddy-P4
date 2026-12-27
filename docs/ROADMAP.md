@@ -224,6 +224,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: legacy print + printer static stubs** (`POST
+      /library/files/{id}/print` 410 deprecation; `/printers/usb-cameras` empty cameras;
+      `/printers/developer-mode-warnings` empty list): simulator +
+      `tests/test_simulator_library_print_printers_stubs.py`.
 - [x] **Phase 2c: library preview thumbnails** (`POST
       /api/v1/library/files/{id}/preview-thumbnail`): client-rendered PNG validation,
       `library/thumbnails/<32hex>.png` one-time storage, file-type/ownership gates; simulator +

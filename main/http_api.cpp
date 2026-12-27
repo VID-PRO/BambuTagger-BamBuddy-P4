@@ -952,6 +952,19 @@ esp_err_t printers_create_handler(httpd_req_t *req) {
 }
 
 esp_err_t printers_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/printers");
+  if (segs.size() == 1 && (segs[0] == "usb-cameras" || segs[0] == "developer-mode-warnings")) {
+    static const char *const perms[] = {"printers:read"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    if (segs[0] == "usb-cameras") {
+      cJSON *o = cJSON_CreateObject();
+      if (o == nullptr) return send_error_json(req, 500, "out of memory");
+      cJSON_AddItemToObject(o, "cameras", cJSON_CreateArray());
+      return send_json_obj(req, o, 200);
+    }
+    return send_json_obj(req, cJSON_CreateArray(), 200);
+  }
   int64_t id = 0;
   esp_err_t send_err = ESP_OK;
   if (!printer_id_from_request(req, &id, &send_err)) return send_err;
@@ -5304,6 +5317,18 @@ esp_err_t archives_purge_settings_put_handler(httpd_req_t *req) {
 esp_err_t library_files_slicer_token_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "print") {
+    static const char *const perms[] = {"queue:create"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    std::string v;
+    int64_t printer_id = 0;
+    if (!query_value(req, "printer_id", v) || !parse_signed_int_str(v, &printer_id)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    return send_error_json(req, 410, "Direct library-file print has been removed. Create a print queue item "
+                                     "with POST /queue/.");
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "preview-thumbnail") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

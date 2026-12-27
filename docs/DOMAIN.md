@@ -26,6 +26,8 @@ Upstream references (pinned revision in `upstream.lock.json`):
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/printers` (and `/`) | `printers:read` | Sorted by `name`; `access_code` omitted for API-key callers |
 | `POST` | `/api/v1/printers` | `printers:create` | `200` + `PrinterResponse` (upstream status code) |
+| `GET` | `/api/v1/printers/usb-cameras` | `printers:read` | Static P4 stub: always `200 {"cameras": []}` (no V4L2 on the board) |
+| `GET` | `/api/v1/printers/developer-mode-warnings` | `printers:read` | Static P4 stub: always `200 []` (no connected live printer state to warn about) |
 | `GET` | `/api/v1/printers/{id}` | `printers:read` | `404 Printer not found` |
 | `PATCH` | `/api/v1/printers/{id}` | `printers:update` | Partial update; `null` = unchanged (except `location`: null/blank clears) |
 | `DELETE` | `/api/v1/printers/{id}` | `printers:delete` | `200 {"message": "Printer deleted successfully"}`; removes assignments and `group_printers` rows |

@@ -15191,6 +15191,16 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 self._error(405, "Method Not Allowed")
                 return True
+            if len(rest) == 1 and rest[0] in ("usb-cameras", "developer-mode-warnings"):
+                if method != "GET":
+                    self._error(405, "Method Not Allowed")
+                    return True
+                res = self._authorize(("printers:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(200, {"cameras": []} if rest[0] == "usb-cameras" else [])
+                return True
             if len(rest) != 1 or not rest[0].isdigit():
                 self._error(404, "Not Found")
                 return True
@@ -18626,6 +18636,18 @@ class Handler(BaseHTTPRequestHandler):
                 "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
             return True
         if method == "POST":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "print":
+                res = self._authorize(("queue:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                raw_pid = params.get("printer_id")
+                if raw_pid is None or not re.match(r"^-?\d{1,18}$", raw_pid or ""):
+                    self._error(422, "Invalid request")
+                    return True
+                self._error(410, "Direct library-file print has been removed. Create a print queue item with "
+                                 "POST /queue/.")
+                return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "preview-thumbnail":
                 file_id = int(segs[0])
                 access = ownership("library:update_all", "library:update_own")
