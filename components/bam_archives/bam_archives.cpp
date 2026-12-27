@@ -31,7 +31,7 @@ constexpr const char *kArchiveCols =
     "id, printer_id, filename, file_path, file_size, content_hash, thumbnail_path, print_name, print_time_seconds, "
     "filament_used_grams, filament_type, filament_color, layer_height, nozzle_diameter, bed_type, sliced_for_model, "
     "status, extra_data, makerworld_url, designer, external_url, is_favorite, tags, notes, cost, failure_reason, "
-    "quantity, user_verdict, user_verdict_source, created_by_id, created_at, deleted_at";
+    "quantity, user_verdict, user_verdict_source, created_by_id, created_at, deleted_at, photos";
 
 struct ArchiveRow {
   int64_t id = 0;
@@ -39,11 +39,11 @@ struct ArchiveRow {
   int64_t printer_id = 0;
   std::string filename, file_path, thumbnail_path, print_name, filament_type, filament_color, bed_type,
       sliced_for_model, status = "completed", extra_data, makerworld_url, designer, external_url, tags, notes,
-      failure_reason, user_verdict, user_verdict_source, created_at, deleted_at;
+      failure_reason, user_verdict, user_verdict_source, created_at, deleted_at, photos;
   bool has_thumbnail = false, has_print_name = false, has_time = false, has_grams = false, has_layer = false,
        has_nozzle = false, has_bed_type = false, has_model = false, has_extra = false, has_tags = false,
        has_notes = false, has_cost = false, has_failure = false, has_creator = false, has_deleted = false,
-       is_favorite = false, has_verdict = false, has_verdict_source = false;
+       is_favorite = false, has_verdict = false, has_verdict_source = false, has_photos = false;
   int64_t file_size = 0, print_time_seconds = 0, quantity = 1, created_by_id = 0;
   double filament_used_grams = 0.0, layer_height = 0.0, nozzle_diameter = 0.0, cost = 0.0;
   std::string content_hash;
@@ -109,6 +109,8 @@ void load_archive_row(sqlite3_stmt *st, ArchiveRow &a) {
   a.created_at = col_str(st, 30);
   a.has_deleted = col_has(st, 31);
   a.deleted_at = col_str(st, 31);
+  a.has_photos = col_has(st, 32);
+  a.photos = col_str(st, 32);
 }
 
 void nullable_add_str(cJSON *o, const char *k, bool has, const std::string &v) {
@@ -172,7 +174,16 @@ cJSON *archive_to_json(const ArchiveRow &a) {
   nullable_add_str(o, "tags", a.has_tags, a.tags);
   nullable_add_str(o, "notes", a.has_notes, a.notes);
   nullable_add_num(o, "cost", a.has_cost, a.cost);
-  cJSON_AddNullToObject(o, "photos");
+  if (a.has_photos && !a.photos.empty()) {
+    cJSON *photos = cJSON_ParseWithLength(a.photos.data(), a.photos.size());
+    if (photos != nullptr && cJSON_IsArray(photos)) cJSON_AddItemToObject(o, "photos", photos);
+    else {
+      if (photos != nullptr) cJSON_Delete(photos);
+      cJSON_AddNullToObject(o, "photos");
+    }
+  } else {
+    cJSON_AddNullToObject(o, "photos");
+  }
   nullable_add_str(o, "failure_reason", a.has_failure, a.failure_reason);
   cJSON_AddNumberToObject(o, "quantity", static_cast<double>(a.quantity));
   nullable_add_str(o, "user_verdict", a.has_verdict, a.user_verdict);
@@ -397,14 +408,17 @@ esp_err_t bam_archives_init(const char *data_dir) {
       "makerworld_url VARCHAR(500), designer VARCHAR(255), external_url VARCHAR(500), is_favorite BOOLEAN DEFAULT 0, "
       "tags TEXT, notes TEXT, cost REAL, failure_reason VARCHAR(100), quantity INTEGER DEFAULT 1, "
       "user_verdict VARCHAR(10), user_verdict_source VARCHAR(16), created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, "
-      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME);",
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME, photos TEXT);",
       "CREATE INDEX IF NOT EXISTS ix_print_archives_printer_id ON print_archives (printer_id);",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '10') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 10 THEN '10' ELSE value END;",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '16') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 16 THEN '16' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;
   }
+  // v16: print_archives.photos (photo filenames JSON array). Older databases
+  // get the column via ALTER; an already-present column error is ignored.
+  exec_sql_locked("ALTER TABLE print_archives ADD COLUMN photos TEXT;");
   return ESP_OK;
 }
 
@@ -1719,6 +1733,188 @@ bool bam_archives_project_image(int64_t archive_id, const std::string &image_pat
   else *content_type = "application/octet-stream";
   if (status != nullptr) *status = 200;
   return true;
+}
+
+namespace {
+
+std::vector<std::string> photo_list_from_json(const std::string &raw) {
+  std::vector<std::string> out;
+  if (raw.empty()) return out;
+  cJSON *arr = cJSON_ParseWithLength(raw.data(), raw.size());
+  if (arr == nullptr) return out;
+  if (cJSON_IsArray(arr)) {
+    const cJSON *it = nullptr;
+    cJSON_ArrayForEach(it, arr) {
+      if (cJSON_IsString(it) && it->valuestring != nullptr) out.push_back(it->valuestring);
+    }
+  }
+  cJSON_Delete(arr);
+  return out;
+}
+
+std::string photo_list_to_json(const std::vector<std::string> &list) {
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return "";
+  for (const auto &name : list) cJSON_AddItemToArray(arr, cJSON_CreateString(name.c_str()));
+  char *printed = cJSON_PrintUnformatted(arr);
+  cJSON_Delete(arr);
+  if (printed == nullptr) return "";
+  std::string out = printed;
+  cJSON_free(printed);
+  return out;
+}
+
+cJSON *photo_list_json_or_null(const std::vector<std::string> &list) {
+  if (list.empty()) return cJSON_CreateNull();
+  cJSON *arr = cJSON_CreateArray();
+  for (const auto &name : list) {
+    if (arr != nullptr) cJSON_AddItemToArray(arr, cJSON_CreateString(name.c_str()));
+  }
+  return arr;
+}
+
+bool photo_update_list_locked(sqlite3 *db, int64_t archive_id, const std::vector<std::string> &list) {
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "UPDATE print_archives SET photos = ?1 WHERE id = ?2;", -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  if (list.empty()) {
+    sqlite3_bind_null(st, 1);
+  } else {
+    const std::string text = photo_list_to_json(list);
+    sqlite3_bind_text(st, 1, text.c_str(), static_cast<int>(text.size()), SQLITE_TRANSIENT);
+  }
+  sqlite3_bind_int64(st, 2, archive_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+std::string photo_dir_for(int64_t archive_id) {
+  return "archives/" + std::to_string(archive_id) + "/photos";
+}
+
+std::string photo_extension_lower(const std::string &filename) {
+  std::string base = filename;
+  const size_t slash = base.find_last_of("/\\");
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  const size_t dot = base.rfind('.');
+  if (dot == std::string::npos) return "";
+  return to_lower_ascii(base.substr(dot));
+}
+
+bool photo_load_list_locked(int64_t archive_id, std::vector<std::string> *list) {
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return false;
+  ArchiveRow a;
+  if (!load_archive_by_id_locked(archive_id, a)) return false;
+  *list = photo_list_from_json(a.photos);
+  return true;
+}
+
+}  // namespace
+
+cJSON *bam_archives_upload_photo_json(int64_t archive_id, const uint8_t *data, size_t len, const char *filename,
+                                      int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string ext = photo_extension_lower(filename != nullptr ? filename : "");
+  if (ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp") {
+    return status_error(400, "File must be an image (.jpg, .jpeg, .png, .webp)", status);
+  }
+  if (data == nullptr && len > 0) return status_error(400, "Invalid request body", status);
+  const std::string dir = photo_dir_for(archive_id);
+  const std::string full_dir = full_path(dir);
+  const std::string parent = full_path("archives/" + std::to_string(archive_id));
+  mkdir(parent.c_str(), 0777);
+  mkdir(full_dir.c_str(), 0777);
+  std::string stored_name = random_hex(4) + ext;
+  for (int attempt = 0; attempt < 5; attempt++) {
+    struct stat st = {};
+    if (stat(full_path(dir + "/" + stored_name).c_str(), &st) != 0) break;
+    stored_name = random_hex(4) + ext;
+  }
+  if (!write_file(full_path(dir + "/" + stored_name), data, len)) {
+    return status_error(500, "Failed to save photo", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  bool row_found = false;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    ArchiveRow a;
+    if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+    row_found = true;
+    std::vector<std::string> list = photo_list_from_json(a.photos);
+    list.push_back(stored_name);
+    if (!photo_update_list_locked(db, archive_id, list)) {
+      cJSON_Delete(o);
+      return status_error(500, "Failed to save photo", status);
+    }
+    cJSON_AddStringToObject(o, "status", "uploaded");
+    cJSON_AddStringToObject(o, "filename", stored_name.c_str());
+    cJSON_AddItemToObject(o, "photos", photo_list_json_or_null(list));
+  }
+  if (!row_found) {
+    cJSON_Delete(o);
+    return status_error(404, "Archive not found", status);
+  }
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+bool bam_archives_get_photo(int64_t archive_id, const std::string &filename, std::string *bytes,
+                            std::string *content_type, int *status) {
+  if (status != nullptr) *status = 404;
+  if (!s_initialized) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  std::vector<std::string> list;
+  if (!photo_load_list_locked(archive_id, &list)) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  if (std::find(list.begin(), list.end(), filename) == list.end()) return false;
+  std::string raw;
+  if (!read_file(full_path(photo_dir_for(archive_id) + "/" + filename), &raw)) return false;
+  *bytes = std::move(raw);
+  const std::string ext = photo_extension_lower(filename);
+  if (ext == ".png") *content_type = "image/png";
+  else if (ext == ".webp") *content_type = "image/webp";
+  else *content_type = "image/jpeg";
+  if (status != nullptr) *status = 200;
+  return true;
+}
+
+cJSON *bam_archives_delete_photo_json(int64_t archive_id, const std::string &filename, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  std::vector<std::string> list;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    ArchiveRow a;
+    if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+    list = photo_list_from_json(a.photos);
+    const auto it = std::find(list.begin(), list.end(), filename);
+    if (it == list.end()) return status_error(404, "Photo not found", status);
+    list.erase(it);
+    unlink(full_path(photo_dir_for(archive_id) + "/" + filename).c_str());
+    if (!photo_update_list_locked(db, archive_id, list)) {
+      return status_error(500, "Failed to delete photo", status);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "deleted");
+  cJSON_AddItemToObject(o, "photos", photo_list_json_or_null(list));
+  if (status != nullptr) *status = 200;
+  return o;
 }
 
 cJSON *bam_archives_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename,

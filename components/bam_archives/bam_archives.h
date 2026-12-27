@@ -72,6 +72,15 @@ extern "C" {
 // 410 stored archive file missing.
 bool bam_archives_project_image(int64_t archive_id, const std::string &image_path, std::string *bytes,
                                 std::string *content_type, int *status);
+// Archive result photos stored under <data_dir>/archives/<id>/photos and listed
+// in print_archives.photos (schema v16). Upload validates .jpg/.jpeg/.png/.webp,
+// appends an 8-hex + lowercase extension filename; GET only serves listed
+// photos; DELETE unlinks and sets photos NULL when the last one is removed.
+cJSON *bam_archives_upload_photo_json(int64_t archive_id, const uint8_t *data, size_t len, const char *filename,
+                                      int *status);
+bool bam_archives_get_photo(int64_t archive_id, const std::string &filename, std::string *bytes,
+                            std::string *content_type, int *status);
+cJSON *bam_archives_delete_photo_json(int64_t archive_id, const std::string &filename, int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

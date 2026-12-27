@@ -436,6 +436,7 @@ CREATE TABLE IF NOT EXISTS print_archives (
   external_url VARCHAR(500),
   is_favorite BOOLEAN DEFAULT 0,
   tags TEXT,
+  photos TEXT,
   notes TEXT,
   cost REAL,
   failure_reason VARCHAR(100),
@@ -575,8 +576,8 @@ CREATE TABLE IF NOT EXISTS file_variant_groups (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_library_files_variant_group_id ON library_files (variant_group_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '15')
-  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 15 THEN '15' ELSE value END;
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '16')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 16 THEN '16' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -643,6 +644,9 @@ def init_db() -> None:
     try:
         con.executescript(SETTINGS_SCHEMA)
         con.executescript(AUTH_SCHEMA)
+        archive_cols = {r["name"] for r in con.execute("PRAGMA table_info(print_archives)")}
+        if "photos" not in archive_cols:
+            con.execute("ALTER TABLE print_archives ADD COLUMN photos TEXT")
         for name, cfg in default_groups().items():
             if not isinstance(cfg, dict):
                 continue
@@ -5470,7 +5474,7 @@ _ARCHIVE_COLUMNS = (
     "print_time_seconds, filament_used_grams, filament_type, filament_color, layer_height, "
     "nozzle_diameter, bed_type, sliced_for_model, status, extra_data, makerworld_url, designer, "
     "external_url, is_favorite, tags, notes, cost, failure_reason, quantity, user_verdict, "
-    "user_verdict_source, created_by_id, created_at, deleted_at"
+    "user_verdict_source, created_by_id, created_at, deleted_at, photos"
 )
 _ARCHIVE_MAX_UPLOAD = 16 * 1024 * 1024
 _ARCHIVE_STATUSES = ("completed", "failed", "aborted", "cancelled")
@@ -5705,6 +5709,18 @@ def _archive_parse_3mf(content: bytes) -> dict | None:
     return meta
 
 
+def _archive_photos_list(raw: object) -> list[str] | None:
+    if raw is None:
+        return None
+    try:
+        value = json.loads(str(raw))
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(value, list):
+        return None
+    return [str(v) for v in value]
+
+
 def _archive_to_json(row: sqlite3.Row) -> dict:
     def nstr(key: str) -> str | None:
         value = row[key]
@@ -5746,7 +5762,7 @@ def _archive_to_json(row: sqlite3.Row) -> dict:
         "is_favorite": bool(row["is_favorite"]),
         "tags": nstr("tags"), "notes": nstr("notes"),
         "cost": float(row["cost"]) if row["cost"] is not None else None,
-        "photos": None,
+        "photos": _archive_photos_list(row["photos"]),
         "failure_reason": nstr("failure_reason"),
         "quantity": int(row["quantity"]) if row["quantity"] is not None else 1,
         "user_verdict": nstr("user_verdict"), "user_verdict_source": nstr("user_verdict_source"),
@@ -7835,6 +7851,84 @@ def project_page_image(archive_id: int, image_path: str) -> tuple[int, object]:
         return 404, {"detail": "Image not found in 3MF file"}
     ext = image_path.lower().rsplit(".", 1)[-1] if "." in image_path else ""
     return 200, {"bytes": data, "content_type": _PROJECT_IMAGE_TYPES.get(ext, "application/octet-stream")}
+
+
+_PHOTO_DIR_NAME = "photos"
+_PHOTO_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+
+
+def _photo_dir(archive_id: int) -> Path:
+    return SIM_DATA / "archives" / str(archive_id) / _PHOTO_DIR_NAME
+
+
+def archive_upload_photo(archive_id: int, content: bytes, filename: str) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    base = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    dot = base.rfind(".")
+    ext = base[dot:].lower() if dot >= 0 else ""
+    if ext not in _PHOTO_TYPES:
+        return 400, {"detail": "File must be an image (.jpg, .jpeg, .png, .webp)"}
+    con = db_connect()
+    try:
+        row = _archive_row(con, archive_id)
+        if row is None:
+            return 404, {"detail": "Archive not found"}
+        photos = _archive_photos_list(row["photos"]) or []
+        photos.append(secrets.token_hex(4) + ext)
+        directory = _photo_dir(archive_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / photos[-1]).write_bytes(content)
+        con.execute("UPDATE print_archives SET photos = ? WHERE id = ?",
+                    (json.dumps(photos, separators=(",", ":")), archive_id))
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"status": "uploaded", "filename": photos[-1], "photos": photos}
+
+
+def archive_get_photo(archive_id: int, filename: str) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _archive_row(con, archive_id)
+        photos = _archive_photos_list(row["photos"]) if row is not None else None
+    finally:
+        con.close()
+    if row is None or photos is None or filename not in photos:
+        return 404, {"detail": "Photo not found"}
+    path = _photo_dir(archive_id) / filename
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return 404, {"detail": "Photo not found"}
+    dot = filename.rfind(".")
+    ext = filename[dot:].lower() if dot >= 0 else ""
+    return 200, {"bytes": data, "content_type": _PHOTO_TYPES.get(ext, "image/jpeg")}
+
+
+def archive_delete_photo(archive_id: int, filename: str) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _archive_row(con, archive_id)
+        if row is None:
+            return 404, {"detail": "Archive not found"}
+        photos = _archive_photos_list(row["photos"]) or []
+        if filename not in photos:
+            return 404, {"detail": "Photo not found"}
+        photos = [p for p in photos if p != filename]
+        path = _photo_dir(archive_id) / filename
+        if path.is_file():
+            path.unlink()
+        value = json.dumps(photos, separators=(",", ":")) if photos else None
+        con.execute("UPDATE print_archives SET photos = ? WHERE id = ?", (value, archive_id))
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"status": "deleted", "photos": photos if photos else None}
 
 
 def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, object]:
@@ -13466,6 +13560,50 @@ class Handler(BaseHTTPRequestHandler):
                     "ETag": f'"{res["mtime"]}"',
                 })
                 return True
+            if len(segs) == 3 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "photos":
+                archive_id = int(segs[0])
+                con = db_connect()
+                try:
+                    auth_on = _is_auth_enabled(con)
+                finally:
+                    con.close()
+                if not auth_on:
+                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                else:
+                    token = params.get("token", "")
+                    if token:
+                        username = verify_media_token(token)
+                        if not username:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        con = db_connect()
+                        try:
+                            user = _load_user(con, "username", username)
+                        finally:
+                            con.close()
+                        if user is None or not user["is_active"]:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        if _has_permission(user, "archives:read_all"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                        elif _has_permission(user, "archives:read_own"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                        else:
+                            self._error(403, "Missing permission: archives:read_own or archives:read_all")
+                            return True
+                    else:
+                        access = ownership("archives:read_all", "archives:read_own")
+                        if access is None:
+                            return True
+                        caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                status, res = archive_get_photo(archive_id, unquote(segs[2]))
+                if status != 200:
+                    self._result(status, res)
+                    return True
+                send_binary(res["bytes"], res["content_type"], {"Cache-Control": "no-cache"})
+                return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "qrcode":
                 archive_id = int(segs[0])
                 con = db_connect()
@@ -13562,6 +13700,16 @@ class Handler(BaseHTTPRequestHandler):
                 ws_broadcast_archive_updated(updated.get("printer_id"))
             return True
         if method == "DELETE":
+            if len(segs) == 3 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "photos":
+                archive_id = int(segs[0])
+                access = ownership("archives:delete_all", "archives:delete_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                self._result(*archive_delete_photo(archive_id, unquote(segs[2])))
+                return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "f3d":
                 archive_id = int(segs[0])
                 access = ownership("archives:delete_all", "archives:delete_own")
@@ -13681,6 +13829,42 @@ class Handler(BaseHTTPRequestHandler):
                 if payload is None:
                     return True
                 self._result(*archive_purge_execute(payload))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "photos":
+                archive_id = int(segs[0])
+                access = ownership("archives:update_all", "archives:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                if length > _ARCHIVE_MAX_UPLOAD:
+                    self._error(413, "File too large")
+                    return True
+                raw = self.rfile.read(length)
+                upload = None
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " + self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                        b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                    if message.is_multipart():
+                        for part in message.get_payload():
+                            if part.get_param("name", header="content-disposition") == "file":
+                                upload = (part.get_filename(), part.get_payload(decode=True))
+                                break
+                except Exception:
+                    upload = None
+                if upload is None or upload[0] is None or upload[1] is None:
+                    self._error(400, "Invalid request body")
+                    return True
+                self._result(*archive_upload_photo(archive_id, upload[1], upload[0]))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "f3d":
                 archive_id = int(segs[0])

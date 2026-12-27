@@ -2717,6 +2717,24 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
     return httpd_resp_send(req, csv.data(), csv.size());
   }
+  if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "photos") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    const std::string photo_name = url_decode_path(segs[2]);
+    std::string bytes, content_type;
+    int status = 404;
+    if (!bam_archives_get_photo(id, photo_name, &bytes, &content_type, &status)) {
+      if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "Photo not found");
+    }
+    httpd_resp_set_type(req, content_type.c_str());
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
   if (segs.size() == 1 && segs[0] == "last-per-printer") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -3085,6 +3103,18 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
+  if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "photos") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    const std::string photo_name = url_decode_path(segs[2]);
+    int status = 500;
+    cJSON *resp = bam_archives_delete_photo_json(id, photo_name, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "f3d") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -3178,6 +3208,30 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     }
     return send_error_json(req, 410,
                            "Direct archive reprint has been removed. Create a print queue item with POST /queue/.");
+  }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "photos") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+    if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
+      return send_error_json(req, 413, "File too large");
+    }
+    std::string body;
+    if (!read_body_limit(req, kMaxArchiveUploadBytes, body)) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    MultipartFile part;
+    if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part)) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    int status = 500;
+    cJSON *resp = bam_archives_upload_photo_json(id, reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                                 part.filename.c_str(), &status);
+    return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "f3d") {
     OwnershipAccess access = {};
