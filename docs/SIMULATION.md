@@ -320,6 +320,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
   per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
   cloning + candidate-file read gates, library-read ownership
+- `tests/test_simulator_printer_scope_ws.py` - WebSocket event printer-scope filtering
+  (restricted JWT/API-key clients, null-printer/unscoped fan-out, live scope changes)
 - `tests/test_simulator_printer_scope_queue.py` - printer scope on the queue (list/history/
   todo/items, create/update/bulk/duplicate, archive/run scope, model-target API-key rule,
   reorder/resume, batches list/get/update/ungroup/delete/dispatch/create)

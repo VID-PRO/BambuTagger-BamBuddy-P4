@@ -224,6 +224,13 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: printer scope filtering for WebSocket broadcasts** (upstream #1727,
+      `docs/REALTIME.md`): per-client principal scope (JWT user or API-key ws token, fail-closed)
+      re-resolved from the DB on every broadcast; events with numeric `printer_id` (top-level
+      or `archive_created` `data.printer_id`) only reach clients whose scope allows that
+      printer; unscoped/null-printer events fan out to all; live group/API-key scope changes
+      affect open sockets; simulator +
+      `tests/test_simulator_printer_scope_ws.py`.
 - [x] **Phase 2c: printer scope for the print queue** (upstream #1727, `docs/QUEUE.md`):
       non-strict scope on list/history/history-clear/reorder/todo with NULL-printer rows kept,
       strict printer filter for todo printer groups, per-item `404 Queue item not found` on
@@ -572,8 +579,7 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
       fingerprints, AMS labels); remaining printer-scope filtering on archives/library/
-      projects/remaining inventory/filament endpoints/WebSocket events and filament rule
-      policies.
+      projects/remaining inventory/filament endpoints and filament rule policies.
 - [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library
       files/folders core (schema v13, `docs/ARCHIVES.md`, `docs/QUEUE.md`, `docs/LIBRARY.md`);
       remaining: slicer → server upload flow, library sweeper,

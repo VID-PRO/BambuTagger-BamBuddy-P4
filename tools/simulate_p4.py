@@ -3803,6 +3803,40 @@ _PRINTER_COLUMNS = (
 )
 
 
+def _principal_printer_scope(con: sqlite3.Connection, username: str | None,
+                             api_key_id: int | None) -> set[int] | None:
+    """Fail-closed printer scope of a WS token principal (#1727)."""
+    if api_key_id is not None:
+        row = con.execute("SELECT id, user_id, printer_ids, enabled, expires_at FROM api_keys WHERE id = ?",
+                          (int(api_key_id),)).fetchone()
+        if row is None or not row["enabled"]:
+            return set()
+        if row["expires_at"] is not None:
+            expires = _dt_epoch(row["expires_at"])
+            if expires is not None and expires < _now():
+                return set()
+        own: set[int] | None = None
+        if row["printer_ids"] is not None:
+            try:
+                parsed = json.loads(row["printer_ids"])
+            except (TypeError, json.JSONDecodeError):
+                parsed = []
+            own = {int(v) for v in parsed if _is_int(v)} if isinstance(parsed, list) else set()
+        owner_scope: set[int] | None = None
+        if row["user_id"] is not None:
+            owner = _load_user_by_id(con, int(row["user_id"]))
+            if owner is None or not owner["is_active"]:
+                return set()
+            owner_scope = _user_printer_scope(con, owner)
+        return _printer_scope_intersect(own, owner_scope)
+    if not username:
+        return set()
+    user = _load_user(con, "username", username)
+    if user is None or not user["is_active"]:
+        return set()
+    return _user_printer_scope(con, user)
+
+
 def _printer_scope_intersect(a: set[int] | None, b: set[int] | None) -> set[int] | None:
     if a is None:
         return b
@@ -18302,6 +18336,16 @@ class _WsHub:
         if not clients:
             return
         payload = json.dumps(message, separators=(",", ":")).encode("utf-8")
+        filter_pid: int | None = None
+        top_pid = message.get("printer_id")
+        if isinstance(top_pid, int) and not isinstance(top_pid, bool):
+            filter_pid = top_pid
+        else:
+            data = message.get("data")
+            if isinstance(data, dict):
+                data_pid = data.get("printer_id")
+                if isinstance(data_pid, int) and not isinstance(data_pid, bool):
+                    filter_pid = data_pid
         for client in clients:
             if not client.alive:
                 self.remove(client)
@@ -18309,6 +18353,19 @@ class _WsHub:
             if not self._still_allowed(client):
                 self.drop(client, 4401)
                 continue
+            if filter_pid is not None:
+                con = db_connect()
+                try:
+                    if _is_auth_enabled(con):
+                        principal = verify_websocket_token_principal(client.token)
+                        if principal is None:
+                            self.drop(client, 4401)
+                            continue
+                        scope = _principal_printer_scope(con, principal[0], principal[1])
+                        if scope is not None and filter_pid not in scope:
+                            continue
+                finally:
+                    con.close()
             if not self.send(client, 0x1, payload):
                 self.drop(client, None)
 

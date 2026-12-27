@@ -445,9 +445,11 @@ not in the public `/api/v1/settings` subset.
   `404`. Also enforced for print log, maintenance (overview/summary, per-printer routes,
   items/history, log export/cleanup), inventory AMS assignments and the print queue (queue,
   history, todo, item routes, create/update/bulk/duplicate, batches, reorder/resume; model
-  target/variant jobs are refused to restricted API keys). Remaining route families (archives/
-  library/projects/remaining inventory/filament endpoints, WebSocket event filtering) and
-  filament rules policies (`/auth/me` `filament_policies` stays `null`) are follow-up slices.
+  target/variant jobs are refused to restricted API keys) and WebSocket event delivery
+  (per-printer events filtered by the token principal's scope, re-resolved per broadcast).
+  Remaining route families (archives/library/projects/remaining inventory/filament endpoints)
+  and filament rules policies (`/auth/me` `filament_policies` stays `null`) are follow-up
+  slices.
 - `expires_at` inputs accept SQLite/ISO-8601 UTC datetimes (optionally with fractional
   seconds/`Z`/`+00:00`); non-UTC offsets are not converted. `PATCH` cannot clear an expiry
   (same as upstream's `if data.expires_at is not None`).

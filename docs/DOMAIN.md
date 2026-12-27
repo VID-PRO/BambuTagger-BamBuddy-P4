@@ -285,13 +285,13 @@ Styled printer-location groups (#2962): the location name itself stays the free-
 
 - Printer communication: MQTT status/telemetry, FTPS file/print jobs, `/printers/{id}/status`,
   connect/disconnect, discovery, diagnostics, camera, WLED, plate detection, maintenance.
-- **Printer-scope filtering follows in later slices** for archives, library, projects,
-  filament-catalog/inventory endpoints other than AMS assignments, and WebSocket event
-  delivery; the core (groups/API-key validation + persistence, `/printers`,
-  `/printer-locations`, secret visibility, delete cleanup), print log, maintenance, inventory
-  AMS assignments and the print queue (see `docs/QUEUE.md`) are enforced. Filament rules
-  scopes (`restrict_filaments`, `filament_rules`, `/auth/me` `filament_policies`) are stored
-  but not enforced yet.
+- **Printer-scope filtering follows in later slices** for archives, library, projects, and
+  filament-catalog/inventory endpoints other than AMS assignments; the core (groups/API-key
+  validation + persistence, `/printers`, `/printer-locations`, secret visibility, delete
+  cleanup), print log, maintenance, inventory AMS assignments, the print queue (see
+  `docs/QUEUE.md`) and WebSocket event delivery (see `docs/REALTIME.md`) are enforced.
+  Filament rules scopes (`restrict_filaments`, `filament_rules`, `/auth/me`
+  `filament_policies`) are stored but not enforced yet.
 - Inventory color catalog/suppliers/SKU settings, filament presets, K-profiles, usage history,
   spool export/import, bulk operations.
 - Queue scheduler/dispatch (queue item CRUD exists, see [QUEUE.md](QUEUE.md); location renames

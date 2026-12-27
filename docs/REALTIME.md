@@ -84,16 +84,21 @@ features from the remaining Phase-2c work. Archive and library writes now emit
 
 ## Deviations / deferred
 
-- **Printer scoping is not enforced yet:** restricted groups / API keys still receive events
-  for all printers (or, with no events per printer yet, all inventory/location events). The
-  per-client principal is re-validated, but printer-scope filtering and
-  `refresh_printer_scopes()` socket closing come with scope enforcement.
+- **Printer scoping (#1727) is enforced per broadcast:** events carrying a numeric
+  `printer_id` (top-level, or `data.printer_id` for `archive_created`) are only sent to a
+  connected client when that client's token principal (JWT user or API-key token) resolves to
+  an unrestricted scope or a scope containing that printer. The scope is re-resolved from the
+  DB on every filtered broadcast, so group/API-key scope changes apply to open sockets without
+  a reconnect (fail-closed when the principal/token/key is gone or disabled). Unscoped events
+  (`inventory_changed`, `printer_locations_changed`, `library_files_changed`) and events whose
+  `printer_id` is null go to every authorized client; archive events carry only the archive's
+  own `printer_id`, not run printers, so an archive with a null printer is visible to all.
 - **No live telemetry:** `/api/v1/ws` does not send initial `printer_status` frames and
   `get_status` is a no-op until the MQTT printer client exists.
 - **Refusal semantics:** a rejected handshake on the P4 closes the TCP connection before the
   WebSocket upgrade (pre-handshake callback), not with a Close 4401 frame; the simulator
   returns HTTP 403. Mid-session revocations use Close 4401.
-- **`get_status` / scopes / queue toasts** as above; user-targeted broadcasts
+- **`get_status` / queue toasts** as above; user-targeted broadcasts
   (`broadcast_to_user` for queue notifications) are not implemented.
 - The firmware tracks clients by socket fd and validates with `httpd_ws_get_fd_info` before
   sending; broadcasts happen from the single httpd task (HTTP handlers), so frames are
@@ -107,3 +112,5 @@ API-key ws tokens, ping/pong, silent `get_status`/unknown messages, every event 
 ordering above (including fan-out to multiple clients and vacated slots), auth-toggle closure
 (4401), token deletion/expiry/key disable/permission removal closing sockets on the next
 broadcast, and invalid-JSON closing with 1003.
+`tests/test_simulator_printer_scope_ws.py` covers per-printer event filtering for restricted
+JWT and API-key clients, null-printer/unscoped fan-out, and live scope changes on open sockets.

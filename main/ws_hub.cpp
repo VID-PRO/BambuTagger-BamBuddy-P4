@@ -3,6 +3,7 @@
 
 #include "ws_hub.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -101,6 +102,44 @@ void close_and_remove(const WsClient &client) {
   remove_fd_locked(client.fd);
 }
 
+bool client_scope_allows(const WsClient &client, int64_t printer_id) {
+  if (!bam_auth_auth_enabled()) return true;
+  if (client.token.empty()) return false;
+  char username[128] = "";
+  int64_t api_key_id = 0;
+  if (!bam_auth_verify_ws_token(client.token.c_str(), username, sizeof(username), &api_key_id)) return false;
+  bool unrestricted = false;
+  std::vector<int64_t> ids;
+  bam_auth_printer_scope_ids_for_principal(username, api_key_id, &unrestricted, &ids);
+  if (unrestricted) return true;
+  return std::binary_search(ids.begin(), ids.end(), printer_id);
+}
+
+bool event_printer_id(const char *json_text, int64_t *printer_id) {
+  bool found = false;
+  cJSON *parsed = cJSON_Parse(json_text);
+  if (parsed == nullptr) return false;
+  if (cJSON_IsObject(parsed)) {
+    const cJSON *pid = cJSON_GetObjectItemCaseSensitive(parsed, "printer_id");
+    if (pid != nullptr && cJSON_IsNumber(pid)) {
+      *printer_id = static_cast<int64_t>(pid->valuedouble);
+      found = true;
+    }
+    if (!found) {
+      const cJSON *data = cJSON_GetObjectItemCaseSensitive(parsed, "data");
+      if (data != nullptr && cJSON_IsObject(data)) {
+        pid = cJSON_GetObjectItemCaseSensitive(data, "printer_id");
+        if (pid != nullptr && cJSON_IsNumber(pid)) {
+          *printer_id = static_cast<int64_t>(pid->valuedouble);
+          found = true;
+        }
+      }
+    }
+  }
+  cJSON_Delete(parsed);
+  return found;
+}
+
 void broadcast_raw(const char *json_text) {
   if (json_text == nullptr) return;
   std::vector<WsClient> clients;
@@ -109,11 +148,14 @@ void broadcast_raw(const char *json_text) {
     if (s_clients.empty()) return;
     clients = s_clients;
   }
+  int64_t filter_printer_id = 0;
+  const bool has_printer_filter = event_printer_id(json_text, &filter_printer_id);
   for (const auto &client : clients) {
     if (!client_still_authorized(client)) {
       close_and_remove(client);
       continue;
     }
+    if (has_printer_filter && !client_scope_allows(client, filter_printer_id)) continue;
     if (httpd_ws_get_fd_info(s_server, client.fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
       std::lock_guard<std::mutex> lock(s_mutex);
       remove_fd_locked(client.fd);

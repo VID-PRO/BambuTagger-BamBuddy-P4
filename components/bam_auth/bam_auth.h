@@ -171,6 +171,10 @@ bool bam_auth_printer_scope_ids_locked(const bam_auth_caller_t *caller, bool *un
 bool bam_auth_printer_scope_ids(const bam_auth_caller_t *caller, bool *unrestricted,
                                 std::vector<int64_t> *ids);
 bool bam_auth_caller_has_permission(const bam_auth_caller_t *caller, const char *permission);
+// Printer scope for a token principal (username for JWT tokens; api_key_id > 0
+// for API-key tokens). Fail-closed for missing/inactive principals.
+bool bam_auth_printer_scope_ids_for_principal(const char *username, int64_t api_key_id, bool *unrestricted,
+                                              std::vector<int64_t> *ids);
 // Removes deleted printer ids from every API key's printer_ids allowlist.
 void bam_auth_drop_printers_from_api_keys(const int64_t *printer_ids, size_t count);
 #endif

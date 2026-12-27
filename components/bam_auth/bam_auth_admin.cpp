@@ -2591,6 +2591,74 @@ void drop_printers_from_api_keys_impl(const int64_t *printer_ids, size_t count) 
   }
 }
 
+bool printer_scope_for_principal_impl(const char *username, int64_t api_key_id, bool *unrestricted,
+                                      std::vector<int64_t> *ids) {
+  if (unrestricted != nullptr) *unrestricted = false;
+  if (ids != nullptr) ids->clear();
+  if (!is_auth_enabled_locked()) {
+    if (unrestricted != nullptr) *unrestricted = true;
+    return true;
+  }
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return true;
+  if (api_key_id > 0) {
+    ApiKeyRow key;
+    if (!load_api_key_by_id_locked(api_key_id, key) || !key.enabled || api_key_expired_locked(key)) return true;
+    const bool key_unrestricted = !key.has_printer_ids;
+    std::set<int64_t> key_ids;
+    if (!key_unrestricted) {
+      cJSON *arr = cJSON_ParseWithLength(key.printer_ids_json.c_str(),
+                                         static_cast<int>(key.printer_ids_json.size()));
+      if (arr != nullptr && cJSON_IsArray(arr)) {
+        const cJSON *item = nullptr;
+        cJSON_ArrayForEach(item, arr) {
+          if (item != nullptr && cJSON_IsNumber(item) && std::isfinite(item->valuedouble) &&
+              std::floor(item->valuedouble) == item->valuedouble) {
+            key_ids.insert(static_cast<int64_t>(item->valuedouble));
+          }
+        }
+      }
+      if (arr != nullptr) cJSON_Delete(arr);
+    }
+    bool owner_unrestricted = true;
+    std::vector<int64_t> owner_ids;
+    if (key.has_owner) {
+      UserRow owner;
+      if (!load_user_by_id_locked(key.user_id, owner) || !owner.is_active) return true;
+      if (!owner.is_admin()) load_user_printer_scope_locked(key.user_id, &owner_unrestricted, &owner_ids);
+    }
+    if (key_unrestricted) {
+      if (owner_unrestricted) {
+        if (unrestricted != nullptr) *unrestricted = true;
+        return true;
+      }
+      if (ids != nullptr) *ids = owner_ids;
+      return true;
+    }
+    if (!owner_unrestricted) {
+      const std::set<int64_t> owner_set(owner_ids.begin(), owner_ids.end());
+      std::set<int64_t> inter;
+      for (int64_t pid : key_ids) {
+        if (owner_set.count(pid) != 0) inter.insert(pid);
+      }
+      key_ids.swap(inter);
+    }
+    if (ids != nullptr) ids->assign(key_ids.begin(), key_ids.end());
+    return true;
+  }
+  if (username != nullptr && username[0] != '\0') {
+    UserRow user;
+    if (!load_user_by_username_locked(username, user) || !user.is_active) return true;
+    if (user.is_admin()) {
+      if (unrestricted != nullptr) *unrestricted = true;
+      return true;
+    }
+    load_user_printer_scope_locked(user.id, unrestricted, ids);
+    return true;
+  }
+  return true;
+}
+
 }  // namespace bamauth
 
 bool bam_auth_printer_scope_ids_locked(const bam_auth_caller_t *caller, bool *unrestricted,
@@ -2610,4 +2678,10 @@ bool bam_auth_caller_has_permission(const bam_auth_caller_t *caller, const char 
 
 void bam_auth_drop_printers_from_api_keys(const int64_t *printer_ids, size_t count) {
   bamauth::drop_printers_from_api_keys_impl(printer_ids, count);
+}
+
+bool bam_auth_printer_scope_ids_for_principal(const char *username, int64_t api_key_id, bool *unrestricted,
+                                              std::vector<int64_t> *ids) {
+  bamauth::DbLock lock;
+  return bamauth::printer_scope_for_principal_impl(username, api_key_id, unrestricted, ids);
 }
