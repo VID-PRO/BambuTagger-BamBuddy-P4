@@ -171,13 +171,22 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       writable-folder gates, cascade delete removing files/thumbnails/rows and releasing queue
       references (pending rows cancelled), simulator + `tests/test_simulator_library_folders.py`;
       external folders/scan/readme and by-project/by-archive lookups deferred.
+- [x] **Phase 2c: library trash + admin purge** (`/api/v1/library/trash*`,
+      `/api/v1/library/purge*`, `docs/LIBRARY.md`): trash list (`limit`/`offset`,
+      `retention_days`, `auto_purge_at`; delete_all sees all, delete_own own rows), restore,
+      hard delete + empty trash with bytes/thumbnail unlink and queue reference release
+      (pending/skipped rows cancelled with the file name in `error_message`), trash and
+      auto-purge settings persisted in `settings`, purge preview + execute (moves active
+      files older than the threshold to trash, idempotent); admin-only `library:purge`,
+      simulator + `tests/test_simulator_library_trash.py`; background sweeper/auto-purge
+      loop deferred (schema stays v13 / 27 tables).
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
       fingerprints, AMS labels); printer/filament scope enforcement for groups and API keys.
 - [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library
       files/folders core (schema v13, `docs/ARCHIVES.md`, `docs/QUEUE.md`, `docs/LIBRARY.md`);
-      remaining: slicer → server upload flow, library tags/trash/external folders/variants,
+      remaining: slicer → server upload flow, library tags/external folders/variants/sweeper,
       colors catalog, filament presets, K-profiles, suppliers, spool usage history, queue
       scheduler/dispatch and `target_location` rename rewrite.
 - [x] WebSocket `/api/v1/ws?token=` gate (ws-token verifier + `principal_may_connect`
@@ -224,7 +233,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and
-   folder tree/CRUD/cascade delete, SNTP sync and clock-floor restore.
+   folder tree/CRUD/cascade delete, trash/restore/purge, SNTP sync and clock-floor restore.
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
    `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
    printer/spool inventory flow on the device.

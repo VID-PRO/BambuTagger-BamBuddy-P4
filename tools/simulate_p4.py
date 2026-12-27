@@ -6585,7 +6585,8 @@ def library_folder_delete(folder_id: int, actor: dict | None) -> tuple[int, obje
         doomed = []
         for fid in folder_ids:
             doomed.extend(con.execute(
-                "SELECT id, file_path, thumbnail_path FROM library_files WHERE folder_id = ?", (fid,)).fetchall())
+                "SELECT id, filename, file_path, thumbnail_path FROM library_files WHERE folder_id = ?",
+                (fid,)).fetchall())
         for d in doomed:
             for rel in (d["file_path"], d["thumbnail_path"]):
                 if rel:
@@ -6593,10 +6594,7 @@ def library_folder_delete(folder_id: int, actor: dict | None) -> tuple[int, obje
                         (SIM_DATA / rel).unlink()
                     except OSError:
                         pass
-            con.execute(
-                "UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP, "
-                "library_file_id = NULL WHERE library_file_id = ? AND status = 'pending'", (d["id"],))
-            con.execute("UPDATE print_queue SET library_file_id = NULL WHERE library_file_id = ?", (d["id"],))
+            _release_file_queue_refs(con, int(d["id"]), d["filename"])
         for fid in folder_ids:
             con.execute("DELETE FROM library_files WHERE folder_id = ?", (fid,))
         for fid in folder_ids:
@@ -6779,6 +6777,257 @@ def library_file_read(file_id: int, thumbnail: bool = False) -> tuple[int, objec
         return 404, {"detail": "Thumbnail not found" if thumbnail else "File not found on disk"}
     return 200, {"bytes": data, "filename": filename,
                  "content_type": "image/png" if thumbnail else "application/octet-stream"}
+
+
+# ---- Phase 2c: library trash + admin purge (mirrors components/bam_library) --
+
+
+def _release_file_queue_refs(con: sqlite3.Connection, file_id: int, filename: str) -> None:
+    """Pending/skipped queue rows on a hard-deleted file are cancelled (with the
+    file name in error_message); every remaining row loses the library link."""
+    msg = f"'{filename}' was deleted from the library"
+    con.execute(
+        "UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP, error_message = ? "
+        "WHERE library_file_id = ? AND archive_id IS NULL AND status IN ('pending', 'skipped')",
+        (msg, file_id))
+    con.execute("UPDATE print_queue SET library_file_id = NULL WHERE library_file_id = ?", (file_id,))
+
+
+def _trash_can_all(actor: dict | None) -> bool:
+    return actor is None or not actor.get("auth_enabled") or bool(actor.get("delete_all"))
+
+
+def _trash_allowed(actor: dict | None, row: sqlite3.Row) -> bool:
+    if _trash_can_all(actor):
+        return True
+    uid = _lib_uid(actor)
+    return uid > 0 and row["created_by_id"] is not None and row["created_by_id"] == uid
+
+
+def _trash_int_setting(con: sqlite3.Connection, key: str, default: int, low: int, high: int) -> int:
+    raw = _setting_get(con, key)
+    if raw is None:
+        return default
+    try:
+        return max(low, min(high, int(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _trash_row(con: sqlite3.Connection, file_id: int) -> sqlite3.Row | None:
+    return con.execute(
+        "SELECT id, filename, file_path, thumbnail_path, file_size, folder_id, created_by_id, deleted_at "
+        "FROM library_files WHERE id = ? AND deleted_at IS NOT NULL", (file_id,)).fetchone()
+
+
+def _hard_delete_row(con: sqlite3.Connection, row: sqlite3.Row) -> None:
+    for rel in (row["file_path"], row["thumbnail_path"]):
+        if rel:
+            try:
+                (SIM_DATA / rel).unlink()
+            except OSError:
+                pass
+    _release_file_queue_refs(con, int(row["id"]), row["filename"])
+    con.execute("DELETE FROM library_files WHERE id = ?", (row["id"],))
+
+
+def library_trash_list(actor: dict | None, limit: int, offset: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if limit < 1 or limit > 500 or offset < 0:
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        can_all = _trash_can_all(actor)
+        scope_sql = "" if can_all else " AND f.created_by_id = ?"
+        scope_args: list[object] = [] if can_all else [_lib_uid(actor)]
+        retention = _trash_int_setting(con, "library_trash_retention_days", 30, 1, 365)
+        total = int(con.execute(
+            f"SELECT COUNT(*) FROM library_files f WHERE f.deleted_at IS NOT NULL{scope_sql}",
+            scope_args).fetchone()[0])
+        rows = con.execute(
+            "SELECT f.id, f.filename, f.file_size, f.thumbnail_path, f.folder_id, fo.name AS folder_name, "
+            "f.created_by_id, u.username, f.deleted_at FROM library_files f "
+            "LEFT JOIN library_folders fo ON fo.id = f.folder_id LEFT JOIN users u ON u.id = f.created_by_id "
+            f"WHERE f.deleted_at IS NOT NULL{scope_sql} ORDER BY f.deleted_at DESC, f.id DESC LIMIT ? OFFSET ?",
+            [*scope_args, limit, offset]).fetchall()
+        items = []
+        for r in rows:
+            deleted = r["deleted_at"]
+            base = _parse_dt_input(str(deleted)) if isinstance(deleted, str) else None
+            auto_purge = None
+            if base:
+                epoch = calendar.timegm(time.strptime(base, "%Y-%m-%d %H:%M:%S")) + retention * 86400
+                auto_purge = _iso(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch)))
+            items.append({
+                "id": int(r["id"]), "filename": r["filename"], "file_size": int(r["file_size"]),
+                "thumbnail_path": r["thumbnail_path"],
+                "folder_id": int(r["folder_id"]) if r["folder_id"] is not None else None,
+                "folder_name": r["folder_name"] if r["folder_id"] is not None else None,
+                "created_by_id": int(r["created_by_id"]) if r["created_by_id"] is not None else None,
+                "created_by_username": r["username"], "deleted_at": _iso(deleted),
+                "auto_purge_at": auto_purge,
+            })
+        return 200, {"items": items, "total": total, "retention_days": retention}
+    finally:
+        con.close()
+
+
+def library_trash_restore(file_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _trash_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "Trashed file not found"}
+        if not _trash_allowed(actor, row):
+            return 403, {"detail": "You can only manage your own trashed files"}
+        con.execute("UPDATE library_files SET deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (file_id,))
+        con.commit()
+        return 200, {"status": "success", "id": file_id}
+    finally:
+        con.close()
+
+
+def library_trash_hard_delete(file_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _trash_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "Trashed file not found"}
+        if not _trash_allowed(actor, row):
+            return 403, {"detail": "You can only manage your own trashed files"}
+        _hard_delete_row(con, row)
+        con.commit()
+        return 200, {"status": "success"}
+    finally:
+        con.close()
+
+
+def library_trash_empty(actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        can_all = _trash_can_all(actor)
+        sql = ("SELECT id, filename, file_path, thumbnail_path, created_by_id FROM library_files "
+               "WHERE deleted_at IS NOT NULL")
+        args: list[object] = []
+        if not can_all:
+            sql += " AND created_by_id = ?"
+            args.append(_lib_uid(actor))
+        sql += " ORDER BY deleted_at, id"
+        rows = con.execute(sql, args).fetchall()
+        for r in rows:
+            _hard_delete_row(con, r)
+        con.commit()
+        return 200, {"deleted": len(rows)}
+    finally:
+        con.close()
+
+
+def library_trash_settings() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        out = {
+            "retention_days": _trash_int_setting(con, "library_trash_retention_days", 30, 1, 365),
+            "auto_purge_enabled": _setting_bool(con, "library_auto_purge_enabled", False),
+            "auto_purge_days": _trash_int_setting(con, "library_auto_purge_days", 90, 7, 3650),
+            "auto_purge_include_never_printed": _setting_bool(con, "library_auto_purge_include_never_printed", True),
+        }
+        return 200, out
+    finally:
+        con.close()
+
+
+def library_trash_settings_put(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    retention = payload.get("retention_days")
+    if not _q_is_int(retention) or not (1 <= int(retention) <= 365):
+        return 422, {"detail": "Invalid request"}
+    enabled = payload.get("auto_purge_enabled", False)
+    if not isinstance(enabled, bool):
+        return 422, {"detail": "Invalid request"}
+    days = payload.get("auto_purge_days", 90)
+    if not _q_is_int(days) or not (7 <= int(days) <= 3650):
+        return 422, {"detail": "Invalid request"}
+    include_never = payload.get("auto_purge_include_never_printed", True)
+    if not isinstance(include_never, bool):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        _set_setting(con, "library_trash_retention_days", str(int(retention)))
+        _set_setting(con, "library_auto_purge_enabled", "true" if enabled else "false")
+        _set_setting(con, "library_auto_purge_days", str(int(days)))
+        _set_setting(con, "library_auto_purge_include_never_printed", "true" if include_never else "false")
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"retention_days": int(retention), "auto_purge_enabled": enabled,
+                 "auto_purge_days": int(days), "auto_purge_include_never_printed": include_never}
+
+
+def _purge_clause(include_never: bool) -> tuple[str, list[str]]:
+    clause = ("deleted_at IS NULL AND is_external = 0 AND ((last_printed_at IS NOT NULL AND "
+              "last_printed_at < datetime('now', ?))")
+    args = ["modifier"]
+    if include_never:
+        clause += " OR (last_printed_at IS NULL AND created_at < datetime('now', ?))"
+        args.append("modifier")
+    clause += ")"
+    return clause, args
+
+
+def library_purge_preview(older_than_days: int, include_never: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if older_than_days < 1 or older_than_days > 3650:
+        return 422, {"detail": "Invalid request"}
+    modifier = f"-{older_than_days} days"
+    clause, clause_args = _purge_clause(include_never)
+    args = [modifier for _ in clause_args]
+    con = db_connect()
+    try:
+        count, total = con.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM library_files WHERE {clause}", args).fetchone()
+        samples = [r[0] for r in con.execute(
+            f"SELECT filename FROM library_files WHERE {clause} ORDER BY created_at, id LIMIT 5", args).fetchall()]
+        return 200, {"count": int(count or 0), "total_bytes": int(total or 0), "sample_filenames": samples,
+                     "older_than_days": older_than_days, "include_never_printed": include_never}
+    finally:
+        con.close()
+
+
+def library_purge_execute(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    days = payload.get("older_than_days")
+    if not _q_is_int(days) or not (1 <= int(days) <= 3650):
+        return 422, {"detail": "Invalid request"}
+    include_never = payload.get("include_never_printed", True)
+    if not isinstance(include_never, bool):
+        return 422, {"detail": "Invalid request"}
+    modifier = f"-{int(days)} days"
+    clause, clause_args = _purge_clause(include_never)
+    args = [modifier for _ in clause_args]
+    con = db_connect()
+    try:
+        cur = con.execute(f"UPDATE library_files SET deleted_at = CURRENT_TIMESTAMP WHERE {clause}", args)
+        con.commit()
+        return 200, {"moved_to_trash": int(cur.rowcount or 0)}
+    finally:
+        con.close()
 
 
 # ---- Phase 2c: print queue (mirrors components/bam_queue) ------------------
@@ -9363,6 +9612,158 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _library_trash_request(self, path: str, method: str, query: str = "") -> bool:
+        params: dict[str, str] = {}
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key:
+                params[unquote(key)] = unquote(value)
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def ownership(all_perm: str, own_perm: str):
+            first = self._authorize((all_perm,))
+            if first["allowed"]:
+                return first["caller"], True
+            if first["status"] != 403:
+                gate_failure(first)
+                return None
+            second = self._authorize((own_perm,))
+            if second["allowed"]:
+                return second["caller"], False
+            if second["status"] != 403:
+                gate_failure(second)
+                return None
+            self._error(403, f"Missing permission: {own_perm} or {all_perm}")
+            return None
+
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        def build_actor(caller: dict) -> dict:
+            return {
+                "auth_enabled": bool(caller.get("auth_enabled")),
+                "has_user": bool(caller.get("has_user")),
+                "user_id": int(caller.get("user_id") or 0),
+                "delete_all": caller_can("library:delete_all"),
+                "delete_own": caller_can("library:delete_own"),
+            }
+
+        def purge_gate() -> bool:
+            res = self._authorize(("library:purge",))
+            if not res["allowed"]:
+                gate_failure(res)
+                return False
+            return True
+
+        def read_json_dict():
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return None
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return None
+            return payload
+
+        if path in ("/api/v1/library/trash", "/api/v1/library/trash/") or \
+                path.startswith("/api/v1/library/trash/"):
+            segs: list[str] = [s for s in path.split("/") if s][4:] \
+                if path.startswith("/api/v1/library/trash/") else []
+            if segs == ["settings"]:
+                if method == "GET":
+                    if not purge_gate():
+                        return True
+                    self._result(*library_trash_settings())
+                    return True
+                if method == "PUT":
+                    if not purge_gate():
+                        return True
+                    payload = read_json_dict()
+                    if payload is None:
+                        return True
+                    self._result(*library_trash_settings_put(payload))
+                    return True
+                self._error(404, "Not Found")
+                return True
+            if method == "GET":
+                if segs:
+                    self._error(404, "Not Found")
+                    return True
+                access = ownership("library:delete_all", "library:delete_own")
+                if access is None:
+                    return True
+                caller, _read_all = access
+                try:
+                    limit = int(params.get("limit", "100"))
+                    offset = int(params.get("offset", "0"))
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                self._result(*library_trash_list(build_actor(caller), limit, offset))
+                return True
+            if method == "DELETE":
+                access = ownership("library:delete_all", "library:delete_own")
+                if access is None:
+                    return True
+                caller, _read_all = access
+                actor = build_actor(caller)
+                if not segs:
+                    self._result(*library_trash_empty(actor))
+                    return True
+                if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
+                    self._result(*library_trash_hard_delete(int(segs[0]), actor))
+                    return True
+                self._error(404, "Not Found")
+                return True
+            if method == "POST":
+                if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "restore":
+                    access = ownership("library:delete_all", "library:delete_own")
+                    if access is None:
+                        return True
+                    caller, _read_all = access
+                    self._result(*library_trash_restore(int(segs[0]), build_actor(caller)))
+                    return True
+                self._error(404, "Not Found")
+                return True
+            self._error(404, "Not Found")
+            return True
+        if path in ("/api/v1/library/purge", "/api/v1/library/purge/") or \
+                path.startswith("/api/v1/library/purge/"):
+            segs = [s for s in path.split("/") if s][4:] if path.startswith("/api/v1/library/purge/") else []
+            if segs == ["preview"] and method == "GET":
+                if not purge_gate():
+                    return True
+                raw_days = params.get("older_than_days")
+                if raw_days is None or not raw_days.isdigit() or not (1 <= int(raw_days) <= 3650):
+                    self._error(422, "Invalid request")
+                    return True
+                include_never = True
+                if "include_never_printed" in params:
+                    lowered = params["include_never_printed"].lower()
+                    if lowered in ("true", "1", "yes", "on"):
+                        include_never = True
+                    elif lowered in ("false", "0", "no", "off"):
+                        include_never = False
+                    else:
+                        self._error(422, "Invalid request")
+                        return True
+                self._result(*library_purge_preview(int(raw_days), include_never))
+                return True
+            if not segs and method == "POST":
+                if not purge_gate():
+                    return True
+                payload = read_json_dict()
+                if payload is None:
+                    return True
+                self._result(*library_purge_execute(payload))
+                return True
+            self._error(404, "Not Found")
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def _library_folders_request(self, path: str, method: str, query: str = "") -> bool:
         segs: list[str] = [s for s in path.split("/") if s][4:] if path.startswith("/api/v1/library/folders/") else []
 
@@ -9468,6 +9869,8 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _library_request(self, path: str, method: str, query: str = "") -> bool:
+        if path.startswith("/api/v1/library/trash") or path.startswith("/api/v1/library/purge"):
+            return self._library_trash_request(path, method, query)
         if path == "/api/v1/library/folders" or path.startswith("/api/v1/library/folders/"):
             return self._library_folders_request(path, method, query)
         if not (path == "/api/v1/library/files" or path.startswith("/api/v1/library/files/")):

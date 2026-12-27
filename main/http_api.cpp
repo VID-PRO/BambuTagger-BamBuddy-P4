@@ -2547,6 +2547,127 @@ esp_err_t library_folders_delete_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- /api/v1/library/trash + purge (Phase 2c) ------------------------------
+
+esp_err_t library_trash_list_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/trash");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
+  int limit = 100, offset = 0;
+  std::string v;
+  if (query_value(req, "limit", v)) {
+    int64_t parsed = 0;
+    if (!parse_positive_id(v, &parsed) || parsed > 500) return send_error_json(req, 422, "Invalid request");
+    limit = static_cast<int>(parsed);
+  }
+  if (query_value(req, "offset", v)) {
+    int64_t parsed = 0;
+    if (!parse_nonneg_id(v, &parsed) || parsed > 1000000000) return send_error_json(req, 422, "Invalid request");
+    offset = static_cast<int>(parsed);
+  }
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_trash_list_json(&actor, limit, offset, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_trash_restore_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/trash");
+  int64_t id = 0;
+  if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "restore")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_trash_restore_json(id, &actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_trash_hard_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/trash");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_trash_hard_delete_json(id, &actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_trash_empty_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/trash");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_trash_empty_json(&actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_trash_settings_get_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"library:purge"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_library_trash_settings_get_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_trash_settings_put_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"library:purge"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_library_trash_settings_put_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_purge_preview_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"library:purge"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  std::string v;
+  int64_t days = 0;
+  if (!query_value(req, "older_than_days", v) || !parse_positive_id(v, &days) || days > 3650) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  bool include_never = true;
+  if (query_value(req, "include_never_printed", v) && !parse_bool_query_value(v, &include_never)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  int status = 500;
+  cJSON *resp = bam_library_purge_preview_json(days, include_never, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_purge_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"library:purge"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_library_purge_execute_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -2585,7 +2706,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.server_port = BAM_HTTP_PORT;
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 160;  // 130+ routes incl. exact + wildcard aliases
+  cfg.max_uri_handlers = 192;  // 160+ routes incl. exact + wildcard aliases
   cfg.max_open_sockets = 10;  // HTTP + up to 8 realtime /api/v1/ws clients
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
@@ -2706,6 +2827,19 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_GET, external_links_get_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_PATCH, external_links_patch_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_DELETE, external_links_delete_handler);
+
+  // Phase 2c: library trash (list/restore/hard-delete/empty) + admin purge/settings.
+  register_uri(s_httpd, "/api/v1/library/trash", HTTP_GET, library_trash_list_handler);
+  register_uri(s_httpd, "/api/v1/library/trash/", HTTP_GET, library_trash_list_handler);
+  register_uri(s_httpd, "/api/v1/library/trash", HTTP_DELETE, library_trash_empty_handler);
+  register_uri(s_httpd, "/api/v1/library/trash/", HTTP_DELETE, library_trash_empty_handler);
+  register_uri(s_httpd, "/api/v1/library/trash/settings", HTTP_GET, library_trash_settings_get_handler);
+  register_uri(s_httpd, "/api/v1/library/trash/settings", HTTP_PUT, library_trash_settings_put_handler);
+  register_uri(s_httpd, "/api/v1/library/trash/*", HTTP_POST, library_trash_restore_handler);
+  register_uri(s_httpd, "/api/v1/library/trash/*", HTTP_DELETE, library_trash_hard_delete_handler);
+  register_uri(s_httpd, "/api/v1/library/purge/preview", HTTP_GET, library_purge_preview_handler);
+  register_uri(s_httpd, "/api/v1/library/purge", HTTP_POST, library_purge_handler);
+  register_uri(s_httpd, "/api/v1/library/purge/", HTTP_POST, library_purge_handler);
 
   // Phase 2c: library folders (tree, CRUD) + library files core.
   register_uri(s_httpd, "/api/v1/library/folders", HTTP_GET, library_folders_list_handler);

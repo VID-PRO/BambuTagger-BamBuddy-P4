@@ -661,6 +661,26 @@ const char *folder_writable_check_locked(sqlite3 *db, int64_t folder_id, const b
   return "";
 }
 
+// release_queue_references (upstream services/library_trash.py): queue rows
+// still waiting on a file that is being hard-deleted are cancelled with the
+// file name in error_message; every remaining row loses the library link.
+void release_file_queue_refs_locked(sqlite3 *db, int64_t file_id, const std::string &filename) {
+  const std::string msg = "'" + filename + "' was deleted from the library";
+  sqlite3_stmt *st = nullptr;
+  const char *sql =
+      "UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP, error_message = ?1 "
+      "WHERE library_file_id = ?2 AND archive_id IS NULL AND status IN ('pending', 'skipped');";
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(st, 1, msg.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, file_id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+  }
+  exec_sql_locked(("UPDATE print_queue SET library_file_id = NULL WHERE library_file_id = " +
+                   std::to_string(file_id) + ";")
+                      .c_str());
+}
+
 // Deletes a folder subtree (folders, files on disk + rows, queue references).
 bool delete_folder_tree_locked(sqlite3 *db, int64_t folder_id, int *status) {
   std::vector<FolderRow> all;
@@ -680,21 +700,22 @@ bool delete_folder_tree_locked(sqlite3 *db, int64_t folder_id, int *status) {
   }
   struct Doomed {
     int64_t id = 0;
-    std::string file_path, thumb_path;
+    std::string filename, file_path, thumb_path;
   };
   std::vector<Doomed> doomed;
   for (int64_t fid : folder_ids) {
     sqlite3_stmt *st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT id, file_path, thumbnail_path FROM library_files WHERE folder_id = ?1;", -1,
-                           &st, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT id, filename, file_path, thumbnail_path FROM library_files WHERE folder_id = ?1;",
+                           -1, &st, nullptr) == SQLITE_OK) {
       sqlite3_bind_int64(st, 1, fid);
       while (sqlite3_step(st) == SQLITE_ROW) {
         Doomed d;
         d.id = sqlite3_column_int64(st, 0);
+        d.filename = col_text(st, 1);
         bool hp = false;
-        d.file_path = col_opt(st, 1, &hp);
+        d.file_path = col_opt(st, 2, &hp);
         bool ht = false;
-        d.thumb_path = col_opt(st, 2, &ht);
+        d.thumb_path = col_opt(st, 3, &ht);
         doomed.push_back(d);
       }
       sqlite3_finalize(st);
@@ -703,15 +724,7 @@ bool delete_folder_tree_locked(sqlite3 *db, int64_t folder_id, int *status) {
   for (const auto &d : doomed) {
     if (!d.file_path.empty()) unlink(full_path(d.file_path).c_str());
     if (!d.thumb_path.empty()) unlink(full_path(d.thumb_path).c_str());
-    // release_queue_references: pending items on a hard-deleted file are
-    // cancelled, every remaining row loses the library link.
-    exec_sql_locked(("UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP, "
-                     "library_file_id = NULL WHERE library_file_id = " +
-                     std::to_string(d.id) + " AND status = 'pending';")
-                        .c_str());
-    exec_sql_locked(("UPDATE print_queue SET library_file_id = NULL WHERE library_file_id = " + std::to_string(d.id) +
-                     ";")
-                        .c_str());
+    release_file_queue_refs_locked(db, d.id, d.filename);
   }
   for (int64_t fid : folder_ids) {
     if (!exec_sql_locked(("DELETE FROM library_files WHERE folder_id = " + std::to_string(fid) + ";").c_str())) {
@@ -1435,6 +1448,396 @@ cJSON *bam_library_folder_delete_json(int64_t folder_id, const bam_library_actor
     cJSON_AddStringToObject(o, "status", "success");
     cJSON_AddStringToObject(o, "message", "Folder deleted");
   }
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+// ---- trash + admin purge ---------------------------------------------------
+
+static int trash_int_setting(const char *key, int fallback, int min_v, int max_v) {
+  std::string raw;
+  if (!setting_get_locked(key, raw)) return fallback;
+  char *end = nullptr;
+  const long v = strtol(raw.c_str(), &end, 10);
+  if (end == raw.c_str() || *end != '\0') return fallback;
+  if (v < min_v) return min_v;
+  if (v > max_v) return max_v;
+  return static_cast<int>(v);
+}
+
+static bool trash_bool_setting(const char *key, bool fallback) {
+  std::string raw;
+  if (!setting_get_locked(key, raw)) return fallback;
+  const std::string low = to_lower_ascii(raw);
+  if (low == "true") return true;
+  if (low == "false") return false;
+  return fallback;
+}
+
+struct TrashRow {
+  int64_t id = 0, file_size = 0, folder_id = 0, created_by_id = 0;
+  bool has_folder = false, has_thumb = false, has_creator = false;
+  std::string filename, file_path, thumbnail_path, deleted_at;
+};
+
+static bool fetch_trashed_locked(sqlite3 *db, int64_t file_id, TrashRow *out) {
+  *out = TrashRow{};
+  sqlite3_stmt *st = nullptr;
+  const char *sql =
+      "SELECT id, filename, file_path, thumbnail_path, file_size, folder_id, created_by_id, deleted_at "
+      "FROM library_files WHERE id = ?1 AND deleted_at IS NOT NULL LIMIT 1;";
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_int64(st, 1, file_id);
+  bool found = false;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    out->id = sqlite3_column_int64(st, 0);
+    out->filename = col_text(st, 1);
+    out->file_path = col_text(st, 2);
+    out->thumbnail_path = col_opt(st, 3, &out->has_thumb);
+    out->file_size = sqlite3_column_int64(st, 4);
+    out->has_folder = col_has(st, 5);
+    out->folder_id = sqlite3_column_int64(st, 5);
+    out->has_creator = col_has(st, 6);
+    out->created_by_id = out->has_creator ? sqlite3_column_int64(st, 6) : 0;
+    out->deleted_at = col_text(st, 7);
+    found = true;
+  }
+  sqlite3_finalize(st);
+  return found;
+}
+
+static bool hard_delete_trashed_locked(sqlite3 *db, const TrashRow &t) {
+  if (!t.file_path.empty()) unlink(full_path(t.file_path).c_str());
+  if (t.has_thumb && !t.thumbnail_path.empty()) unlink(full_path(t.thumbnail_path).c_str());
+  release_file_queue_refs_locked(db, t.id, t.filename);
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "DELETE FROM library_files WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_int64(st, 1, t.id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+static std::string purge_clause(bool include_never_printed) {
+  std::string c =
+      "deleted_at IS NULL AND is_external = 0 AND ((last_printed_at IS NOT NULL AND "
+      "last_printed_at < datetime('now', ?1))";
+  if (include_never_printed) {
+    c += " OR (last_printed_at IS NULL AND created_at < datetime('now', ?1))";
+  }
+  c += ")";
+  return c;
+}
+
+static bool trash_row_allowed(const bam_library_actor_t *actor, const TrashRow &t) {
+  if (actor == nullptr || !actor->auth_enabled || actor->delete_all) return true;
+  return actor_is_owner(actor, t.has_creator, t.created_by_id);
+}
+
+// Loads a trashed row and enforces the per-row gate. Returns false with
+// *status/*resp already set (404 Trashed file not found / 403 own-only).
+static bool load_trashed_gated_locked(sqlite3 *db, int64_t file_id, const bam_library_actor_t *actor, TrashRow *t,
+                                      cJSON **resp, int *status) {
+  if (!fetch_trashed_locked(db, file_id, t)) {
+    *status = 404;
+    *resp = status_error(404, "Trashed file not found", nullptr);
+    return false;
+  }
+  if (!trash_row_allowed(actor, *t)) {
+    *status = 403;
+    *resp = status_error(403, "You can only manage your own trashed files", nullptr);
+    return false;
+  }
+  return true;
+}
+
+cJSON *bam_library_trash_list_json(const bam_library_actor_t *actor, int limit, int offset, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (limit < 1 || limit > 500 || offset < 0) return status_error(422, "Invalid request", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const bool can_all = actor == nullptr || !actor->auth_enabled || actor->delete_all;
+  const int64_t uid = actor_uid(actor);
+  const std::string scope = can_all ? std::string() : (" AND f.created_by_id = " + std::to_string(uid));
+  const int retention = trash_int_setting("library_trash_retention_days", 30, 1, 365);
+  int64_t total = 0;
+  {
+    const std::string sql =
+        "SELECT COUNT(*) FROM library_files f WHERE f.deleted_at IS NOT NULL" + scope + ";";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      if (sqlite3_step(st) == SQLITE_ROW) total = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *items = cJSON_CreateArray();
+  const std::string sql =
+      "SELECT f.id, f.filename, f.file_size, f.thumbnail_path, f.folder_id, fo.name, f.created_by_id, u.username, "
+      "f.deleted_at FROM library_files f LEFT JOIN library_folders fo ON fo.id = f.folder_id "
+      "LEFT JOIN users u ON u.id = f.created_by_id WHERE f.deleted_at IS NOT NULL" + scope +
+      " ORDER BY f.deleted_at DESC, f.id DESC LIMIT ?1 OFFSET ?2;";
+  sqlite3_stmt *st = nullptr;
+  if (items != nullptr && sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_int(st, 1, limit);
+    sqlite3_bind_int(st, 2, offset);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      cJSON *o = cJSON_CreateObject();
+      bool h = false;
+      cJSON_AddNumberToObject(o, "id", sqlite3_column_double(st, 0));
+      const std::string fn = col_text(st, 1);
+      cJSON_AddStringToObject(o, "filename", fn.c_str());
+      cJSON_AddNumberToObject(o, "file_size", sqlite3_column_double(st, 2));
+      const std::string thumb = col_opt(st, 3, &h);
+      add_nullable_str(o, "thumbnail_path", h, thumb);
+      const bool has_folder = col_has(st, 4);
+      add_nullable_num(o, "folder_id", has_folder, sqlite3_column_double(st, 4));
+      const std::string folder_name = col_opt(st, 5, &h);
+      add_nullable_str(o, "folder_name", has_folder && h, folder_name);
+      const bool has_creator = col_has(st, 6);
+      add_nullable_num(o, "created_by_id", has_creator, sqlite3_column_double(st, 6));
+      const std::string uname = col_opt(st, 7, &h);
+      add_nullable_str(o, "created_by_username", h, uname);
+      const std::string deleted_at = col_text(st, 8);
+      cJSON_AddStringToObject(o, "deleted_at", to_iso_datetime(deleted_at).c_str());
+      int64_t epoch = 0;
+      std::string auto_purge;
+      if (parse_sqlite_datetime_epoch(deleted_at, &epoch)) {
+        auto_purge = format_sqlite_datetime_utc(epoch + static_cast<int64_t>(retention) * 86400LL);
+      }
+      if (!auto_purge.empty()) cJSON_AddStringToObject(o, "auto_purge_at", to_iso_datetime(auto_purge).c_str());
+      else cJSON_AddNullToObject(o, "auto_purge_at");
+      cJSON_AddItemToArray(items, o);
+    }
+    sqlite3_finalize(st);
+  }
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) {
+    if (items != nullptr) cJSON_Delete(items);
+    return nullptr;
+  }
+  cJSON_AddItemToObject(root, "items", items);
+  cJSON_AddNumberToObject(root, "total", static_cast<double>(total));
+  cJSON_AddNumberToObject(root, "retention_days", retention);
+  if (status != nullptr) *status = 200;
+  return root;
+}
+
+cJSON *bam_library_trash_restore_json(int64_t file_id, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  TrashRow t;
+  cJSON *gated = nullptr;
+  if (!load_trashed_gated_locked(db, file_id, actor, &t, &gated, status)) return gated;
+  if (!exec_sql_locked(("UPDATE library_files SET deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = " +
+                        std::to_string(file_id) + ";")
+                           .c_str())) {
+    return status_error(500, "Failed to restore file", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) {
+    cJSON_AddStringToObject(o, "status", "success");
+    cJSON_AddNumberToObject(o, "id", static_cast<double>(file_id));
+  }
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_library_trash_hard_delete_json(int64_t file_id, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    TrashRow t;
+    cJSON *gated = nullptr;
+    if (!load_trashed_gated_locked(db, file_id, actor, &t, &gated, status)) return gated;
+    if (!hard_delete_trashed_locked(db, t)) return status_error(500, "Failed to delete file", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) cJSON_AddStringToObject(o, "status", "success");
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_library_trash_empty_json(const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  int64_t deleted = 0;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const bool can_all = actor == nullptr || !actor->auth_enabled || actor->delete_all;
+    const int64_t uid = actor_uid(actor);
+    const std::string scope = can_all ? std::string() : (" AND created_by_id = " + std::to_string(uid));
+    std::vector<int64_t> ids;
+    sqlite3_stmt *st = nullptr;
+    const std::string sql = "SELECT id FROM library_files WHERE deleted_at IS NOT NULL" + scope +
+                            " ORDER BY deleted_at, id;";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(st) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(st, 0));
+      sqlite3_finalize(st);
+    }
+    for (int64_t id : ids) {
+      TrashRow t;
+      if (fetch_trashed_locked(db, id, &t) && hard_delete_trashed_locked(db, t)) deleted++;
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) cJSON_AddNumberToObject(o, "deleted", static_cast<double>(deleted));
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_library_trash_settings_get_json(int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  if (bam_storage_db() == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "retention_days", trash_int_setting("library_trash_retention_days", 30, 1, 365));
+  cJSON_AddBoolToObject(o, "auto_purge_enabled", trash_bool_setting("library_auto_purge_enabled", false));
+  cJSON_AddNumberToObject(o, "auto_purge_days", trash_int_setting("library_auto_purge_days", 90, 7, 3650));
+  cJSON_AddBoolToObject(o, "auto_purge_include_never_printed",
+                        trash_bool_setting("library_auto_purge_include_never_printed", true));
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_library_trash_settings_put_json(const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *ret_j = field(body, "retention_days");
+  if (!is_int_json(ret_j)) return status_error(422, "Invalid request", status);
+  const int64_t retention = static_cast<int64_t>(ret_j->valuedouble);
+  if (retention < 1 || retention > 365) return status_error(422, "Invalid request", status);
+  bool enabled = false;
+  if (const cJSON *it = field(body, "auto_purge_enabled")) {
+    if (!cJSON_IsBool(it)) return status_error(422, "Invalid request", status);
+    enabled = cJSON_IsTrue(it);
+  }
+  int64_t days = 90;
+  if (const cJSON *it = field(body, "auto_purge_days")) {
+    if (!is_int_json(it)) return status_error(422, "Invalid request", status);
+    days = static_cast<int64_t>(it->valuedouble);
+    if (days < 7 || days > 3650) return status_error(422, "Invalid request", status);
+  }
+  bool include_never = true;
+  if (const cJSON *it = field(body, "auto_purge_include_never_printed")) {
+    if (!cJSON_IsBool(it)) return status_error(422, "Invalid request", status);
+    include_never = cJSON_IsTrue(it);
+  }
+  {
+    DbLock lock;
+    if (bam_storage_db() == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    if (!setting_set_locked("library_trash_retention_days", std::to_string(retention)) ||
+        !setting_set_locked("library_auto_purge_enabled", enabled ? "true" : "false") ||
+        !setting_set_locked("library_auto_purge_days", std::to_string(days)) ||
+        !setting_set_locked("library_auto_purge_include_never_printed", include_never ? "true" : "false")) {
+      return status_error(500, "Failed to save trash settings", status);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) {
+    cJSON_AddNumberToObject(o, "retention_days", static_cast<double>(retention));
+    cJSON_AddBoolToObject(o, "auto_purge_enabled", enabled);
+    cJSON_AddNumberToObject(o, "auto_purge_days", static_cast<double>(days));
+    cJSON_AddBoolToObject(o, "auto_purge_include_never_printed", include_never);
+  }
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_library_purge_preview_json(int64_t older_than_days, bool include_never_printed, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (older_than_days < 1 || older_than_days > 3650) return status_error(422, "Invalid request", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string modifier = "-" + std::to_string(older_than_days) + " days";
+  const std::string clause = purge_clause(include_never_printed);
+  int64_t count = 0, total_bytes = 0;
+  {
+    const std::string sql = "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM library_files WHERE " + clause + ";";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, modifier.c_str(), -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(st) == SQLITE_ROW) {
+        count = sqlite3_column_int64(st, 0);
+        total_bytes = sqlite3_column_int64(st, 1);
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *samples = cJSON_CreateArray();
+  {
+    const std::string sql = "SELECT filename FROM library_files WHERE " + clause + " ORDER BY created_at, id LIMIT 5;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, modifier.c_str(), -1, SQLITE_TRANSIENT);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const std::string fn = col_text(st, 0);
+        cJSON_AddItemToArray(samples, cJSON_CreateString(fn.c_str()));
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) {
+    if (samples != nullptr) cJSON_Delete(samples);
+    return nullptr;
+  }
+  cJSON_AddNumberToObject(o, "count", static_cast<double>(count));
+  cJSON_AddNumberToObject(o, "total_bytes", static_cast<double>(total_bytes));
+  cJSON_AddItemToObject(o, "sample_filenames", samples);
+  cJSON_AddNumberToObject(o, "older_than_days", static_cast<double>(older_than_days));
+  cJSON_AddBoolToObject(o, "include_never_printed", include_never_printed);
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_library_purge_execute_json(const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *days_j = field(body, "older_than_days");
+  if (!is_int_json(days_j)) return status_error(422, "Invalid request", status);
+  const int64_t days = static_cast<int64_t>(days_j->valuedouble);
+  if (days < 1 || days > 3650) return status_error(422, "Invalid request", status);
+  bool include_never = true;
+  if (const cJSON *it = field(body, "include_never_printed")) {
+    if (!cJSON_IsBool(it)) return status_error(422, "Invalid request", status);
+    include_never = cJSON_IsTrue(it);
+  }
+  int changed = 0;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const std::string modifier = "-" + std::to_string(days) + " days";
+    const std::string sql =
+        "UPDATE library_files SET deleted_at = CURRENT_TIMESTAMP WHERE " + purge_clause(include_never) + ";";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to purge files", status);
+    }
+    sqlite3_bind_text(st, 1, modifier.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) return status_error(500, "Failed to purge files", status);
+    changed = sqlite3_changes(db);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) cJSON_AddNumberToObject(o, "moved_to_trash", static_cast<double>(changed));
   if (o != nullptr && status != nullptr) *status = 200;
   return o;
 }

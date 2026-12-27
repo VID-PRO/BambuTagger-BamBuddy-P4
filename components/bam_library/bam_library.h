@@ -58,6 +58,19 @@ cJSON *bam_library_folder_update_json(int64_t folder_id, const cJSON *body, cons
                                       int *status);
 cJSON *bam_library_folder_delete_json(int64_t folder_id, const bam_library_actor_t *actor, int *status);
 
+// ---- trash + admin purge ---------------------------------------------------
+// Trash list/restore/hard-delete/empty are gated by library:delete_all /
+// delete_own (actor.delete_all decides the scope, else own rows only).
+// Settings and purge endpoints are gated by library:purge (admin only).
+cJSON *bam_library_trash_list_json(const bam_library_actor_t *actor, int limit, int offset, int *status);
+cJSON *bam_library_trash_restore_json(int64_t file_id, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_trash_hard_delete_json(int64_t file_id, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_trash_empty_json(const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_trash_settings_get_json(int *status);
+cJSON *bam_library_trash_settings_put_json(const cJSON *body, int *status);
+cJSON *bam_library_purge_preview_json(int64_t older_than_days, bool include_never_printed, int *status);
+cJSON *bam_library_purge_execute_json(const cJSON *body, int *status);
+
 #ifdef __cplusplus
 }
 #endif

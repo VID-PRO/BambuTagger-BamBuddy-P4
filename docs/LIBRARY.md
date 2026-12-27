@@ -2,8 +2,8 @@
 
 Subset of upstream `models/library.py` + `schemas/library.py` + `api/routes/library.py`: managed
 3MF uploads with metadata/thumbnail extraction, list/get/update/soft-delete, download,
-thumbnail, managed folders (tree, CRUD, ownership/shared access) and queue sources
-(`library_file_id`). Schema **v13** adds `library_files` (v12) and `library_folders` (v13)
+thumbnail, managed folders (tree, CRUD, ownership/shared access), trash bin + admin purge
+and queue sources (`library_file_id`). Schema **v13** adds `library_files` (v12) and `library_folders` (v13)
 (27 tables total). Firmware: `components/bam_library/bam_library.cpp` (reuses
 `bam_threemf.cpp` from `components/bam_archives`) + routes in `main/http_api.cpp`; uploaded
 files live under `/sdcard/bambuddy/library/library_<16 hex>.3mf` (+ `.png` thumbnail).
@@ -89,8 +89,6 @@ sliced_for_model, tags ([]), variant_group_id (null), variant_count (0), variant
 (null), variant_position (null), variant_group_editable (null), variant_elsewhere (false),
 folder_name (null), external_url, clears_plate, has_notes, photo_count (0)`.
 
-## Queue integration (`library_file_id`)
-
 ## Folders (`/api/v1/library/folders*`)
 
 | Method | Path | Permission | Notes |
@@ -115,6 +113,33 @@ shared folder; rename = update_all or (update_own and owner); delete = delete_al
 delete_own with the blocker rules. Owner is the API-key owner for named keys (`created_by_id`
 = owner id), legacy ownerless keys own nothing.
 
+## Trash bin and admin purge (#1008)
+
+| Method | Path | Permission | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/library/trash` | `library:delete_all` / `library:delete_own` | `limit` 1..500 (default 100), `offset` >= 0; ordered `deleted_at DESC, id DESC`. `delete_all` sees every trashed row, own-only only rows with `created_by_id ==` caller user id. Returns `{"items": [TrashFile], "total": int, "retention_days": int}`; `TrashFile` = `id, filename, file_size, thumbnail_path, folder_id, folder_name, created_by_id, created_by_username, deleted_at, auto_purge_at` (`deleted_at + retention_days`) |
+| `POST` | `/api/v1/library/trash/{id}/restore` | `library:delete_all` / `library:delete_own` | Clears `deleted_at` (file reappears in listings/lists); missing or not trashed -> `404 Trashed file not found`; own-only mismatch -> `403 You can only manage your own trashed files`. Returns `{"status": "success", "id": id}` |
+| `DELETE` | `/api/v1/library/trash/{id}` | `library:delete_all` / `library:delete_own` | Permanently deletes a trashed row: bytes + thumbnail unlinked, queue references released (see below), row removed. Returns `{"status": "success"}`. Same 404/403 as restore |
+| `DELETE` | `/api/v1/library/trash` (and `/`) | `library:delete_all` / `library:delete_own` | Empties the caller's scope (all trashed rows for `delete_all`, own rows otherwise) with the same hard-delete semantics. Returns `{"deleted": int}` |
+| `GET` | `/api/v1/library/trash/settings` (and `/`) | `library:purge` (admin only) | `{"retention_days": 30, "auto_purge_enabled": false, "auto_purge_days": 90, "auto_purge_include_never_printed": true}` (persisted in `settings` keys `library_trash_retention_days`, `library_auto_purge_enabled`, `library_auto_purge_days`, `library_auto_purge_include_never_printed`) |
+| `PUT` | `/api/v1/library/trash/settings` (and `/`) | `library:purge` | Body `TrashSettings`: `retention_days` required int 1..365; `auto_purge_enabled` bool (default false); `auto_purge_days` int 7..3650 (default 90); `auto_purge_include_never_printed` bool (default true). Omitted optionals reset to their defaults; invalid -> `422 Invalid request`; returns the saved settings |
+| `GET` | `/api/v1/library/purge/preview` | `library:purge` | Query `older_than_days` required 1..3650, `include_never_printed` bool default true. Read-only: `{"count", "total_bytes", "sample_filenames" (first 5 by created_at), "older_than_days", "include_never_printed"}` for active non-external files where `last_printed_at < now - days` or (`include_never_printed` and `last_printed_at IS NULL` and `created_at < now - days`) |
+| `POST` | `/api/v1/library/purge` (and `/`) | `library:purge` | Body `{"older_than_days": 1..3650, "include_never_printed": bool = true}`; moves matching active files to the trash (`deleted_at = now`), returns `{"moved_to_trash": int}`; idempotent (already trashed rows are skipped) |
+
+Hard-deleting a library file (single, empty trash, folder cascade or purge follow-up) releases
+queue references: rows with `library_file_id = id` and `archive_id IS NULL` whose status is
+`pending` or `skipped` become `cancelled` (`completed_at = now`, `error_message = "'<filename>'
+was deleted from the library"`); every remaining row referencing the file gets
+`library_file_id = NULL` (other statuses like `completed`/`printing` keep their status).
+
+`library:purge` has no API-key scope mapping: API keys get `403 API keys cannot be used for
+administrative operations`; JWT users without the permission get `403 Missing required
+permissions: library:purge`. Ownership gates (`library:delete_all|own`) report the generic
+`403 Missing permission: library:delete_own or library:delete_all` when credentials are valid
+but neither permission (or the mapped API-key scope flag) is held. **No background sweeper or
+auto-purge loop runs on the P4** (settings persist only; auto-purge is a host-side maintenance
+concern) - retention/auto-purge are exposed so the SPA settings page works.
+
 ## Queue integration (`library_file_id`)
 
 `POST /api/v1/queue` accepts `library_file_id` as the source instead of `archive_id` (both
@@ -136,7 +161,8 @@ the file from library listings).
 
 External folders + scanning (`/folders/external`, `/folders/{id}/scan`), folder readme
 (`/folders/{id}/readme`), by-project/by-archive folder lookups, tags (`/library/tags*`),
-trash list/restore/purge/sweeper endpoints, non-3MF file types (`.gcode`, `.gcode.3mf`, STL,
+background trash sweeper / auto-purge loop (settings persist, no periodic task on the P4),
+non-3MF file types (`.gcode`, `.gcode.3mf`, STL,
 images, PDF), `POST /files/extract-zip|combine|add-to-queue|move|bulk-delete`,
 `GET /files/{id}/plates|plate-thumbnail|filament-requirements|gcode`, slicer download tokens
 (`/files/{id}/slicer-token`, `/dl/{token}/{filename}`), photos, variant groups, browser

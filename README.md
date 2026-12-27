@@ -243,7 +243,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   ignored), soft delete to trash (`deleted_at`), download, media-token/header thumbnail;
   ownership `library:read|update|delete_all|own` + `library:upload`; queue `library_file_id`
   sources with G-code gate, metadata enrichment and inherited `clears_plate`; simulator +
-  `tests/test_simulator_library.py` (tags/trash restore/non-3MF/variants deferred)
+  `tests/test_simulator_library.py` (tags/non-3MF/variants deferred)
 - [x] Library folders (`/api/v1/library/folders*`, schema v13 adds `library_folders`, 27 tables):
   tree listing with nested children, file counts and bubbled `latest_activity_at`; create/get/
   PUT (`name`, `parent_id` with self/cycle checks, `project_id`/`archive_id` link + unlink,
@@ -252,13 +252,23 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   PUT `folder_id` move with writable-folder gates; cascade delete removes files/thumbnails/rows,
   cancels pending queue rows and clears `library_file_id`; simulator +
   `tests/test_simulator_library_folders.py` (external folders/scan/readme deferred)
+- [x] Library trash + admin purge (`/api/v1/library/trash*`, `/api/v1/library/purge*`): trash
+  list (`limit`/`offset`, `retention_days`, `auto_purge_at`, delete_all sees all / delete_own own
+  rows), restore, permanent delete with file/thumbnail unlink + queue reference release
+  (pending/skipped rows cancelled with `'<file>' was deleted from the library`), empty trash in
+  caller scope; trash/auto-purge settings persisted under `settings` (`library:purge`, admin
+  only); purge preview (`older_than_days`, `include_never_printed`, count/bytes/sample) and
+  purge execute (moves matching active files to trash, idempotent); schema stays v13 / 27
+  tables; simulator + `tests/test_simulator_library_trash.py` (background sweeper/auto-purge
+  loop deferred)
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), archive plates/plate thumbnails/merge/
   search/stats/tags + `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
-  batches/variants/history/todo (+ toasts), library tags/trash/external folders/non-3MF files,
-  remaining media/print routes, printer/filament scope enforcement including WS event filtering
+  batches/variants/history/todo (+ toasts), library tags/external folders/sweeper/non-3MF
+  files, remaining media/print routes, printer/filament scope enforcement including WS event
+  filtering
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
@@ -341,7 +351,7 @@ components/
   bam_maintenance/         Phase-2c maintenance: types, per-printer tasks, history, audit log, summary
   bam_archives/            Phase-2c print archives: 3MF ZIP/XML/JSON metadata + thumbnail extraction, archive CRUD
   bam_queue/               Phase-2c print queue: create from archives/library files, PATCH/cancel/delete/reorder, ownership gates
-  bam_library/             Phase-2c library: folders tree/CRUD + access rules, managed 3MF uploads, metadata/thumbnail, list/get/PUT/trash
+  bam_library/             Phase-2c library: folders tree/CRUD + access rules, managed 3MF uploads, list/get/PUT, trash/restore/purge
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
   main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP

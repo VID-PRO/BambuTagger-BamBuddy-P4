@@ -90,8 +90,15 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   /api/v1/library/folders/{id}` (rename, parent moves with cycle checks, shared flag, archive
   links, cascade delete that cancels pending queue rows and clears `library_file_id`),
   ownership/shared visibility (`can_write`/`can_rename`/`can_delete`), `?folder_id=` on upload
-  and `folder_id` on file PUT; tags, trash restore, external folders/non-3MF types and variant
-  groups are deferred.
+  and `folder_id` on file PUT.
+- **Library trash + admin purge** (Phase 2c, details [LIBRARY.md](LIBRARY.md)): `GET/DELETE
+  /api/v1/library/trash` (list with `limit`/`offset`, `retention_days`, `auto_purge_at`; empty
+  trash in caller scope), `POST /api/v1/library/trash/{id}/restore`, `DELETE
+  /api/v1/library/trash/{id}` (hard delete + queue cleanup), `GET/PUT
+  /api/v1/library/trash/settings` and `GET /api/v1/library/purge/preview` + `POST
+  /api/v1/library/purge` (admin-only `library:purge`); delete_all sees all trashed rows,
+  delete_own only own. Tags, external folders/non-3MF types, variant groups and a background
+  sweeper/auto-purge loop are deferred.
 - **WebSocket `/api/v1/ws?token=<ws-token>`** (Phase 2c-first-slice, details
   [REALTIME.md](REALTIME.md)): RFC 6455 upgrade; with auth enabled the handshake validates the
   ws token and `websocket:connect` (HTTP 403 on refusal, firmware closes before upgrade),
@@ -216,6 +223,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_library_folders.py` - folder CRUD/tree/file assignment/cascade delete
   with file+queue cleanup, upload/PUT folder gates, read_own visibility and `can_*` fields,
   shared folders, delete blockers, API keys and SD-missing paths
+- `tests/test_simulator_library_trash.py` - trash list/restore/hard-delete/empty, queue
+  cleanup (`error_message`, statuses), trash/auto-purge settings + validation, purge
+  preview/execute idempotency, delete_all vs delete_own scopes, admin-only `library:purge`,
+  API keys and SD-missing paths
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
