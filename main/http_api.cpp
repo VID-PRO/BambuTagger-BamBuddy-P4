@@ -2629,6 +2629,39 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
+  if (segs.size() == 1 && segs[0] == "compare") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    std::string raw_ids;
+    if (!query_value(req, "archive_ids", raw_ids)) return send_error_json(req, 422, "Invalid request");
+    const std::string decoded = url_decode_path(raw_ids);
+    std::vector<int64_t> ids;
+    bool format_ok = true;
+    size_t pos = 0;
+    while (pos <= decoded.size()) {
+      const size_t comma = decoded.find(',', pos);
+      const std::string part = bamauth::trim_copy(
+          decoded.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+      std::string numeric = part;
+      if (!numeric.empty() && numeric[0] == '+') numeric.erase(0, 1);
+      int64_t id = 0;
+      if (!parse_signed_int_str(numeric, &id)) {
+        format_ok = false;
+        break;
+      }
+      ids.push_back(id);
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    if (!format_ok) return send_error_json(req, 400, "Invalid archive IDs format");
+    if (ids.size() < 2) return send_error_json(req, 400, "At least 2 archives required for comparison");
+    if (ids.size() > 5) return send_error_json(req, 400, "Maximum 5 archives can be compared at once");
+    const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+    int status = 500;
+    cJSON *resp = bam_archives_compare_json(ids.data(), ids.size(), owner, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 1 && segs[0] == "export") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

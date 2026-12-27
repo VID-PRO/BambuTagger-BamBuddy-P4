@@ -485,6 +485,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Archive bulk upload (`POST /api/v1/archives/upload-bulk`): multiple `files` parts with
   per-file validation/error index reports, prefer-filename/printer/ownership rules and
   `archive_created` events; simulator + `tests/test_simulator_archive_upload_bulk.py`
+- [x] Archive comparison (`GET /api/v1/archives/compare?archive_ids=...`): 2-5 archive
+  field comparison (formatted/raw values, differences) and success/failure correlation
+  insights with ownership/API-key gates; simulator +
+  `tests/test_simulator_archive_compare.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

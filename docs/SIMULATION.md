@@ -329,6 +329,9 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   stop pending/status errors, printing cancellation offline error message + archive
   reconcile/archive_updated event, non-printing archive untouched, own-only/update-all/API-key
   gates and SD-missing paths
+- `tests/test_simulator_archive_compare.py` - archive comparison fields/labels/time
+  formatting/differences, success-vs-failure correlation insights, validation, ownership and
+  API-key gates
 - `tests/test_simulator_archive_upload_bulk.py` - multi-file bulk upload validation/results/
   errors index mapping, prefer filename/printer handling, archive_created events, ownership
   and API-key gates

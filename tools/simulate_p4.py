@@ -5985,6 +5985,117 @@ def archives_export(format_: str | None, fields_csv: str | None, has_printer: bo
                  "filename": f"archives_export_{timestamp}.csv"}
 
 
+_COMPARE_FIELDS = [
+    ("layer_height", "Layer Height", "mm"),
+    ("nozzle_diameter", "Nozzle Diameter", "mm"),
+    ("bed_temperature", "Bed Temperature", "\u00b0C"),
+    ("nozzle_temperature", "Nozzle Temperature", "\u00b0C"),
+    ("filament_type", "Filament Type", None),
+    ("filament_used_grams", "Filament Used", "g"),
+    ("print_time_seconds", "Print Time", "s"),
+    ("total_layers", "Total Layers", None),
+    ("status", "Status", None),
+]
+_COMPARE_NUMERIC = {"layer_height", "nozzle_diameter", "bed_temperature", "nozzle_temperature",
+                    "filament_used_grams", "print_time_seconds", "total_layers"}
+
+
+def _compare_format_values(field: str, values: list[object]) -> list[object]:
+    out: list[object] = []
+    for value in values:
+        if value is None:
+            out.append(None)
+        elif field == "print_time_seconds":
+            hours = int(value) // 3600
+            minutes = (int(value) % 3600) // 60
+            out.append(f"{hours}h {minutes}m" if hours else f"{minutes}m")
+        elif isinstance(value, float):
+            out.append(round(value, 2))
+        else:
+            out.append(value)
+    return out
+
+
+def archives_compare(ids: list[int], owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        rows = con.execute(
+            "SELECT id, print_name, filename, status, printer_id, filament_type, created_by_id, deleted_at, "
+            "layer_height, nozzle_diameter, bed_temperature, nozzle_temperature, filament_used_grams, "
+            f"print_time_seconds, total_layers, created_at FROM print_archives WHERE id IN ({placeholders})",
+            ids).fetchall()
+    finally:
+        con.close()
+    by_id = {int(r["id"]): r for r in rows}
+    if owner_user_id is not None:
+        for archive_id in ids:
+            row = by_id.get(archive_id)
+            if row is None or row["deleted_at"] is not None or row["created_by_id"] != owner_user_id:
+                return 404, {"detail": "Archive not found"}
+    if len(by_id) != len(ids):
+        missing = set(ids) - set(by_id)
+        detail = "Archives not found: " + ("set()" if not missing else
+                                           "{" + ", ".join(str(x) for x in sorted(missing)) + "}")
+        return 400, {"detail": detail}
+    ordered = [by_id[i] for i in ids]
+    archive_info = [{
+        "id": int(a["id"]),
+        "print_name": a["print_name"] or a["filename"],
+        "status": a["status"],
+        "created_at": _iso(a["created_at"]),
+        "printer_id": int(a["printer_id"]) if a["printer_id"] is not None else None,
+        "project_name": None,
+    } for a in ordered]
+    comparison: list[dict] = []
+    differences: list[dict] = []
+    for field, label, unit in _COMPARE_FIELDS:
+        raw_values = [a[field] for a in ordered]
+        formatted = _compare_format_values(field, raw_values)
+        distinct = {str(v) for v in raw_values if v is not None}
+        has_diff = len(distinct) > 1 if distinct else False
+        item = {"field": field, "label": label, "unit": unit, "values": formatted,
+                "raw_values": raw_values, "has_difference": has_diff}
+        comparison.append(item)
+        if has_diff:
+            differences.append(item)
+    successful = [a for a in ordered if a["status"] == "completed"]
+    failed = [a for a in ordered if a["status"] == "failed"]
+    if not successful or not failed:
+        correlation: dict = {"has_both_outcomes": False,
+                             "message": "Need both successful and failed prints to analyze correlation"}
+    else:
+        insights: list[dict] = []
+        for field, label, _unit in _COMPARE_FIELDS:
+            if field == "status":
+                continue
+            sv = [a[field] for a in successful if a[field] is not None]
+            fv = [a[field] for a in failed if a[field] is not None]
+            if not sv or not fv:
+                continue
+            if isinstance(sv[0], (int, float)):
+                sa = sum(sv) / len(sv)
+                fa = sum(fv) / len(fv)
+                if abs(sa - fa) > 0.1 * max(abs(sa), abs(fa), 0.01):
+                    direction = "higher" if sa > fa else "lower"
+                    insights.append({"field": field, "label": label, "success_avg": round(sa, 2),
+                                     "failed_avg": round(fa, 2),
+                                     "insight": f"Successful prints had {direction} {label}"})
+            else:
+                sset = {str(v) for v in sv}
+                fset = {str(v) for v in fv}
+                if sset != fset:
+                    insights.append({"field": field, "label": label,
+                                     "success_values": sorted(sset), "failed_values": sorted(fset),
+                                     "insight": f"Different {label} used in successful vs failed prints"})
+        correlation = {"has_both_outcomes": True, "successful_count": len(successful),
+                       "failed_count": len(failed), "insights": insights}
+    return 200, {"archives": archive_info, "comparison": comparison, "differences": differences,
+                 "success_correlation": correlation}
+
+
 def archives_last_per_printer(owner_user_id: int | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -12692,6 +12803,28 @@ class Handler(BaseHTTPRequestHandler):
             return not (value.isdigit() and int(value) > 0)
 
         if method == "GET":
+            if segs == ["compare"]:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if "archive_ids" not in params:
+                    self._error(422, "Invalid request")
+                    return True
+                try:
+                    ids = [int(part.strip()) for part in params["archive_ids"].split(",")]
+                except ValueError:
+                    self._error(400, "Invalid archive IDs format")
+                    return True
+                if len(ids) < 2:
+                    self._error(400, "At least 2 archives required for comparison")
+                    return True
+                if len(ids) > 5:
+                    self._error(400, "Maximum 5 archives can be compared at once")
+                    return True
+                owner = None if read_all else (archive_user(caller) or -1)
+                self._result(*archives_compare(ids, owner))
+                return True
             if segs == ["export"]:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:

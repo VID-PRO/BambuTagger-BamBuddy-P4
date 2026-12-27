@@ -36,6 +36,9 @@ cJSON *bam_archives_backfill_hashes_json(int *status);
 // reads the stored 3MF, parses 3D/3dmodel.model metadata / Auxiliaries images,
 // and (PATCH) rewrites the 3MF ZIP with escaped metadata replacements.
 cJSON *bam_archives_last_per_printer_json(int64_t owner_user_id, int *status);
+// GET /archives/compare?archive_ids=... : side-by-side numeric/string field
+// comparison plus success/failure correlation (no print-log dependency).
+cJSON *bam_archives_compare_json(const int64_t *ids, size_t count, int64_t owner_user_id, int *status);
 cJSON *bam_archives_project_page_json(int64_t archive_id, int *status);
 cJSON *bam_archives_update_project_page_json(int64_t archive_id, const cJSON *body, int *status);
 cJSON *bam_archives_update_json(int64_t archive_id, const cJSON *body, int *status);

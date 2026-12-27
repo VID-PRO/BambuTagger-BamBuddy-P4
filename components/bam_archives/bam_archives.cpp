@@ -1090,6 +1090,412 @@ cJSON *bam_archives_export_csv_json(const char *format, const char *fields_csv, 
 
 namespace {
 
+struct CompareArchive {
+  int64_t id = 0;
+  std::string print_name, filename, status, filament_type, created_at;
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  bool has_created_by = false;
+  int64_t created_by_id = 0;
+  bool deleted = false;
+  bool has_layer = false, has_nozzle = false, has_bed = false, has_nozzle_t = false, has_grams = false,
+       has_time = false, has_layers = false;
+  double layer_height = 0.0, nozzle_diameter = 0.0, filament_used_grams = 0.0;
+  int64_t bed_temperature = 0, nozzle_temperature = 0, print_time_seconds = 0, total_layers = 0;
+};
+
+std::string compare_py_number(double v) {
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%.15g", v);
+  std::string s = buf;
+  if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+    s += ".0";
+  }
+  return s;
+}
+
+double compare_py_round2(double v) { return std::nearbyint(v * 100.0) / 100.0; }
+
+cJSON *compare_field_json(const char *field, const char *label, const char *unit,
+                          const std::vector<CompareArchive> &archives, bool *has_diff_out) {
+  const bool is_time = std::strcmp(field, "print_time_seconds") == 0;
+  const bool is_status = std::strcmp(field, "status") == 0;
+  cJSON *obj = cJSON_CreateObject();
+  if (obj == nullptr) return nullptr;
+  cJSON_AddStringToObject(obj, "field", field);
+  cJSON_AddStringToObject(obj, "label", label);
+  if (unit != nullptr) cJSON_AddStringToObject(obj, "unit", unit);
+  else cJSON_AddNullToObject(obj, "unit");
+  cJSON *values = cJSON_CreateArray();
+  cJSON *raw_values = cJSON_CreateArray();
+  std::vector<std::string> distinct;
+  for (const auto &a : archives) {
+    bool present = false;
+    double num = 0.0;
+    bool is_int = false;
+    int64_t ival = 0;
+    std::string text;
+    if (is_status) {
+      present = true;
+      text = a.status;
+    } else if (std::strcmp(field, "layer_height") == 0) {
+      present = a.has_layer;
+      num = a.layer_height;
+      is_int = false;
+    } else if (std::strcmp(field, "nozzle_diameter") == 0) {
+      present = a.has_nozzle;
+      num = a.nozzle_diameter;
+      is_int = false;
+    } else if (std::strcmp(field, "bed_temperature") == 0) {
+      present = a.has_bed;
+      ival = a.bed_temperature;
+      is_int = true;
+    } else if (std::strcmp(field, "nozzle_temperature") == 0) {
+      present = a.has_nozzle_t;
+      ival = a.nozzle_temperature;
+      is_int = true;
+    } else if (std::strcmp(field, "filament_type") == 0) {
+      present = true;
+      text = a.filament_type;
+    } else if (std::strcmp(field, "filament_used_grams") == 0) {
+      present = a.has_grams;
+      num = a.filament_used_grams;
+      is_int = false;
+    } else if (is_time) {
+      present = a.has_time;
+      ival = a.print_time_seconds;
+      is_int = true;
+    } else if (std::strcmp(field, "total_layers") == 0) {
+      present = a.has_layers;
+      ival = a.total_layers;
+      is_int = true;
+    }
+    if (!present) {
+      cJSON_AddItemToArray(values, cJSON_CreateNull());
+      cJSON_AddItemToArray(raw_values, cJSON_CreateNull());
+      continue;
+    }
+    std::string raw;
+    if (is_status || std::strcmp(field, "filament_type") == 0) {
+      raw = text;
+      cJSON_AddItemToArray(raw_values, cJSON_CreateString(text.c_str()));
+      if (!text.empty()) distinct.push_back(text);
+    } else if (is_int) {
+      raw = std::to_string(ival);
+      cJSON_AddItemToArray(raw_values, cJSON_CreateNumber(static_cast<double>(ival)));
+      distinct.push_back(raw);
+    } else {
+      raw = compare_py_number(num);
+      cJSON_AddItemToArray(raw_values, cJSON_CreateNumber(num));
+      distinct.push_back(raw);
+    }
+    if (is_time) {
+      const int64_t hours = ival / 3600;
+      const int64_t minutes = (ival % 3600) / 60;
+      std::string formatted = std::to_string(hours) + "h " + std::to_string(minutes) + "m";
+      if (hours == 0) formatted = std::to_string(minutes) + "m";
+      cJSON_AddItemToArray(values, cJSON_CreateString(formatted.c_str()));
+    } else if (is_int) {
+      cJSON_AddItemToArray(values, cJSON_CreateNumber(static_cast<double>(ival)));
+    } else if (!is_status && std::strcmp(field, "filament_type") != 0) {
+      cJSON_AddItemToArray(values, cJSON_CreateNumber(compare_py_round2(num)));
+    } else {
+      cJSON_AddItemToArray(values, cJSON_CreateString(text.c_str()));
+    }
+  }
+  bool has_diff = false;
+  for (size_t i = 0; i < distinct.size() && !has_diff; i++) {
+    for (size_t j = i + 1; j < distinct.size(); j++) {
+      if (distinct[i] != distinct[j]) {
+        has_diff = true;
+        break;
+      }
+    }
+  }
+  if (has_diff_out != nullptr) *has_diff_out = has_diff;
+  cJSON_AddItemToObject(obj, "values", values);
+  cJSON_AddItemToObject(obj, "raw_values", raw_values);
+  cJSON_AddBoolToObject(obj, "has_difference", has_diff);
+  return obj;
+}
+
+bool compare_is_numeric_field(const std::string &f) {
+  return f == "layer_height" || f == "nozzle_diameter" || f == "bed_temperature" || f == "nozzle_temperature" ||
+         f == "filament_used_grams" || f == "print_time_seconds" || f == "total_layers";
+}
+
+}  // namespace
+
+cJSON *bam_archives_compare_json(const int64_t *ids, size_t count, int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (ids == nullptr || count == 0) return status_error(400, "At least 2 archives required for comparison", status);
+  std::vector<CompareArchive> rows;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    std::string sql =
+        "SELECT id, print_name, filename, status, printer_id, filament_type, created_by_id, deleted_at, "
+        "layer_height, nozzle_diameter, bed_temperature, nozzle_temperature, filament_used_grams, "
+        "print_time_seconds, total_layers, created_at FROM print_archives WHERE id IN (";
+    for (size_t i = 0; i < count; i++) {
+      if (i > 0) sql += ",";
+      sql += "?";
+    }
+    sql += ");";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to compare archives", status);
+    }
+    for (size_t i = 0; i < count; i++) sqlite3_bind_int64(st, static_cast<int>(i) + 1, ids[i]);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      CompareArchive a;
+      a.id = sqlite3_column_int64(st, 0);
+      auto txt = [st](int col) -> std::string {
+        const unsigned char *t = sqlite3_column_text(st, col);
+        return t != nullptr ? std::string(reinterpret_cast<const char *>(t),
+                                          static_cast<size_t>(sqlite3_column_bytes(st, col)))
+                            : std::string();
+      };
+      a.print_name = txt(1);
+      a.filename = txt(2);
+      a.status = txt(3);
+      if (sqlite3_column_type(st, 4) != SQLITE_NULL) {
+        a.has_printer = true;
+        a.printer_id = sqlite3_column_int64(st, 4);
+      }
+      a.filament_type = txt(5);
+      if (sqlite3_column_type(st, 6) != SQLITE_NULL) {
+        a.has_created_by = true;
+        a.created_by_id = sqlite3_column_int64(st, 6);
+      }
+      a.deleted = sqlite3_column_type(st, 7) != SQLITE_NULL;
+      if (sqlite3_column_type(st, 8) != SQLITE_NULL) {
+        a.has_layer = true;
+        a.layer_height = sqlite3_column_double(st, 8);
+      }
+      if (sqlite3_column_type(st, 9) != SQLITE_NULL) {
+        a.has_nozzle = true;
+        a.nozzle_diameter = sqlite3_column_double(st, 9);
+      }
+      if (sqlite3_column_type(st, 10) != SQLITE_NULL) {
+        a.has_bed = true;
+        a.bed_temperature = sqlite3_column_int64(st, 10);
+      }
+      if (sqlite3_column_type(st, 11) != SQLITE_NULL) {
+        a.has_nozzle_t = true;
+        a.nozzle_temperature = sqlite3_column_int64(st, 11);
+      }
+      if (sqlite3_column_type(st, 12) != SQLITE_NULL) {
+        a.has_grams = true;
+        a.filament_used_grams = sqlite3_column_double(st, 12);
+      }
+      if (sqlite3_column_type(st, 13) != SQLITE_NULL) {
+        a.has_time = true;
+        a.print_time_seconds = sqlite3_column_int64(st, 13);
+      }
+      if (sqlite3_column_type(st, 14) != SQLITE_NULL) {
+        a.has_layers = true;
+        a.total_layers = sqlite3_column_int64(st, 14);
+      }
+      a.created_at = txt(15);
+      rows.push_back(std::move(a));
+    }
+    sqlite3_finalize(st);
+  }
+  if (owner_user_id != 0) {
+    for (const auto &a : rows) {
+      if (a.deleted || !a.has_created_by || a.created_by_id != owner_user_id) {
+        return status_error(404, "Archive not found", status);
+      }
+    }
+    for (size_t i = 0; i < count; i++) {
+      bool found = false;
+      for (const auto &a : rows) {
+        if (a.id == ids[i]) found = true;
+      }
+      if (!found) return status_error(404, "Archive not found", status);
+    }
+  }
+  // Match Python len(archives) != len(archive_ids) (duplicates count).
+  bool missing_some = rows.size() != count;
+  std::vector<int64_t> missing;
+  for (size_t i = 0; i < count; i++) {
+    bool found = false;
+    for (const auto &a : rows) {
+      if (a.id == ids[i]) found = true;
+    }
+    if (!found && std::find(missing.begin(), missing.end(), ids[i]) == missing.end()) missing.push_back(ids[i]);
+  }
+  if (missing_some) {
+    std::string detail = "Archives not found: ";
+    if (missing.empty()) {
+      detail += "set()";
+    } else {
+      std::sort(missing.begin(), missing.end());
+      detail += "{";
+      for (size_t i = 0; i < missing.size(); i++) {
+        if (i > 0) detail += ", ";
+        detail += std::to_string(missing[i]);
+      }
+      detail += "}";
+    }
+    return status_error(400, detail.c_str(), status);
+  }
+  std::vector<CompareArchive> ordered;
+  for (size_t i = 0; i < count; i++) {
+    for (const auto &a : rows) {
+      if (a.id == ids[i]) {
+        ordered.push_back(a);
+        break;
+      }
+    }
+  }
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) return nullptr;
+  cJSON *archives = cJSON_CreateArray();
+  for (const auto &a : ordered) {
+    cJSON *ai = cJSON_CreateObject();
+    cJSON_AddNumberToObject(ai, "id", static_cast<double>(a.id));
+    const std::string name = !a.print_name.empty() ? a.print_name : a.filename;
+    cJSON_AddStringToObject(ai, "print_name", name.c_str());
+    cJSON_AddStringToObject(ai, "status", a.status.c_str());
+    std::string created = a.created_at;
+    const size_t sp = created.find(' ');
+    if (sp != std::string::npos) created[sp] = 'T';
+    if (a.created_at.empty()) cJSON_AddNullToObject(ai, "created_at");
+    else cJSON_AddStringToObject(ai, "created_at", created.c_str());
+    if (a.has_printer) cJSON_AddNumberToObject(ai, "printer_id", static_cast<double>(a.printer_id));
+    else cJSON_AddNullToObject(ai, "printer_id");
+    cJSON_AddNullToObject(ai, "project_name");
+    cJSON_AddItemToArray(archives, ai);
+  }
+  cJSON_AddItemToObject(root, "archives", archives);
+  struct FieldDef {
+    const char *name;
+    const char *label;
+    const char *unit;
+  };
+  static const FieldDef kFields[] = {
+      {"layer_height", "Layer Height", "mm"},
+      {"nozzle_diameter", "Nozzle Diameter", "mm"},
+      {"bed_temperature", "Bed Temperature", "\xC2\xB0" "C"},
+      {"nozzle_temperature", "Nozzle Temperature", "\xC2\xB0" "C"},
+      {"filament_type", "Filament Type", nullptr},
+      {"filament_used_grams", "Filament Used", "g"},
+      {"print_time_seconds", "Print Time", "s"},
+      {"total_layers", "Total Layers", nullptr},
+      {"status", "Status", nullptr},
+  };
+  cJSON *comparison = cJSON_CreateArray();
+  cJSON *differences = cJSON_CreateArray();
+  for (const auto &f : kFields) {
+    bool has_diff = false;
+    cJSON *fo = compare_field_json(f.name, f.label, f.unit, ordered, &has_diff);
+    cJSON_AddItemToArray(comparison, fo);
+    if (has_diff) {
+      cJSON *copy = cJSON_Duplicate(fo, 1);
+      if (copy != nullptr) cJSON_AddItemToArray(differences, copy);
+    }
+  }
+  cJSON_AddItemToObject(root, "comparison", comparison);
+  cJSON_AddItemToObject(root, "differences", differences);
+  // Success/failure correlation.
+  std::vector<const CompareArchive *> successful, failed;
+  for (const auto &a : ordered) {
+    if (a.status == "completed") successful.push_back(&a);
+    else if (a.status == "failed") failed.push_back(&a);
+  }
+  cJSON *corr = cJSON_CreateObject();
+  if (successful.empty() || failed.empty()) {
+    cJSON_AddBoolToObject(corr, "has_both_outcomes", false);
+    cJSON_AddStringToObject(corr, "message", "Need both successful and failed prints to analyze correlation");
+  } else {
+    cJSON_AddBoolToObject(corr, "has_both_outcomes", true);
+    cJSON_AddNumberToObject(corr, "successful_count", static_cast<double>(successful.size()));
+    cJSON_AddNumberToObject(corr, "failed_count", static_cast<double>(failed.size()));
+    cJSON *insights = cJSON_CreateArray();
+    for (const auto &f : kFields) {
+      const std::string field = f.name;
+      if (field == "status") continue;
+      if (compare_is_numeric_field(field)) {
+        std::vector<double> sv, fv;
+        for (const auto *a : successful) {
+          if (field == "layer_height" && a->has_layer) sv.push_back(a->layer_height);
+          else if (field == "nozzle_diameter" && a->has_nozzle) sv.push_back(a->nozzle_diameter);
+          else if (field == "bed_temperature" && a->has_bed) sv.push_back(static_cast<double>(a->bed_temperature));
+          else if (field == "nozzle_temperature" && a->has_nozzle_t) sv.push_back(static_cast<double>(a->nozzle_temperature));
+          else if (field == "filament_used_grams" && a->has_grams) sv.push_back(a->filament_used_grams);
+          else if (field == "print_time_seconds" && a->has_time) sv.push_back(static_cast<double>(a->print_time_seconds));
+          else if (field == "total_layers" && a->has_layers) sv.push_back(static_cast<double>(a->total_layers));
+        }
+        for (const auto *a : failed) {
+          if (field == "layer_height" && a->has_layer) fv.push_back(a->layer_height);
+          else if (field == "nozzle_diameter" && a->has_nozzle) fv.push_back(a->nozzle_diameter);
+          else if (field == "bed_temperature" && a->has_bed) fv.push_back(static_cast<double>(a->bed_temperature));
+          else if (field == "nozzle_temperature" && a->has_nozzle_t) fv.push_back(static_cast<double>(a->nozzle_temperature));
+          else if (field == "filament_used_grams" && a->has_grams) fv.push_back(a->filament_used_grams);
+          else if (field == "print_time_seconds" && a->has_time) fv.push_back(static_cast<double>(a->print_time_seconds));
+          else if (field == "total_layers" && a->has_layers) fv.push_back(static_cast<double>(a->total_layers));
+        }
+        if (sv.empty() || fv.empty()) continue;
+        double sa = 0.0, fa = 0.0;
+        for (double v : sv) sa += v;
+        for (double v : fv) fa += v;
+        sa /= static_cast<double>(sv.size());
+        fa /= static_cast<double>(fv.size());
+        const double threshold = 0.1 * std::max({std::fabs(sa), std::fabs(fa), 0.01});
+        if (std::fabs(sa - fa) > threshold) {
+          cJSON *ins = cJSON_CreateObject();
+          cJSON_AddStringToObject(ins, "field", f.name);
+          cJSON_AddStringToObject(ins, "label", f.label);
+          cJSON_AddNumberToObject(ins, "success_avg", compare_py_round2(sa));
+          cJSON_AddNumberToObject(ins, "failed_avg", compare_py_round2(fa));
+          const std::string direction = sa > fa ? "higher" : "lower";
+          const std::string text = "Successful prints had " + direction + " " + f.label;
+          cJSON_AddStringToObject(ins, "insight", text.c_str());
+          cJSON_AddItemToArray(insights, ins);
+        }
+      } else {
+        std::vector<std::string> sv, fv;
+        for (const auto *a : successful) {
+          if (field == "filament_type") sv.push_back(a->filament_type);
+        }
+        for (const auto *a : failed) {
+          if (field == "filament_type") fv.push_back(a->filament_type);
+        }
+        if (sv.empty() || fv.empty()) continue;
+        std::vector<std::string> su(sv), fu(fv);
+        std::sort(su.begin(), su.end());
+        su.erase(std::unique(su.begin(), su.end()), su.end());
+        std::sort(fu.begin(), fu.end());
+        fu.erase(std::unique(fu.begin(), fu.end()), fu.end());
+        if (su != fu) {
+          cJSON *ins = cJSON_CreateObject();
+          cJSON_AddStringToObject(ins, "field", f.name);
+          cJSON_AddStringToObject(ins, "label", f.label);
+          cJSON *sarr = cJSON_CreateArray();
+          cJSON *farr = cJSON_CreateArray();
+          for (const auto &v : su) cJSON_AddItemToArray(sarr, cJSON_CreateString(v.c_str()));
+          for (const auto &v : fu) cJSON_AddItemToArray(farr, cJSON_CreateString(v.c_str()));
+          cJSON_AddItemToObject(ins, "success_values", sarr);
+          cJSON_AddItemToObject(ins, "failed_values", farr);
+          const std::string text = "Different " + std::string(f.label) + " used in successful vs failed prints";
+          cJSON_AddStringToObject(ins, "insight", text.c_str());
+          cJSON_AddItemToArray(insights, ins);
+        }
+      }
+    }
+    cJSON_AddItemToObject(corr, "insights", insights);
+  }
+  cJSON_AddItemToObject(root, "success_correlation", corr);
+  if (status != nullptr) *status = 200;
+  return root;
+}
+
+namespace {
+
 std::string url_quote_all(const std::string &s) {
   static const char *hex = "0123456789ABCDEF";
   std::string out;
