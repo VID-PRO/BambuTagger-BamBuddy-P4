@@ -270,6 +270,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `_source` derivation, newest active archive, `.3mf`/ZIP validation) with
       `archives:update_all`/API-key scope; simulator +
       `tests/test_simulator_archive_source_tokens.py`.
+- [x] **Phase 2c: archive F3D attachment** (`POST/GET/DELETE /api/v1/archives/{id}/f3d`,
+      `docs/ARCHIVES.md`): `.f3d` upload under `f3d/`, replacement and delete clearing
+      `f3d_path`, download with octet-stream/stored disposition, ownership/API-key gates;
+      simulator + `tests/test_simulator_archive_f3d.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

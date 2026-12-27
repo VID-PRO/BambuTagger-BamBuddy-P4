@@ -322,6 +322,9 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   unknown ids, non-pending/ownership skips, printer rebind/mismatch/same-printer/null-printer
   resolution clearing, message composition, review-gate and clears_plate pre-check permissions,
   own-only/update-all/API-key gates and SD-missing paths
+- `tests/test_simulator_archive_f3d.py` - F3D attachment upload/download/delete lifecycle
+  (extension validation, path sanitizing, replacement, missing disk/archive, clear errors),
+  read/update/delete ownership and API-key scopes, SD-missing paths
 - `tests/test_simulator_archive_source_tokens.py` - source slicer tokens (mint errors,
   download filename/suffix/content, resource/archive binding, missing disk/deleted archive),
   upload-source by name (exact, `_source` suffix, URL-encoded query, filename prefix and

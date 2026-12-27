@@ -1649,3 +1649,115 @@ cJSON *bam_archives_upload_source_by_name_json(const uint8_t *data, size_t len, 
   cJSON_AddStringToObject(resp, "archive_name", archive_name.c_str());
   return resp;
 }
+
+namespace {
+bool sql_f3d_path(sqlite3 *db, int64_t archive_id, bool *found, std::string *out) {
+  *found = false;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT f3d_path FROM print_archives WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_bind_int64(st, 1, archive_id);
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    *found = true;
+    if (out != nullptr) {
+      const unsigned char *t = sqlite3_column_text(st, 0);
+      *out = t != nullptr ? reinterpret_cast<const char *>(t) : "";
+    }
+  }
+  sqlite3_finalize(st);
+  return true;
+}
+}  // namespace
+
+bool bam_archives_read_f3d_file(int64_t archive_id, std::string *bytes, std::string *filename, int *status) {
+  if (status != nullptr) *status = 503;
+  if (!s_initialized) return false;
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return false;
+  bool found = false;
+  std::string rel;
+  if (!sql_f3d_path(db, archive_id, &found, &rel)) return false;
+  if (!found) return false;
+  if (rel.empty()) {
+    if (status != nullptr) *status = 404;
+    return false;
+  }
+  std::string data;
+  if (!read_file(full_path(rel), &data)) {
+    if (status != nullptr) *status = 410;
+    return false;
+  }
+  if (bytes != nullptr) *bytes = data;
+  if (filename != nullptr) *filename = source_basename(rel);
+  if (status != nullptr) *status = 200;
+  return true;
+}
+
+cJSON *bam_archives_upload_f3d_json(int64_t archive_id, const uint8_t *data, size_t len, const char *filename,
+                                    int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, "Archive storage not ready", status);
+  std::string safe = source_basename(filename != nullptr ? filename : "");
+  if (safe.size() < 4 || safe.compare(safe.size() - 4, 4, ".f3d") != 0) {
+    return status_error(400, "File must be a .f3d file", status);
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  ArchiveRow a;
+  if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+  const std::string f3d_dir = join_rel(dirname_of(a.file_path), "f3d");
+  mkdir_p_full(f3d_dir);
+  const std::string rel = join_rel(f3d_dir, safe);
+  bool found = false;
+  std::string old_rel;
+  sql_f3d_path(db, archive_id, &found, &old_rel);
+  if (!old_rel.empty()) unlink(full_path(old_rel).c_str());
+  if (!write_file(full_path(rel), data != nullptr ? data : reinterpret_cast<const uint8_t *>(""), len)) {
+    return status_error(500, "Failed to save F3D file", status);
+  }
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "UPDATE print_archives SET f3d_path = ?1 WHERE id = ?2;", -1, &st, nullptr) != SQLITE_OK)
+    return status_error(500, "Failed to save F3D file", status);
+  sqlite3_bind_text(st, 1, rel.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(st, 2, archive_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) return status_error(500, "Failed to save F3D file", status);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "uploaded");
+  cJSON_AddStringToObject(o, "f3d_path", rel.c_str());
+  cJSON_AddStringToObject(o, "filename", safe.c_str());
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_delete_f3d_json(int64_t archive_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, "Archive storage not ready", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  bool found = false;
+  std::string rel;
+  if (!sql_f3d_path(db, archive_id, &found, &rel)) return status_error(500, "Failed to delete F3D file", status);
+  if (!found) return status_error(404, "Archive not found", status);
+  if (rel.empty()) return status_error(404, "No F3D file attached to this archive", status);
+  unlink(full_path(rel).c_str());
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "UPDATE print_archives SET f3d_path = NULL WHERE id = ?1;", -1, &st, nullptr) !=
+      SQLITE_OK) {
+    return status_error(500, "Failed to delete F3D file", status);
+  }
+  sqlite3_bind_int64(st, 1, archive_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) return status_error(500, "Failed to delete F3D file", status);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "deleted");
+  if (status != nullptr) *status = 200;
+  return o;
+}

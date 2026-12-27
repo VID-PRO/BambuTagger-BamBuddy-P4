@@ -2362,6 +2362,31 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "image/png");
     return httpd_resp_send(req, thumb.empty() ? nullptr : reinterpret_cast<const char *>(thumb.data()), thumb.size());
   }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "f3d") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    std::string bytes, filename;
+    int rst = 0;
+    if (!bam_archives_read_f3d_file(id, &bytes, &filename, &rst)) {
+      if (rst == 503) return send_error_json(req, 503, "Archive storage not ready");
+      if (rst == 410) return send_error_json(req, 404, "F3D file not found on disk");
+      return send_error_json(req, 404, "No F3D file attached to this archive");
+    }
+    std::string safe_name;
+    for (unsigned char c : filename) {
+      if (c >= 0x20 && c != 0x7F && c != '"' && c != '\\') safe_name += static_cast<char>(c);
+    }
+    httpd_resp_set_type(req, "application/octet-stream");
+    char disp[400];
+    snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", safe_name.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
   if (segs.size() == 4 && parse_positive_id(segs[0], &id) && segs[1] == "source-dl") {
     if (!bam_auth_verify_slicer_token(segs[2].c_str(), "source", id, false)) {
       return send_error_json(req, 403, "Invalid or expired download token");
@@ -2640,6 +2665,17 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "f3d") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    int status = 500;
+    cJSON *resp = bam_archives_delete_f3d_json(id, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "source") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -2688,6 +2724,28 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "f3d") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+    if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
+      return send_error_json(req, 413, "File too large");
+    }
+    std::string body;
+    if (!read_body_limit(req, kMaxArchiveUploadBytes, body)) return send_error_json(req, 400, "Invalid request body");
+    MultipartFile part;
+    if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part)) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    int status = 500;
+    cJSON *resp = bam_archives_upload_f3d_json(id, reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                               part.filename.c_str(), &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "source-slicer-token") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

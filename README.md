@@ -436,6 +436,11 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   by exact `print_name`, filename prefix, then case-insensitive `print_name` substring with
   `_source` derivation and `.3mf`/ZIP validation, `archives:update_all`/`can_manage_archives`
   gates; simulator + `tests/test_simulator_archive_source_tokens.py`
+- [x] Archive F3D attachment (`POST/GET/DELETE /api/v1/archives/{id}/f3d`; schema stays
+  v15 / 30 tables): `.f3d` multipart upload under `<archive dir>/f3d/` with replacement and
+  old-file cleanup, download with octet-stream/stored basename disposition, delete clearing
+  `f3d_path`, visibility/ownership/API-key scopes; simulator +
+  `tests/test_simulator_archive_f3d.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

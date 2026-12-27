@@ -75,5 +75,11 @@ cJSON *bam_archives_delete_source_json(int64_t archive_id, int *status);
 // prefix, then print_name substring, case-insensitive).
 cJSON *bam_archives_upload_source_by_name_json(const uint8_t *data, size_t len, const char *filename,
                                                const char *print_name, int *status);
+// Fusion 360 design (.f3d) attachment: upload (basename .f3d, stored under
+// <archive dir>/f3d/), read (404 no attached / 410 missing bytes) and delete.
+bool bam_archives_read_f3d_file(int64_t archive_id, std::string *bytes, std::string *filename, int *status);
+cJSON *bam_archives_upload_f3d_json(int64_t archive_id, const uint8_t *data, size_t len, const char *filename,
+                                    int *status);
+cJSON *bam_archives_delete_f3d_json(int64_t archive_id, int *status);
 }
 #endif

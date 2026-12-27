@@ -12261,6 +12261,32 @@ class Handler(BaseHTTPRequestHandler):
                     "variable_layer_height": req["variable_layer_height"],
                 })
                 return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "f3d":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                con = db_connect()
+                try:
+                    frow = con.execute("SELECT f3d_path FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+                finally:
+                    con.close()
+                rel = frow["f3d_path"] if frow is not None else None
+                if not rel:
+                    self._error(404, "No F3D file attached to this archive")
+                    return True
+                fpath = SIM_DATA / rel
+                if not fpath.is_file():
+                    self._error(404, "F3D file not found on disk")
+                    return True
+                disp = os.path.basename(rel)
+                safe = "".join(ch for ch in disp if ord(ch) >= 0x20 and ord(ch) != 0x7F and ch not in '"\\')
+                send_binary(fpath.read_bytes(), "application/octet-stream", {
+                    "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
+                return True
             if len(segs) == 4 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source-dl":
                 archive_id = int(segs[0])
                 if not verify_slicer_download_token(unquote(segs[2]), "source", archive_id, single_use=False):
@@ -12570,6 +12596,30 @@ class Handler(BaseHTTPRequestHandler):
             self._result(*archives_update(archive_id, payload))
             return True
         if method == "DELETE":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "f3d":
+                archive_id = int(segs[0])
+                access = ownership("archives:delete_all", "archives:delete_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                con = db_connect()
+                try:
+                    frow = con.execute("SELECT f3d_path FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+                    rel = frow["f3d_path"] if frow is not None else None
+                    if not rel:
+                        self._error(404, "No F3D file attached to this archive")
+                        return True
+                    fpath = SIM_DATA / rel
+                    if fpath.is_file():
+                        fpath.unlink()
+                    con.execute("UPDATE print_archives SET f3d_path = NULL WHERE id = ?", (archive_id,))
+                    con.commit()
+                finally:
+                    con.close()
+                self._result(200, {"status": "deleted"})
+                return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source":
                 archive_id = int(segs[0])
                 access = ownership("archives:delete_all", "archives:delete_own")
@@ -12634,6 +12684,68 @@ class Handler(BaseHTTPRequestHandler):
                 if payload is None:
                     return True
                 self._result(*archive_purge_execute(payload))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "f3d":
+                archive_id = int(segs[0])
+                access = ownership("archives:update_all", "archives:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                if length > _ARCHIVE_MAX_UPLOAD:
+                    self._error(413, "File too large")
+                    return True
+                raw = self.rfile.read(length)
+                upload = None
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " + self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                        b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                    if message.is_multipart():
+                        for part in message.get_payload():
+                            if part.get_param("name", header="content-disposition") == "file":
+                                upload = (part.get_filename(), part.get_payload(decode=True))
+                                break
+                except Exception:
+                    upload = None
+                if upload is None or upload[0] is None or upload[1] is None:
+                    self._error(400, "Invalid request body")
+                    return True
+                safe = str(upload[0]).replace("\\", "/").rsplit("/", 1)[-1]
+                if not safe.endswith(".f3d"):
+                    self._error(400, "File must be a .f3d file")
+                    return True
+                con = db_connect()
+                try:
+                    arow = con.execute("SELECT file_path, f3d_path FROM print_archives WHERE id = ?",
+                                       (archive_id,)).fetchone()
+                    if arow is None:
+                        self._error(404, "Archive not found")
+                        return True
+                    base_dir = os.path.dirname(arow["file_path"] or "archives/x").replace("\\", "/")
+                    f3d_dir = (base_dir + "/f3d") if base_dir else "archive/no_source/" + str(archive_id) + "/f3d"
+                    rel = f3d_dir + "/" + safe
+                    target = SIM_DATA / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    old_rel = arow["f3d_path"]
+                    if old_rel:
+                        old_path = SIM_DATA / old_rel
+                        if old_path.is_file():
+                            old_path.unlink()
+                    target.write_bytes(upload[1])
+                    con.execute("UPDATE print_archives SET f3d_path = ? WHERE id = ?", (rel, archive_id))
+                    con.commit()
+                finally:
+                    con.close()
+                self._result(200, {"status": "uploaded", "f3d_path": rel, "filename": safe})
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source-slicer-token":
                 archive_id = int(segs[0])
