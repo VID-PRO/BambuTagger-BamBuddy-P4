@@ -402,6 +402,39 @@ bool archive_bool_setting(const char *key, bool fallback) {
   return to_lower_ascii(raw) == "true";
 }
 
+// Printer scope (#1727) resolved while the storage lock is held.
+struct PrinterScopeFilter {
+  bool unrestricted = false;
+  std::vector<int64_t> ids;  // sorted when restricted
+
+  void load_locked(const bam_auth_caller_t *caller) {
+    bool flag = false;
+    std::vector<int64_t> raw;
+    if (!bam_auth_printer_scope_ids_locked(caller, &flag, &raw)) {
+      flag = false;
+      raw.clear();
+    }
+    if (flag) {
+      unrestricted = true;
+      ids.clear();
+      return;
+    }
+    std::sort(raw.begin(), raw.end());
+    raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+    unrestricted = false;
+    ids = std::move(raw);
+  }
+
+  // NULL printer ids are no one's: callers choose strict/non-strict per route.
+  bool allows_nullable(bool has_printer, int64_t printer_id) const {
+    if (unrestricted || !has_printer) return true;
+    return std::binary_search(ids.begin(), ids.end(), printer_id);
+  }
+  bool allows_id(int64_t printer_id) const {
+    return unrestricted || std::binary_search(ids.begin(), ids.end(), printer_id);
+  }
+};
+
 }  // namespace
 
 extern "C" {
@@ -3546,7 +3579,8 @@ cJSON *bam_archives_merge_json(const cJSON *body, int *status) {
 cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,
                                const char *created_by_username, const char *status_filter, const char *date_from,
                                const char *date_to, int limit, int offset, const char *sort_by,
-                               const char *sort_dir, int64_t owner_user_id, int *status) {
+                               const char *sort_dir, int64_t owner_user_id, const bam_auth_caller_t *caller,
+                               int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (limit < 1 || limit > 500 || offset < 0) return status_error(422, "Invalid request", status);
@@ -3616,6 +3650,21 @@ cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t pri
       cJSON_Delete(root);
       return status_error(503, kStorageNotReadyDetail, status);
     }
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
+    if (!scope.unrestricted) {
+      if (scope.ids.empty()) {
+        where += " AND printer_id IS NULL";
+      } else {
+        where += " AND (printer_id IS NULL OR printer_id IN (";
+        for (size_t i = 0; i < scope.ids.size(); i++) {
+          if (i != 0) where += ",";
+          where += "?";
+          binds.push_back({true, scope.ids[i], ""});
+        }
+        where += "))";
+      }
+    }
     auto bind_all = [&binds](sqlite3_stmt *st) {
       for (size_t i = 0; i < binds.size(); i++) {
         const int idx = static_cast<int>(i) + 1;
@@ -3677,19 +3726,21 @@ cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t pri
 }
 
 cJSON *bam_print_log_patch_json(int64_t entry_id, const cJSON *body, bool can_modify_all, int64_t user_id,
-                                int *status) {
+                                const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   bool has_archive = false;
   int64_t archive_id = 0;
   {
     sqlite3_stmt *st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT archive_id, created_by_id FROM print_log_entries WHERE id = ?1 AND "
-                               "status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT archive_id, created_by_id, printer_id FROM print_log_entries WHERE id = ?1 "
+                               "AND status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
       return status_error(500, "Failed to load print log entry", status);
     }
     sqlite3_bind_int64(st, 1, entry_id);
@@ -3701,7 +3752,12 @@ cJSON *bam_print_log_patch_json(int64_t entry_id, const cJSON *body, bool can_mo
     archive_id = sqlite3_column_int64(st, 0);
     const bool has_owner = sqlite3_column_type(st, 1) != SQLITE_NULL;
     const int64_t owner = sqlite3_column_int64(st, 1);
+    const bool has_printer = sqlite3_column_type(st, 2) != SQLITE_NULL;
+    const int64_t printer = sqlite3_column_int64(st, 2);
     sqlite3_finalize(st);
+    if (!scope.allows_nullable(has_printer, printer)) {
+      return status_error(404, "Print log entry not found", status);
+    }
     if (!can_modify_all && (!has_owner || owner != user_id)) {
       return status_error(403, "You can only update your own print log entries", status);
     }
@@ -3785,16 +3841,19 @@ cJSON *bam_print_log_patch_json(int64_t entry_id, const cJSON *body, bool can_mo
   return out;
 }
 
-cJSON *bam_print_log_delete_json(int64_t entry_id, bool can_modify_all, int64_t user_id, int *status) {
+cJSON *bam_print_log_delete_json(int64_t entry_id, bool can_modify_all, int64_t user_id,
+                                 const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   {
     sqlite3_stmt *st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT created_by_id FROM print_log_entries WHERE id = ?1 AND status != 'running';", -1,
-                           &st, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT created_by_id, printer_id FROM print_log_entries WHERE id = ?1 AND "
+                               "status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
       return status_error(500, "Failed to delete print log entry", status);
     }
     sqlite3_bind_int64(st, 1, entry_id);
@@ -3804,7 +3863,12 @@ cJSON *bam_print_log_delete_json(int64_t entry_id, bool can_modify_all, int64_t 
     }
     const bool has_owner = sqlite3_column_type(st, 0) != SQLITE_NULL;
     const int64_t owner = sqlite3_column_int64(st, 0);
+    const bool has_printer = sqlite3_column_type(st, 1) != SQLITE_NULL;
+    const int64_t printer = sqlite3_column_int64(st, 1);
     sqlite3_finalize(st);
+    if (!scope.allows_nullable(has_printer, printer)) {
+      return status_error(404, "Print log entry not found", status);
+    }
     if (!can_modify_all && (!has_owner || owner != user_id)) {
       return status_error(403, "You can only delete your own print log entries", status);
     }
@@ -3825,19 +3889,39 @@ cJSON *bam_print_log_delete_json(int64_t entry_id, bool can_modify_all, int64_t 
   return o;
 }
 
-cJSON *bam_print_log_clear_json(int *status) {
+cJSON *bam_print_log_clear_json(const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
-  int deleted = 0;
-  if (sqlite3_exec(db, "DELETE FROM print_log_entries WHERE status != 'running';", nullptr, nullptr, nullptr) ==
-      SQLITE_OK) {
-    deleted = sqlite3_changes(db);
-  } else {
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
+  std::string sql = "DELETE FROM print_log_entries WHERE status != 'running'";
+  if (!scope.unrestricted) {
+    if (scope.ids.empty()) {
+      sql += " AND printer_id IS NULL";
+    } else {
+      sql += " AND (printer_id IS NULL OR printer_id IN (";
+      for (size_t i = 0; i < scope.ids.size(); i++) {
+        if (i != 0) sql += ",";
+        sql += "?";
+      }
+      sql += "))";
+    }
+  }
+  sql += ";";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
     return status_error(500, "Failed to clear print log", status);
   }
+  for (size_t i = 0; i < scope.ids.size() && !scope.unrestricted; i++) {
+    sqlite3_bind_int64(st, static_cast<int>(i) + 1, scope.ids[i]);
+  }
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  const int deleted = ok ? sqlite3_changes(db) : 0;
+  sqlite3_finalize(st);
+  if (!ok) return status_error(500, "Failed to clear print log", status);
   cJSON *o = cJSON_CreateObject();
   if (o == nullptr) return nullptr;
   cJSON_AddNumberToObject(o, "deleted", deleted);
@@ -3845,7 +3929,8 @@ cJSON *bam_print_log_clear_json(int *status) {
   return o;
 }
 
-bool bam_print_log_thumbnail(int64_t entry_id, bool read_all, int64_t user_id, std::string *bytes, int *status) {
+bool bam_print_log_thumbnail(int64_t entry_id, bool read_all, int64_t user_id, const bam_auth_caller_t *caller,
+                             std::string *bytes, int *status) {
   if (status != nullptr) *status = 404;
   if (!s_initialized) {
     if (status != nullptr) *status = 503;
@@ -3857,13 +3942,15 @@ bool bam_print_log_thumbnail(int64_t entry_id, bool read_all, int64_t user_id, s
     if (status != nullptr) *status = 503;
     return false;
   }
-  bool has_path = false, has_owner = false;
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
+  bool has_path = false, has_owner = false, has_printer = false;
   std::string thumb_path;
-  int64_t owner = 0;
+  int64_t owner = 0, printer = 0;
   {
     sqlite3_stmt *st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT thumbnail_path, created_by_id FROM print_log_entries WHERE id = ?1 AND "
-                               "status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT thumbnail_path, created_by_id, printer_id FROM print_log_entries WHERE id = ?1 "
+                               "AND status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
       return false;
     }
     sqlite3_bind_int64(st, 1, entry_id);
@@ -3878,8 +3965,11 @@ bool bam_print_log_thumbnail(int64_t entry_id, bool read_all, int64_t user_id, s
     }
     has_owner = sqlite3_column_type(st, 1) != SQLITE_NULL;
     owner = sqlite3_column_int64(st, 1);
+    has_printer = sqlite3_column_type(st, 2) != SQLITE_NULL;
+    printer = sqlite3_column_int64(st, 2);
     sqlite3_finalize(st);
   }
+  if (!scope.allows_nullable(has_printer, printer)) return false;
   if (!has_path || thumb_path.empty()) return false;
   if (!read_all && (!has_owner || owner != user_id)) return false;
   struct stat sb = {};

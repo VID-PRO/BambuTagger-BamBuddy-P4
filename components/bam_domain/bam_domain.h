@@ -61,9 +61,12 @@ cJSON *bam_filaments_calculate_cost_json(int64_t filament_id, double weight_gram
 cJSON *bam_filaments_seed_defaults_json(int *status);
 
 // /api/v1/inventory/assignments (Phase 2b, AMS slot assignments)
-cJSON *bam_assignments_list_json(bool has_printer_filter, int64_t printer_id, int *status);
-cJSON *bam_assignments_create_json(int64_t assigned_by_user_id, const cJSON *body, int *status);
-cJSON *bam_assignments_delete_json(int64_t printer_id, int64_t ams_id, int64_t tray_id, int *status);
+cJSON *bam_assignments_list_json(const bam_auth_caller_t *caller, bool has_printer_filter, int64_t printer_id,
+                                 int *status);
+cJSON *bam_assignments_create_json(const bam_auth_caller_t *caller, int64_t assigned_by_user_id, const cJSON *body,
+                                   int *status);
+cJSON *bam_assignments_delete_json(const bam_auth_caller_t *caller, int64_t printer_id, int64_t ams_id,
+                                   int64_t tray_id, int *status);
 
 // /api/v1/printer-locations (Phase 2b, upstream #2962; gated by printers:read/update)
 cJSON *bam_printer_locations_list_json(const bam_auth_caller_t *caller, int *status);

@@ -1279,8 +1279,9 @@ esp_err_t spools_action_post_handler(httpd_req_t *req) {
 
 esp_err_t assignments_list_handler(httpd_req_t *req) {
   static const char *const perms[] = {"inventory:view_assignments"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   bool has_filter = false;
   int64_t printer_id = 0;
   std::string pid_s;
@@ -1289,7 +1290,7 @@ esp_err_t assignments_list_handler(httpd_req_t *req) {
     has_filter = true;
   }
   int status = 500;
-  cJSON *resp = bam_assignments_list_json(has_filter, printer_id, &status);
+  cJSON *resp = bam_assignments_list_json(&caller, has_filter, printer_id, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -1301,7 +1302,7 @@ esp_err_t assignments_create_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_assignments_create_json(caller.has_user ? caller.user_id : 0, doc, &status);
+  cJSON *resp = bam_assignments_create_json(&caller, caller.has_user ? caller.user_id : 0, doc, &status);
   cJSON_Delete(doc);
   return send_api_result(req, resp, status, false);
 }
@@ -1314,10 +1315,11 @@ esp_err_t assignments_delete_handler(httpd_req_t *req) {
     return send_error_json(req, 404, "Not Found");
   }
   static const char *const perms[] = {"inventory:update"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_assignments_delete_json(printer_id, ams_id, tray_id, &status);
+  cJSON *resp = bam_assignments_delete_json(&caller, printer_id, ams_id, tray_id, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -1455,20 +1457,23 @@ esp_err_t maintenance_restore_defaults_handler(httpd_req_t *req) {
 
 esp_err_t maintenance_overview_handler(httpd_req_t *req) {
   static const char *const perms[] = {"maintenance:read"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_maintenance_overview_json(&status);
+  cJSON *resp = bam_maintenance_overview_json(&caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
 esp_err_t maintenance_log_export_handler(httpd_req_t *req) {
   static const char *const perms[] = {"maintenance:read"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
   std::string csv, filename;
-  if (!bam_maintenance_log_export_csv(false, 0, &csv, &filename, &status)) {
+  if (!bam_maintenance_log_export_csv(false, 0, &caller, &csv, &filename, &status)) {
+    if (status == 404) return send_error_json(req, 404, "Printer not found");
     return send_error_json(req, 500, "Failed to export maintenance log");
   }
   httpd_resp_set_type(req, "text/csv; charset=utf-8");
@@ -1480,10 +1485,11 @@ esp_err_t maintenance_log_export_handler(httpd_req_t *req) {
 
 esp_err_t maintenance_summary_handler(httpd_req_t *req) {
   static const char *const perms[] = {"maintenance:read"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_maintenance_summary_json(&status);
+  cJSON *resp = bam_maintenance_summary_json(&caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -1494,13 +1500,14 @@ esp_err_t maintenance_printers_get_handler(httpd_req_t *req) {
     return send_error_json(req, 404, "Not Found");
   }
   static const char *const perms[] = {"maintenance:read"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
   cJSON *resp = nullptr;
   if (segs.size() == 4 && segs[2] == "log" && segs[3] == "export") {
     std::string csv, filename;
-    if (!bam_maintenance_log_export_csv(true, printer_id, &csv, &filename, &status)) {
+    if (!bam_maintenance_log_export_csv(true, printer_id, &caller, &csv, &filename, &status)) {
       return send_error_json(req, status == 404 ? 404 : 500, status == 404 ? "Printer not found" : "Failed to export maintenance log");
     }
     httpd_resp_set_type(req, "text/csv; charset=utf-8");
@@ -1510,7 +1517,7 @@ esp_err_t maintenance_printers_get_handler(httpd_req_t *req) {
     return httpd_resp_send(req, csv.data(), csv.size());
   }
   if (segs.size() == 2) {
-    resp = bam_maintenance_printer_overview_json(printer_id, &status);
+    resp = bam_maintenance_printer_overview_json(printer_id, &caller, &status);
   } else if (segs.size() == 3 && segs[2] == "log") {
     int limit = 50, offset = 0;
     std::string v;
@@ -1528,7 +1535,7 @@ esp_err_t maintenance_printers_get_handler(httpd_req_t *req) {
       if (end == v.c_str() || *end != '\0' || parsed < 0) return send_error_json(req, 422, "Invalid request");
       offset = static_cast<int>(parsed);
     }
-    resp = bam_maintenance_printer_log_json(printer_id, limit, offset, &status);
+    resp = bam_maintenance_printer_log_json(printer_id, limit, offset, &caller, &status);
   } else {
     return send_error_json(req, 404, "Not Found");
   }
@@ -1543,10 +1550,11 @@ esp_err_t maintenance_printers_post_handler(httpd_req_t *req) {
     return send_error_json(req, 404, "Not Found");
   }
   static const char *const perms[] = {"maintenance:create"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_maintenance_assign_json(printer_id, type_id, &status);
+  cJSON *resp = bam_maintenance_assign_json(printer_id, type_id, &caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -1558,12 +1566,13 @@ esp_err_t maintenance_printers_patch_handler(httpd_req_t *req) {
     return send_error_json(req, 404, "Not Found");
   }
   static const char *const perms[] = {"maintenance:update"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   double total_hours = 0.0;
   if (!parse_double_query(req, "total_hours", &total_hours)) return send_error_json(req, 422, "Invalid request");
   int status = 500;
-  cJSON *resp = bam_maintenance_printer_hours_set_json(printer_id, total_hours, &status);
+  cJSON *resp = bam_maintenance_printer_hours_set_json(printer_id, total_hours, &caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -1574,10 +1583,11 @@ esp_err_t maintenance_items_get_handler(httpd_req_t *req) {
     return send_error_json(req, 404, "Not Found");
   }
   static const char *const perms[] = {"maintenance:read"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_maintenance_item_history_json(item_id, &status);
+  cJSON *resp = bam_maintenance_item_history_json(item_id, &caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -1588,12 +1598,13 @@ esp_err_t maintenance_items_patch_handler(httpd_req_t *req) {
     return send_error_json(req, 404, "Not Found");
   }
   static const char *const perms[] = {"maintenance:update"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_maintenance_item_update_json(item_id, doc, &status);
+  cJSON *resp = bam_maintenance_item_update_json(item_id, &caller, doc, &status);
   cJSON_Delete(doc);
   return send_api_result(req, resp, status, false);
 }
@@ -1605,10 +1616,11 @@ esp_err_t maintenance_items_delete_handler(httpd_req_t *req) {
     return send_error_json(req, 404, "Not Found");
   }
   static const char *const perms[] = {"maintenance:delete"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_maintenance_item_remove_json(item_id, &status);
+  cJSON *resp = bam_maintenance_item_remove_json(item_id, &caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -1641,11 +1653,12 @@ esp_err_t maintenance_log_delete_handler(httpd_req_t *req) {
   const bool all_cleanup = segs.size() == 1 && segs[0] == "log";
   if (!printer_cleanup && !entry_delete && !all_cleanup) return send_error_json(req, 404, "Not Found");
   static const char *const perms[] = {"maintenance:delete"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
   if (entry_delete) {
-    cJSON *resp = bam_maintenance_log_delete_entry_json(entry_id, &status);
+    cJSON *resp = bam_maintenance_log_delete_entry_json(entry_id, &caller, &status);
     return send_api_result(req, resp, status, false);
   }
   std::string days_s;
@@ -1655,7 +1668,8 @@ esp_err_t maintenance_log_delete_handler(httpd_req_t *req) {
   if (end == days_s.c_str() || *end != '\0' || days < 1 || days > 36500) {
     return send_error_json(req, 422, "Invalid request");
   }
-  cJSON *resp = bam_maintenance_log_delete_older_json(printer_cleanup, printer_id, static_cast<int>(days), &status);
+  cJSON *resp = bam_maintenance_log_delete_older_json(printer_cleanup, printer_id, static_cast<int>(days), &caller,
+                                                      &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -1742,6 +1756,7 @@ struct OwnershipAccess {
   int64_t user_id = 0;
   bool auth_enabled = false;
   bool via_api_key = false;
+  bam_auth_caller_t caller = {};
 };
 
 std::string archive_lower(std::string s) {
@@ -1767,6 +1782,7 @@ bool ownership_gate(httpd_req_t *req, const char *all_perm, const char *own_perm
     out->user_id = caller.has_user ? caller.user_id : 0;
     out->auth_enabled = caller.auth_enabled;
     out->via_api_key = caller.via_api_key;
+    out->caller = caller;
     return true;
   }
   // Only a permission failure falls through to the own-permission check;
@@ -1785,6 +1801,7 @@ bool ownership_gate(httpd_req_t *req, const char *all_perm, const char *own_perm
     out->user_id = own_caller.has_user ? own_caller.user_id : 0;
     out->auth_enabled = own_caller.auth_enabled;
     out->via_api_key = own_caller.via_api_key;
+    out->caller = own_caller;
     return true;
   }
   if (status != 403) {
@@ -1951,6 +1968,10 @@ bool archive_thumbnail_access(httpd_req_t *req, OwnershipAccess *out, esp_err_t 
       out->read_all = read_all;
       out->user_id = uid;
       out->auth_enabled = true;
+      out->caller.auth_enabled = true;
+      out->caller.via_jwt = true;
+      out->caller.has_user = true;
+      out->caller.user_id = uid;
       return true;
     }
     if (rc == 401) {
@@ -4446,6 +4467,10 @@ bool library_thumbnail_access(httpd_req_t *req, OwnershipAccess *out, esp_err_t 
       out->read_all = read_all;
       out->user_id = uid;
       out->auth_enabled = true;
+      out->caller.auth_enabled = true;
+      out->caller.via_jwt = true;
+      out->caller.has_user = true;
+      out->caller.user_id = uid;
       return true;
     }
     if (rc == 401) {
@@ -6094,7 +6119,8 @@ esp_err_t print_log_get_handler(httpd_req_t *req) {
     if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
     std::string bytes;
     int st = 404;
-    if (!bam_print_log_thumbnail(id, access.read_all, access.user_id > 0 ? access.user_id : 0, &bytes, &st)) {
+    if (!bam_print_log_thumbnail(id, access.read_all, access.user_id > 0 ? access.user_id : 0, &access.caller,
+                                 &bytes, &st)) {
       if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
       if (st == 410) return send_error_json(req, 404, "Thumbnail file not found");
       return send_error_json(req, 404, "Thumbnail not found");
@@ -6154,7 +6180,8 @@ esp_err_t print_log_get_handler(httpd_req_t *req) {
                                         has_status ? st_filter.c_str() : nullptr,
                                         has_from ? date_from.c_str() : nullptr,
                                         has_to ? date_to.c_str() : nullptr, static_cast<int>(limit64),
-                                        static_cast<int>(offset64), sb.c_str(), sd.c_str(), owner, &status);
+                                        static_cast<int>(offset64), sb.c_str(), sd.c_str(), owner, &access.caller,
+                                        &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -6168,7 +6195,8 @@ esp_err_t print_log_patch_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_print_log_patch_json(id, doc, access.read_all, access.user_id > 0 ? access.user_id : 0, &status);
+  cJSON *resp = bam_print_log_patch_json(id, doc, access.read_all, access.user_id > 0 ? access.user_id : 0,
+                                         &access.caller, &status);
   cJSON_Delete(doc);
   return send_api_result(req, resp, status, false);
 }
@@ -6178,9 +6206,10 @@ esp_err_t print_log_delete_handler(httpd_req_t *req) {
   if (segs.empty()) {
     static const char *const perms[] = {"archives:delete_all"};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    bam_auth_caller_t caller = {};
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
     int status = 500;
-    cJSON *resp = bam_print_log_clear_json(&status);
+    cJSON *resp = bam_print_log_clear_json(&caller, &status);
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
@@ -6189,7 +6218,8 @@ esp_err_t print_log_delete_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_print_log_delete_json(id, access.read_all, access.user_id > 0 ? access.user_id : 0, &status);
+  cJSON *resp = bam_print_log_delete_json(id, access.read_all, access.user_id > 0 ? access.user_id : 0,
+                                          &access.caller, &status);
   return send_api_result(req, resp, status, false);
 }
 

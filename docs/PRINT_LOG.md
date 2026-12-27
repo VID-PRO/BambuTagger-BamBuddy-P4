@@ -29,6 +29,14 @@ path here.
 | `DELETE` | `/api/v1/print-log` (and `/print-log/`) | `archives:delete_all` (direct; API keys `can_manage_archives`) | Deletes every finished log row (`status != 'running'`); running rows survive. Returns `{"deleted": N}`; archives/queue untouched |
 | `GET` | `/api/v1/print-log/{id}/thumbnail` | media token (`?token=`) or `archives:read_all` / `archives:read_own` | Entry must exist, not be `running`, have a `thumbnail_path`, and be visible to read-own callers (`created_by_id` match, ownerless hidden), else `404 Thumbnail not found`. Missing file -> NULLs `thumbnail_path` (self-heal) and answers `404 Thumbnail file not found`. Serves bytes as `image/png` with `Cache-Control: public, max-age=86400` |
 
+Printer scope (#1727, auth enabled): the list and the clear route apply the non-strict scope
+filter `printer_id IS NULL OR printer_id IN (<scope>)`, so entries of deleted printers stay
+visible/clearable; single-entry PATCH/DELETE and the thumbnail require
+`scope.allows(entry.printer_id)` (an out-of-scope id answers the same
+`404 Print log entry not found` / `404 Thumbnail not found` as a missing one; a NULL printer id
+is allowed). Media-token thumbnail callers resolve the token user's scope; API keys intersect
+their `printer_ids` with their owner's scope.
+
 `PrintLogEntrySchema` fields: `id, archive_id, queue_item_id, print_name, plate_id,
 printer_name, printer_id, status, started_at, completed_at, duration_seconds,
 filament_type, filament_color, filament_used_grams, cost, energy_kwh, energy_cost,

@@ -442,9 +442,11 @@ not in the public `/api/v1/settings` subset.
   (`group_locations`); API keys: own `printer_ids` ∩ owner scope (ownerless key: own list).
   Out-of-scope printer ids are `404 Printer not found`; a limited caller cannot rename/delete a
   location holding out-of-scope printers (`403`), and assign drops out-of-scope ids as missing
-  `404`. Remaining route families (archives/queue/library/projects/print_log/inventory/
-  maintenance, WebSocket event filtering) and filament rules policies (`/auth/me`
-  `filament_policies` stays `null`) are follow-up slices.
+  `404`. Also enforced for print log, maintenance (overview/summary, per-printer routes,
+  items/history, log export/cleanup) and inventory AMS assignments. Remaining route families
+  (archives/queue/library/projects/remaining inventory/filament endpoints, WebSocket event
+  filtering) and filament rules policies (`/auth/me` `filament_policies` stays `null`) are
+  follow-up slices.
 - `expires_at` inputs accept SQLite/ISO-8601 UTC datetimes (optionally with fractional
   seconds/`Z`/`+00:00`); non-UTC offsets are not converted. `PATCH` cannot clear an expiry
   (same as upstream's `if data.expires_at is not None`).

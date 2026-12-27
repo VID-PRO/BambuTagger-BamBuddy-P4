@@ -2853,7 +2853,8 @@ cJSON *bam_spools_reset_consumed_json(int64_t spool_id, int *status) {
 
 // ---- /api/v1/inventory/assignments (Phase 2b) -------------------------------
 
-cJSON *bam_assignments_list_json(bool has_printer_filter, int64_t printer_id, int *status) {
+cJSON *bam_assignments_list_json(const bam_auth_caller_t *caller, bool has_printer_filter, int64_t printer_id,
+                                 int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   cJSON *arr = cJSON_CreateArray();
@@ -2862,12 +2863,28 @@ cJSON *bam_assignments_list_json(bool has_printer_filter, int64_t printer_id, in
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
+    std::string where;
+    if (has_printer_filter) where = "printer_id = " + std::to_string(printer_id);
+    if (scope.restricted) {
+      std::string in_clause;
+      if (scope.ids.empty()) {
+        in_clause = "1 = 0";
+      } else {
+        in_clause = "printer_id IN (";
+        for (size_t i = 0; i < scope.ids.size(); i++) {
+          if (i != 0) in_clause += ",";
+          in_clause += std::to_string(scope.ids[i]);
+        }
+        in_clause += ")";
+      }
+      where = where.empty() ? in_clause : where + " AND " + in_clause;
+    }
     std::string sql = std::string("SELECT ") + kAssignmentCols + " FROM spool_assignment ";
-    if (has_printer_filter) sql += "WHERE printer_id = ?1 ";
+    if (!where.empty()) sql += "WHERE " + where + " ";
     sql += "ORDER BY id;";
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
-      if (has_printer_filter) sqlite3_bind_int64(st, 1, printer_id);
       while (sqlite3_step(st) == SQLITE_ROW) {
         AssignmentRow a;
         load_assignment_row(st, a);
@@ -2880,7 +2897,8 @@ cJSON *bam_assignments_list_json(bool has_printer_filter, int64_t printer_id, in
   return arr;
 }
 
-cJSON *bam_assignments_create_json(int64_t assigned_by_user_id, const cJSON *body, int *status) {
+cJSON *bam_assignments_create_json(const bam_auth_caller_t *caller, int64_t assigned_by_user_id, const cJSON *body,
+                                   int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
@@ -2901,8 +2919,11 @@ cJSON *bam_assignments_create_json(int64_t assigned_by_user_id, const cJSON *bod
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
     PrinterRow printer;
-    if (!load_printer_by_id_locked(printer_id, printer)) return status_error(404, "Printer not found", status);
+    if (!scope_allows_id(scope, printer_id) || !load_printer_by_id_locked(printer_id, printer)) {
+      return status_error(404, "Printer not found", status);
+    }
     SpoolRow spool;
     if (!load_spool_by_id_locked(spool_id, spool)) return status_error(404, "Spool not found", status);
     if (spool.has_archived) return status_error(400, "Cannot assign an archived spool", status);
@@ -2910,13 +2931,35 @@ cJSON *bam_assignments_create_json(int64_t assigned_by_user_id, const cJSON *bod
     bool ok = true;
     sqlite3_stmt *st = nullptr;
     if (move) {
-      vacated = load_slots_for_spool_locked(spool_id, printer_id, ams_id, tray_id);
-      if (sqlite3_prepare_v2(db, "DELETE FROM spool_assignment WHERE spool_id = ?1;", -1, &st, nullptr) != SQLITE_OK) {
-        ok = false;
+      const auto all_slots = load_slots_for_spool_locked(spool_id, printer_id, ams_id, tray_id);
+      for (const auto &slot : all_slots) {
+        if (scope.restricted && !scope_allows_id(scope, slot.printer_id)) continue;  // out-of-scope keep their slot
+        vacated.push_back(slot);
+      }
+      if (!scope.restricted) {
+        if (sqlite3_prepare_v2(db, "DELETE FROM spool_assignment WHERE spool_id = ?1;", -1, &st, nullptr) !=
+            SQLITE_OK) {
+          ok = false;
+        } else {
+          sqlite3_bind_int64(st, 1, spool_id);
+          ok = sqlite3_step(st) == SQLITE_DONE;
+          sqlite3_finalize(st);
+        }
       } else {
-        sqlite3_bind_int64(st, 1, spool_id);
-        ok = sqlite3_step(st) == SQLITE_DONE;
-        sqlite3_finalize(st);
+        for (const auto &slot : vacated) {
+          if (sqlite3_prepare_v2(db,
+                                 "DELETE FROM spool_assignment WHERE printer_id = ?1 AND ams_id = ?2 AND tray_id = ?3;",
+                                 -1, &st, nullptr) != SQLITE_OK) {
+            ok = false;
+            break;
+          }
+          sqlite3_bind_int64(st, 1, slot.printer_id);
+          sqlite3_bind_int64(st, 2, slot.ams_id);
+          sqlite3_bind_int64(st, 3, slot.tray_id);
+          ok = sqlite3_step(st) == SQLITE_DONE;
+          sqlite3_finalize(st);
+          if (!ok) break;
+        }
       }
     }
     if (ok) {
@@ -2974,13 +3017,16 @@ cJSON *bam_assignments_create_json(int64_t assigned_by_user_id, const cJSON *bod
   return result;
 }
 
-cJSON *bam_assignments_delete_json(int64_t printer_id, int64_t ams_id, int64_t tray_id, int *status) {
+cJSON *bam_assignments_delete_json(const bam_auth_caller_t *caller, int64_t printer_id, int64_t ams_id,
+                                   int64_t tray_id, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
+    if (!scope_allows_id(scope, printer_id)) return status_error(404, "Printer not found", status);
     sqlite3_stmt *st = nullptr;
     const char *sql = "DELETE FROM spool_assignment WHERE printer_id = ?1 AND ams_id = ?2 AND tray_id = ?3;";
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {

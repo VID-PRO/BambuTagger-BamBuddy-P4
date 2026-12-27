@@ -320,6 +320,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
   per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
   cloning + candidate-file read gates, library-read ownership
+- `tests/test_simulator_printer_scope_routes.py` - printer scope on print log (non-strict
+  list/clear, patch/delete/thumbnail 404s, API-key scope), maintenance (overview/summary/
+  printer/item/log cleanup/export) and inventory AMS assignments (list/create/delete,
+  scope-limited move)
 - `tests/test_simulator_printer_scope.py` - printer scopes: group/API-key printer id
   validation + persistence, restricted group union (picks + locations), API-key ∩ owner
   intersection, `/printers` and `/printer-locations` scope enforcement, location access-change

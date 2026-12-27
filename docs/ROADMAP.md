@@ -224,6 +224,14 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: printer scope for print log, maintenance and assignments** (`docs/
+      PRINT_LOG.md`, `docs/MAINTENANCE.md`, `docs/DOMAIN.md`): print log list/clear non-strict
+      scope clauses (NULL-printer rows stay), single-entry patch/delete/thumbnail scope 404s,
+      media-token caller scope; maintenance overview/summary/printer-item routes scoped,
+      item/history 404s, strict scoped log CSV export + age cleanup, NULL-printer log entry
+      hidden from restricted single-delete; AMS assignments list strict filter, create/delete
+      scope 404s and scope-limited `move=true` vacancy; simulator +
+      `tests/test_simulator_printer_scope_routes.py`.
 - [x] **Phase 2c: printer scope core** (upstream #1727, `docs/AUTH.md` + `docs/DOMAIN.md`):
       group/API-key `printer_ids` validation against `printers` (`400 Invalid printers:
       <sorted missing>`) and persistence (`group_printers`, compact JSON); scope resolution
@@ -554,7 +562,8 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
       fingerprints, AMS labels); remaining printer-scope filtering on archives/queue/library/
-      projects/print_log/inventory/maintenance/WebSocket events and filament rule policies.
+      projects/remaining inventory/filament endpoints/WebSocket events and filament rule
+      policies.
 - [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library
       files/folders core (schema v13, `docs/ARCHIVES.md`, `docs/QUEUE.md`, `docs/LIBRARY.md`);
       remaining: slicer → server upload flow, library sweeper,

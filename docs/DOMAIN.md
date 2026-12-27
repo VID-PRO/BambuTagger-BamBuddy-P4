@@ -51,9 +51,9 @@ Upstream references (pinned revision in `upstream.lock.json`):
 | `GET` | `/api/v1/filament-catalog/{id}` | `filaments:read` | `404 Filament not found` |
 | `PATCH` | `/api/v1/filament-catalog/{id}` | `filaments:update` | Partial update; `null` clears optional fields only |
 | `DELETE` | `/api/v1/filament-catalog/{id}` | `filaments:delete` | `200 {"status": "deleted"}` |
-| `GET` | `/api/v1/inventory/assignments` (and `/`) | `inventory:view_assignments` | Optional `?printer_id=` filter; ordered by `id` |
-| `POST` | `/api/v1/inventory/assignments` | `inventory:update` | Assign a spool to an AMS slot (`SpoolAssignmentResponse`) |
-| `DELETE` | `/api/v1/inventory/assignments/{printer_id}/{ams_id}/{tray_id}` | `inventory:update` | `200 {"status": "deleted"}` / `404 Assignment not found` |
+| `GET` | `/api/v1/inventory/assignments` (and `/`) | `inventory:view_assignments` | Optional `?printer_id=` filter; ordered by `id`; restricted callers only see assignments on in-scope printers (strict scope filter; combining with an out-of-scope `printer_id` answers `[]`) |
+| `POST` | `/api/v1/inventory/assignments` | `inventory:update` | Assign a spool to an AMS slot (`SpoolAssignmentResponse`); out-of-scope `printer_id` -> `404 Printer not found`; `move=true` only vacates slots of the spool on in-scope printers (out-of-scope slots keep the spool) |
+| `DELETE` | `/api/v1/inventory/assignments/{printer_id}/{ams_id}/{tray_id}` | `inventory:update` | `200 {"status": "deleted"}` / `404 Assignment not found`; out-of-scope `printer_id` -> `404 Printer not found` before looking at the slot |
 | `GET` | `/api/v1/printer-locations` (and `/`) | `printers:read` | Union of rows and `printers.location`, natural sort, `printer_count`; restricted callers see only locations holding in-scope printers, counted over in-scope printers |
 | `POST` | `/api/v1/printer-locations` | `printers:update` | `201` + `PrinterLocationResponse`; duplicate → `409` |
 | `PATCH` | `/api/v1/printer-locations` | `printers:update` | Rename and/or restyle by `name`, optional `new_name`; `404 Location not found` (incl. no in-scope printer for restricted callers); location holding out-of-scope printers -> `403 This location also holds printers you can't access, so only someone who can see them all may change it.` |
@@ -286,10 +286,11 @@ Styled printer-location groups (#2962): the location name itself stays the free-
 - Printer communication: MQTT status/telemetry, FTPS file/print jobs, `/printers/{id}/status`,
   connect/disconnect, discovery, diagnostics, camera, WLED, plate detection, maintenance.
 - **Printer-scope filtering follows in later slices** for archives, queue, library, projects,
-  print log, inventory, maintenance and WebSocket event delivery; the core (groups/API-key
-  validation + persistence, `/printers`, `/printer-locations`, secret visibility, delete
-  cleanup) is enforced. Filament rules scopes (`restrict_filaments`, `filament_rules`,
-  `/auth/me` `filament_policies`) are stored but not enforced yet.
+  filament-catalog/inventory endpoints other than AMS assignments, and WebSocket event
+  delivery; the core (groups/API-key validation + persistence, `/printers`,
+  `/printer-locations`, secret visibility, delete cleanup), print log, maintenance and
+  inventory AMS assignments are enforced. Filament rules scopes (`restrict_filaments`,
+  `filament_rules`, `/auth/me` `filament_policies`) are stored but not enforced yet.
 - Inventory color catalog/suppliers/SKU settings, filament presets, K-profiles, usage history,
   spool export/import, bulk operations.
 - Queue scheduler/dispatch (queue item CRUD exists, see [QUEUE.md](QUEUE.md); location renames

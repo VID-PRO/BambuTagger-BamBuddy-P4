@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "bam_auth.h"
 #include "cJSON.h"
 #include "esp_err.h"
 
@@ -103,12 +104,15 @@ cJSON *bam_archives_runs_json(int64_t archive_id, int *status);
 cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,
                                const char *created_by_username, const char *status_filter, const char *date_from,
                                const char *date_to, int limit, int offset, const char *sort_by,
-                               const char *sort_dir, int64_t owner_user_id, int *status);
+                               const char *sort_dir, int64_t owner_user_id, const bam_auth_caller_t *caller,
+                               int *status);
 cJSON *bam_print_log_patch_json(int64_t entry_id, const cJSON *body, bool can_modify_all, int64_t user_id,
-                                int *status);
-cJSON *bam_print_log_delete_json(int64_t entry_id, bool can_modify_all, int64_t user_id, int *status);
-cJSON *bam_print_log_clear_json(int *status);
-bool bam_print_log_thumbnail(int64_t entry_id, bool read_all, int64_t user_id, std::string *bytes, int *status);
+                                const bam_auth_caller_t *caller, int *status);
+cJSON *bam_print_log_delete_json(int64_t entry_id, bool can_modify_all, int64_t user_id,
+                                 const bam_auth_caller_t *caller, int *status);
+cJSON *bam_print_log_clear_json(const bam_auth_caller_t *caller, int *status);
+bool bam_print_log_thumbnail(int64_t entry_id, bool read_all, int64_t user_id, const bam_auth_caller_t *caller,
+                             std::string *bytes, int *status);
 // GET /archives/{id}/runs/{run_id}/timelapse: the run's own timelapse
 // (print_log_entries.timelapse_path) with archive print name filename;
 // status 404 Run not found / 411 Timelapse not found / 410 Timelapse file not found.

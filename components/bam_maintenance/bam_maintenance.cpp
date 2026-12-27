@@ -22,6 +22,33 @@ using namespace bamauth;
 constexpr const char *kMaintTag = "bam_maintenance";
 constexpr size_t kNotesMax = 10000;
 
+// Printer scope (#1727) resolved with the storage lock held.
+struct MaintScope {
+  bool unrestricted = false;
+  std::vector<int64_t> ids;
+
+  void load_locked(const bam_auth_caller_t *caller) {
+    bool flag = false;
+    std::vector<int64_t> raw;
+    if (!bam_auth_printer_scope_ids_locked(caller, &flag, &raw)) {
+      flag = false;
+      raw.clear();
+    }
+    if (flag) {
+      unrestricted = true;
+      ids.clear();
+      return;
+    }
+    std::sort(raw.begin(), raw.end());
+    raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+    unrestricted = false;
+    ids = std::move(raw);
+  }
+  bool allows_id(int64_t printer_id) const {
+    return unrestricted || std::binary_search(ids.begin(), ids.end(), printer_id);
+  }
+};
+
 const cJSON *field(const cJSON *obj, const char *key) { return cJSON_GetObjectItemCaseSensitive(obj, key); }
 
 bool read_str_field(const cJSON *body, const char *key, std::string *out, bool *present, bool *was_null,
@@ -876,29 +903,38 @@ cJSON *bam_maintenance_types_restore_defaults_json(int *status) {
 
 // ---- printer maintenance ---------------------------------------------------
 
-cJSON *bam_maintenance_printer_overview_json(int64_t printer_id, int *status) {
+cJSON *bam_maintenance_printer_overview_json(int64_t printer_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   cJSON *out = nullptr;
   {
     DbLock lock;
     ensure_default_types_locked();
+    MaintScope scope;
+    scope.load_locked(caller);
     MaintPrinter printer;
-    if (!load_maint_printer_locked(printer_id, printer)) return status_error(404, "Printer not found", status);
+    if (!scope.allows_id(printer_id) || !load_maint_printer_locked(printer_id, printer)) {
+      return status_error(404, "Printer not found", status);
+    }
     out = printer_overview_locked(printer, status);
   }
   return out;
 }
 
-static cJSON *overview_for_all_locked(int *status) {
+static cJSON *overview_for_all_locked(const bam_auth_caller_t *caller, int *status) {
   ensure_default_types_locked();
   cJSON *arr = cJSON_CreateArray();
   if (arr == nullptr) return nullptr;
   sqlite3 *db = bam_storage_db();
   sqlite3_stmt *st = nullptr;
+  MaintScope scope;
+  scope.load_locked(caller);
   std::vector<int64_t> ids;
   if (sqlite3_prepare_v2(db, "SELECT id FROM printers WHERE is_active = 1 ORDER BY id;", -1, &st, nullptr) == SQLITE_OK) {
-    while (sqlite3_step(st) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(st, 0));
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const int64_t id = sqlite3_column_int64(st, 0);
+      if (scope.allows_id(id)) ids.push_back(id);
+    }
     sqlite3_finalize(st);
   }
   for (int64_t id : ids) {
@@ -911,21 +947,26 @@ static cJSON *overview_for_all_locked(int *status) {
   return arr;
 }
 
-cJSON *bam_maintenance_overview_json(int *status) {
+cJSON *bam_maintenance_overview_json(const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
-  return overview_for_all_locked(status);
+  return overview_for_all_locked(caller, status);
 }
 
-cJSON *bam_maintenance_item_update_json(int64_t item_id, const cJSON *body, int *status) {
+cJSON *bam_maintenance_item_update_json(int64_t item_id, const bam_auth_caller_t *caller, const cJSON *body,
+                                        int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
   ItemRow item;
   {
     DbLock lock;
-    if (!load_item_by_id_locked(item_id, item)) return status_error(404, "Maintenance item not found", status);
+    MaintScope scope;
+    scope.load_locked(caller);
+    if (!load_item_by_id_locked(item_id, item) || !scope.allows_id(item.printer_id)) {
+      return status_error(404, "Maintenance item not found", status);
+    }
   }
   double custom_hours = 0.0;
   bool hours_p = false, hours_null = false, enabled_p = false;
@@ -977,14 +1018,19 @@ cJSON *bam_maintenance_item_update_json(int64_t item_id, const cJSON *body, int 
   return obj;
 }
 
-cJSON *bam_maintenance_assign_json(int64_t printer_id, int64_t type_id, int *status) {
+cJSON *bam_maintenance_assign_json(int64_t printer_id, int64_t type_id, const bam_auth_caller_t *caller,
+                                   int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   int64_t new_id = 0;
   {
     DbLock lock;
+    MaintScope scope;
+    scope.load_locked(caller);
     MaintPrinter printer;
-    if (!load_maint_printer_locked(printer_id, printer)) return status_error(404, "Printer not found", status);
+    if (!scope.allows_id(printer_id) || !load_maint_printer_locked(printer_id, printer)) {
+      return status_error(404, "Printer not found", status);
+    }
     TypeRow type;
     if (!load_type_by_id_locked(type_id, type)) return status_error(404, "Maintenance type not found", status);
     sqlite3 *db = bam_storage_db();
@@ -1029,13 +1075,17 @@ cJSON *bam_maintenance_assign_json(int64_t printer_id, int64_t type_id, int *sta
   return obj;
 }
 
-cJSON *bam_maintenance_item_remove_json(int64_t item_id, int *status) {
+cJSON *bam_maintenance_item_remove_json(int64_t item_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   {
     DbLock lock;
+    MaintScope scope;
+    scope.load_locked(caller);
     ItemRow item;
-    if (!load_item_by_id_locked(item_id, item)) return status_error(404, "Maintenance item not found", status);
+    if (!load_item_by_id_locked(item_id, item) || !scope.allows_id(item.printer_id)) {
+      return status_error(404, "Maintenance item not found", status);
+    }
     TypeRow type;
     if (load_type_by_id_locked(item.maintenance_type_id, type) && type.is_system) {
       return status_error(400, "Cannot remove system maintenance types", status);
@@ -1070,8 +1120,12 @@ cJSON *bam_maintenance_item_perform_json(int64_t item_id, const cJSON *body, con
   cJSON *out = nullptr;
   {
     DbLock lock;
+    MaintScope scope;
+    scope.load_locked(caller);
     ItemRow item;
-    if (!load_item_by_id_locked(item_id, item)) return status_error(404, "Maintenance item not found", status);
+    if (!load_item_by_id_locked(item_id, item) || !scope.allows_id(item.printer_id)) {
+      return status_error(404, "Maintenance item not found", status);
+    }
     item_printer_id = item.printer_id;
     TypeRow type;
     if (!load_type_by_id_locked(item.maintenance_type_id, type)) return status_error(500, "Maintenance type missing", status);
@@ -1161,24 +1215,35 @@ cJSON *bam_maintenance_item_perform_json(int64_t item_id, const cJSON *body, con
   return out;
 }
 
-cJSON *bam_maintenance_item_history_json(int64_t item_id, int *status) {
+cJSON *bam_maintenance_item_history_json(int64_t item_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   cJSON *arr = cJSON_CreateArray();
   if (arr == nullptr) return nullptr;
   {
     DbLock lock;
+    MaintScope scope;
+    scope.load_locked(caller);
     sqlite3 *db = bam_storage_db();
     sqlite3_stmt *st = nullptr;
     bool has_item = false;
-    if (sqlite3_prepare_v2(db, "SELECT 1 FROM printer_maintenance WHERE id = ?1 LIMIT 1;", -1, &st, nullptr) == SQLITE_OK) {
+    int64_t item_printer_id = 0;
+    if (sqlite3_prepare_v2(db, "SELECT printer_id FROM printer_maintenance WHERE id = ?1 LIMIT 1;", -1, &st,
+                           nullptr) == SQLITE_OK) {
       sqlite3_bind_int64(st, 1, item_id);
-      has_item = sqlite3_step(st) == SQLITE_ROW;
+      if (sqlite3_step(st) == SQLITE_ROW) {
+        has_item = true;
+        item_printer_id = sqlite3_column_int64(st, 0);
+      }
       sqlite3_finalize(st);
     }
     if (!has_item) {
-      if (status != nullptr) *status = 200;  // upstream returns [] for an unknown item when unrestricted
+      if (status != nullptr) *status = 200;  // upstream returns [] for an unknown item
       return arr;
+    }
+    if (!scope.allows_id(item_printer_id)) {
+      cJSON_Delete(arr);
+      return status_error(404, "Maintenance item not found", status);
     }
     const char *sql =
         "SELECT id, printer_maintenance_id, performed_at, hours_at_maintenance, notes FROM maintenance_history "
@@ -1195,15 +1260,20 @@ cJSON *bam_maintenance_item_history_json(int64_t item_id, int *status) {
 
 // ---- maintenance log / summary --------------------------------------------
 
-cJSON *bam_maintenance_printer_log_json(int64_t printer_id, int limit, int offset, int *status) {
+cJSON *bam_maintenance_printer_log_json(int64_t printer_id, int limit, int offset,
+                                        const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (limit < 1 || limit > 500 || offset < 0) return status_error(422, "Invalid request", status);
   cJSON *o = nullptr;
   {
     DbLock lock;
+    MaintScope scope;
+    scope.load_locked(caller);
     MaintPrinter printer;
-    if (!load_maint_printer_locked(printer_id, printer)) return status_error(404, "Printer not found", status);
+    if (!scope.allows_id(printer_id) || !load_maint_printer_locked(printer_id, printer)) {
+      return status_error(404, "Printer not found", status);
+    }
     sqlite3 *db = bam_storage_db();
     sqlite3_stmt *st = nullptr;
     int64_t total = 0;
@@ -1235,15 +1305,18 @@ cJSON *bam_maintenance_printer_log_json(int64_t printer_id, int limit, int offse
   return o;
 }
 
-cJSON *bam_maintenance_log_delete_older_json(bool has_printer, int64_t printer_id, int older_than_days, int *status) {
+cJSON *bam_maintenance_log_delete_older_json(bool has_printer, int64_t printer_id, int older_than_days,
+                                             const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (older_than_days < 1 || older_than_days > 36500) return status_error(422, "Invalid request", status);
   int deleted = 0;
   {
     DbLock lock;
+    MaintScope scope;
+    scope.load_locked(caller);
     MaintPrinter printer;
-    if (has_printer && !load_maint_printer_locked(printer_id, printer)) {
+    if (has_printer && (!scope.allows_id(printer_id) || !load_maint_printer_locked(printer_id, printer))) {
       return status_error(404, "Printer not found", status);
     }
     const int64_t cutoff = now_utc() - static_cast<int64_t>(older_than_days) * 86400;
@@ -1254,6 +1327,20 @@ cJSON *bam_maintenance_log_delete_older_json(bool has_printer, int64_t printer_i
       where = "printer_id = ?1 AND performed_at < ?2";
       binds.push_back(std::to_string(printer_id));
       binds.push_back(cutoff_s);
+    } else if (!scope.unrestricted) {
+      where = "performed_at < ?1";
+      binds.push_back(cutoff_s);
+      if (scope.ids.empty()) {
+        where += " AND 1 = 0";
+      } else {
+        where += " AND printer_id IN (";
+        for (size_t i = 0; i < scope.ids.size(); i++) {
+          if (i != 0) where += ", ";
+          where += "?" + std::to_string(i + 2);
+          binds.push_back(std::to_string(scope.ids[i]));
+        }
+        where += ")";
+      }
     } else {
       where = "performed_at < ?1";
       binds.push_back(cutoff_s);
@@ -1268,26 +1355,36 @@ cJSON *bam_maintenance_log_delete_older_json(bool has_printer, int64_t printer_i
   return o;
 }
 
-cJSON *bam_maintenance_log_delete_entry_json(int64_t entry_id, int *status) {
+cJSON *bam_maintenance_log_delete_entry_json(int64_t entry_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   {
     DbLock lock;
+    MaintScope scope;
+    scope.load_locked(caller);
     sqlite3 *db = bam_storage_db();
     sqlite3_stmt *st = nullptr;
     int64_t history_id = 0;
     bool has_history = false;
     bool found = false;
-    if (sqlite3_prepare_v2(db, "SELECT history_id FROM maintenance_log_entries WHERE id = ?1 LIMIT 1;", -1, &st, nullptr) == SQLITE_OK) {
+    bool has_printer = false;
+    int64_t printer_id = 0;
+    if (sqlite3_prepare_v2(db, "SELECT history_id, printer_id FROM maintenance_log_entries WHERE id = ?1 LIMIT 1;",
+                           -1, &st, nullptr) == SQLITE_OK) {
       sqlite3_bind_int64(st, 1, entry_id);
       if (sqlite3_step(st) == SQLITE_ROW) {
         found = true;
         has_history = col_has(st, 0);
         if (has_history) history_id = sqlite3_column_int64(st, 0);
+        has_printer = col_has(st, 1);
+        if (has_printer) printer_id = sqlite3_column_int64(st, 1);
       }
       sqlite3_finalize(st);
     }
     if (!found) return status_error(404, "Maintenance log entry not found", status);
+    if (!scope.unrestricted && (!has_printer || !scope.allows_id(printer_id))) {
+      return status_error(404, "Maintenance log entry not found", status);
+    }
     if (has_history && sqlite3_prepare_v2(db, "DELETE FROM maintenance_history WHERE id = ?1;", -1, &st, nullptr) == SQLITE_OK) {
       sqlite3_bind_int64(st, 1, history_id);
       sqlite3_step(st);
@@ -1308,7 +1405,7 @@ cJSON *bam_maintenance_log_delete_entry_json(int64_t entry_id, int *status) {
   return o;
 }
 
-cJSON *bam_maintenance_summary_json(int *status) {
+cJSON *bam_maintenance_summary_json(const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   cJSON *o = cJSON_CreateObject();
@@ -1317,7 +1414,7 @@ cJSON *bam_maintenance_summary_json(int *status) {
   cJSON *issues = cJSON_CreateArray();
   {
     DbLock lock;
-    cJSON *overviews = overview_for_all_locked(nullptr);
+    cJSON *overviews = overview_for_all_locked(caller, nullptr);
     if (overviews != nullptr) {
       const cJSON *it = nullptr;
       cJSON_ArrayForEach(it, overviews) {
@@ -1408,15 +1505,20 @@ static std::string export_timestamp() {
   return buf;
 }
 
-cJSON *bam_maintenance_printer_hours_set_json(int64_t printer_id, double total_hours, int *status) {
+cJSON *bam_maintenance_printer_hours_set_json(int64_t printer_id, double total_hours,
+                                              const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (!std::isfinite(total_hours)) return status_error(422, "Invalid request", status);
   double runtime_hours = 0.0, offset = 0.0;
   {
     DbLock lock;
+    MaintScope scope;
+    scope.load_locked(caller);
     MaintPrinter printer;
-    if (!load_maint_printer_locked(printer_id, printer)) return status_error(404, "Printer not found", status);
+    if (!scope.allows_id(printer_id) || !load_maint_printer_locked(printer_id, printer)) {
+      return status_error(404, "Printer not found", status);
+    }
     runtime_hours = static_cast<double>(printer.runtime_seconds) / 3600.0;
     offset = std::max(0.0, total_hours - runtime_hours);
     sqlite3 *db = bam_storage_db();
@@ -1444,8 +1546,8 @@ cJSON *bam_maintenance_printer_hours_set_json(int64_t printer_id, double total_h
 
 }  // extern "C"
 
-bool bam_maintenance_log_export_csv(bool has_printer, int64_t printer_id, std::string *csv, std::string *filename,
-                                    int *status) {
+bool bam_maintenance_log_export_csv(bool has_printer, int64_t printer_id, const bam_auth_caller_t *caller,
+                                    std::string *csv, std::string *filename, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) {
     if (status != nullptr) *status = 503;
@@ -1461,23 +1563,41 @@ bool bam_maintenance_log_export_csv(bool has_printer, int64_t printer_id, std::s
     if (status != nullptr) *status = 503;
     return false;
   }
+  MaintScope scope;
+  scope.load_locked(caller);
   std::string scope_label = "all";
+  std::string where_clause;
+  std::vector<int64_t> bind_ids;
   if (has_printer) {
     MaintPrinter printer;
-    if (!load_maint_printer_locked(printer_id, printer)) {
+    if (!scope.allows_id(printer_id) || !load_maint_printer_locked(printer_id, printer)) {
       if (status != nullptr) *status = 404;
       return false;
     }
     scope_label = printer.name;
+    where_clause = "WHERE printer_id = ?1 ";
+    bind_ids.push_back(printer_id);
+  } else if (!scope.unrestricted) {
+    if (scope.ids.empty()) {
+      where_clause = "WHERE 1 = 0 ";
+    } else {
+      where_clause = "WHERE printer_id IN (";
+      for (size_t i = 0; i < scope.ids.size(); i++) {
+        if (i != 0) where_clause += ",";
+        where_clause += "?" + std::to_string(i + 1);
+        bind_ids.push_back(scope.ids[i]);
+      }
+      where_clause += ") ";
+    }
   }
   std::string out = "\xEF\xBB\xBF";
   out += "Performed at (UTC),Printer,Task,Performed by,Print hours,Comment\r\n";
   const std::string sql = std::string("SELECT performed_at, printer_name, maintenance_type_name, performed_by_username, "
                                       "hours_at_maintenance, notes FROM maintenance_log_entries ") +
-                          (has_printer ? "WHERE printer_id = ?1 " : "") + "ORDER BY performed_at DESC, id DESC;";
+                          where_clause + "ORDER BY performed_at DESC, id DESC;";
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return false;
-  if (has_printer) sqlite3_bind_int64(st, 1, printer_id);
+  for (size_t i = 0; i < bind_ids.size(); i++) sqlite3_bind_int64(st, static_cast<int>(i) + 1, bind_ids[i]);
   while (sqlite3_step(st) == SQLITE_ROW) {
     char hours[32];
     snprintf(hours, sizeof(hours), "%.1f", sqlite3_column_double(st, 4));

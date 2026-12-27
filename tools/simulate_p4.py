@@ -3837,6 +3837,9 @@ def _printer_scope_for_caller(con: sqlite3.Connection, caller: dict | None) -> s
     if not caller or not caller.get("auth_enabled"):
         return None
     if caller.get("via_api_key"):
+        if "api_key_id" not in caller:
+            # Synthetic caller dicts from direct unit tests carry no key row.
+            return None
         key_id = caller.get("api_key_id")
         if key_id is None:
             return set()
@@ -3875,6 +3878,20 @@ def _printer_scope_allows(scope: set[int] | None, printer_id: int | None) -> boo
     if printer_id is None or scope is None:
         return True
     return int(printer_id) in scope
+
+
+def _printer_scope_where(scope: set[int] | None, column: str, args: list[object],
+                         strict: bool = False) -> str | None:
+    """SQL predicate for `scope` appended to `args` (None = unrestricted)."""
+    if scope is None:
+        return None
+    if not scope:
+        return "1 = 0" if strict else f"{column} IS NULL"
+    marks = ",".join("?" * len(scope))
+    args.extend(sorted(scope))
+    if strict:
+        return f"{column} IN ({marks})"
+    return f"({column} IS NULL OR {column} IN ({marks}))"
 
 
 def _caller_sees_printer_secrets(caller: dict | None) -> bool:
@@ -4819,11 +4836,12 @@ def _assignment_response(con: sqlite3.Connection, row: sqlite3.Row | dict) -> di
     }
 
 
-def assignments_list(printer_id: int | None = None) -> tuple[int, object]:
+def assignments_list(printer_id: int | None = None, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         sql = f"SELECT {_ASSIGNMENT_COLUMNS} FROM spool_assignment "
         params: tuple = ()
         if printer_id is not None:
@@ -4831,12 +4849,15 @@ def assignments_list(printer_id: int | None = None) -> tuple[int, object]:
             params = (printer_id,)
         sql += "ORDER BY id"
         rows = con.execute(sql, params).fetchall()
+        if scope is not None:
+            rows = [r for r in rows if _printer_scope_allows(scope, int(r["printer_id"]))]
         return 200, [_assignment_response(con, r) for r in rows]
     finally:
         con.close()
 
 
-def assignments_create(assigned_by_user_id: int, payload: object) -> tuple[int, object]:
+def assignments_create(assigned_by_user_id: int, payload: object,
+                       caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     try:
@@ -4853,7 +4874,8 @@ def assignments_create(assigned_by_user_id: int, payload: object) -> tuple[int, 
         move = _opt_bool(payload, "move", False)
         con = db_connect()
         try:
-            if _load_printer(con, printer_id) is None:
+            scope = _printer_scope_for_caller(con, caller)
+            if not _printer_scope_allows(scope, printer_id) or _load_printer(con, printer_id) is None:
                 return 404, {"detail": "Printer not found"}
             spool = _load_spool(con, spool_id)
             if spool is None:
@@ -4864,12 +4886,19 @@ def assignments_create(assigned_by_user_id: int, payload: object) -> tuple[int, 
             vacated: list[tuple[int, int, int]] = []
             try:
                 if move:
-                    vacated = [(int(r["printer_id"]), int(r["ams_id"]), int(r["tray_id"])) for r in con.execute(
+                    # Out-of-scope printers keep their slot of the spool (#1727).
+                    for r in con.execute(
                         "SELECT printer_id, ams_id, tray_id FROM spool_assignment WHERE spool_id = ? ORDER BY id",
                         (spool_id,),
-                    ).fetchall() if (int(r["printer_id"]), int(r["ams_id"]), int(r["tray_id"]))
-                        != (printer_id, ams_id, tray_id)]
-                    con.execute("DELETE FROM spool_assignment WHERE spool_id = ?", (spool_id,))
+                    ).fetchall():
+                        old_printer, old_ams, old_tray = int(r["printer_id"]), int(r["ams_id"]), int(r["tray_id"])
+                        if not _printer_scope_allows(scope, old_printer):
+                            continue
+                        if (old_printer, old_ams, old_tray) == (printer_id, ams_id, tray_id):
+                            continue
+                        vacated.append((old_printer, old_ams, old_tray))
+                        con.execute("DELETE FROM spool_assignment WHERE printer_id = ? AND ams_id = ? AND tray_id = ?",
+                                    (old_printer, old_ams, old_tray))
                 con.execute(
                     "INSERT INTO spool_assignment (spool_id, printer_id, ams_id, tray_id, fingerprint_color, "
                     "fingerprint_type, assigned_by_user_id, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?, CURRENT_TIMESTAMP) "
@@ -4896,11 +4925,15 @@ def assignments_create(assigned_by_user_id: int, payload: object) -> tuple[int, 
         return exc.status, {"detail": exc.detail}
 
 
-def assignments_delete(printer_id: int, ams_id: int, tray_id: int) -> tuple[int, object]:
+def assignments_delete(printer_id: int, ams_id: int, tray_id: int,
+                      caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
+        if not _printer_scope_allows(scope, printer_id):
+            return 404, {"detail": "Printer not found"}
         cur = con.execute(
             "DELETE FROM spool_assignment WHERE printer_id = ? AND ams_id = ? AND tray_id = ?",
             (printer_id, ams_id, tray_id),
@@ -5559,38 +5592,42 @@ def maintenance_restore_defaults() -> tuple[int, object]:
         con.close()
 
 
-def maintenance_printer_overview(printer_id: int) -> tuple[int, object]:
+def maintenance_printer_overview(printer_id: int, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         printer = _maint_load_printer(con, printer_id)
-        if printer is None:
+        if printer is None or not _printer_scope_allows(scope, int(printer["id"])):
             return 404, {"detail": "Printer not found"}
         return 200, _maint_overview(con, printer)
     finally:
         con.close()
 
 
-def maintenance_overview() -> tuple[int, object]:
+def maintenance_overview(caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         _maint_ensure_defaults(con)
         con.commit()
-        return 200, [_maint_overview(con, p) for p in _maint_active_printers(con)]
+        return 200, [_maint_overview(con, p) for p in _maint_active_printers(con)
+                     if _printer_scope_allows(scope, int(p["id"]))]
     finally:
         con.close()
 
 
-def maintenance_item_update(item_id: int, payload: object) -> tuple[int, object]:
+def maintenance_item_update(item_id: int, payload: object, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         item = _maint_load_item(con, item_id)
-        if item is None:
+        if item is None or not _printer_scope_allows(scope, int(item["printer_id"])):
             return 404, {"detail": "Maintenance item not found"}
         try:
             if not isinstance(payload, dict):
@@ -5623,13 +5660,14 @@ def maintenance_item_update(item_id: int, payload: object) -> tuple[int, object]
         con.close()
 
 
-def maintenance_assign(printer_id: int, type_id: int) -> tuple[int, object]:
+def maintenance_assign(printer_id: int, type_id: int, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         printer = _maint_load_printer(con, printer_id)
-        if printer is None:
+        if printer is None or not _printer_scope_allows(scope, int(printer["id"])):
             return 404, {"detail": "Printer not found"}
         if _maint_load_type(con, type_id) is None:
             return 404, {"detail": "Maintenance type not found"}
@@ -5646,13 +5684,14 @@ def maintenance_assign(printer_id: int, type_id: int) -> tuple[int, object]:
         con.close()
 
 
-def maintenance_item_remove(item_id: int) -> tuple[int, object]:
+def maintenance_item_remove(item_id: int, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         item = _maint_load_item(con, item_id)
-        if item is None:
+        if item is None or not _printer_scope_allows(scope, int(item["printer_id"])):
             return 404, {"detail": "Maintenance item not found"}
         type_row = _maint_load_type(con, int(item["maintenance_type_id"]))
         if type_row is not None and type_row["is_system"]:
@@ -5680,8 +5719,9 @@ def maintenance_item_perform(item_id: int, payload: object, caller: dict | None)
             notes = notes or None
         con = db_connect()
         try:
+            scope = _printer_scope_for_caller(con, caller)
             item = _maint_load_item(con, item_id)
-            if item is None:
+            if item is None or not _printer_scope_allows(scope, int(item["printer_id"])):
                 return 404, {"detail": "Maintenance item not found"}
             type_row = _maint_load_type(con, int(item["maintenance_type_id"]))
             printer = _maint_load_printer(con, int(item["printer_id"]))
@@ -5723,13 +5763,17 @@ def maintenance_item_perform(item_id: int, payload: object, caller: dict | None)
         return exc.status, {"detail": exc.detail}
 
 
-def maintenance_item_history(item_id: int) -> tuple[int, object]:
+def maintenance_item_history(item_id: int, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
-        if _maint_load_item(con, item_id) is None:
+        scope = _printer_scope_for_caller(con, caller)
+        item = _maint_load_item(con, item_id)
+        if item is None:
             return 200, []
+        if not _printer_scope_allows(scope, int(item["printer_id"])):
+            return 404, {"detail": "Maintenance item not found"}
         rows = con.execute(
             "SELECT id, printer_maintenance_id, performed_at, hours_at_maintenance, notes FROM maintenance_history "
             "WHERE printer_maintenance_id = ? ORDER BY performed_at DESC", (item_id,)).fetchall()
@@ -5740,14 +5784,16 @@ def maintenance_item_history(item_id: int) -> tuple[int, object]:
         con.close()
 
 
-def maintenance_printer_log(printer_id: int, limit: int = 50, offset: int = 0) -> tuple[int, object]:
+def maintenance_printer_log(printer_id: int, limit: int = 50, offset: int = 0,
+                            caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if limit < 1 or limit > 500 or offset < 0:
         return 422, {"detail": "Invalid request"}
     con = db_connect()
     try:
-        if _maint_load_printer(con, printer_id) is None:
+        scope = _printer_scope_for_caller(con, caller)
+        if _maint_load_printer(con, printer_id) is None or not _printer_scope_allows(scope, printer_id):
             return 404, {"detail": "Printer not found"}
         total = int(con.execute("SELECT count(*) FROM maintenance_log_entries WHERE printer_id = ?",
                                 (printer_id,)).fetchone()[0])
@@ -5759,20 +5805,27 @@ def maintenance_printer_log(printer_id: int, limit: int = 50, offset: int = 0) -
         con.close()
 
 
-def maintenance_log_delete_older(older_than_days: int, printer_id: int | None = None) -> tuple[int, object]:
+def maintenance_log_delete_older(older_than_days: int, printer_id: int | None = None,
+                                caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if older_than_days < 1 or older_than_days > 36500:
         return 422, {"detail": "Invalid request"}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         cutoff = _utc_from_epoch(_now() - older_than_days * 86400)
+        params: list[object] = [cutoff]
+        where = "performed_at < ?"
         if printer_id is not None:
-            if _maint_load_printer(con, printer_id) is None:
+            if _maint_load_printer(con, printer_id) is None or not _printer_scope_allows(scope, printer_id):
                 return 404, {"detail": "Printer not found"}
-            where, params = "printer_id = ? AND performed_at < ?", (printer_id, cutoff)
+            where += " AND printer_id = ?"
+            params.append(printer_id)
         else:
-            where, params = "performed_at < ?", (cutoff,)
+            scope_clause = _printer_scope_where(scope, "printer_id", params, strict=True)
+            if scope_clause is not None:
+                where += " AND " + scope_clause
         history_ids = [int(r[0]) for r in con.execute(
             f"SELECT history_id FROM maintenance_log_entries WHERE {where} AND history_id IS NOT NULL", params).fetchall()]
         for hid in history_ids:
@@ -5784,13 +5837,17 @@ def maintenance_log_delete_older(older_than_days: int, printer_id: int | None = 
         con.close()
 
 
-def maintenance_log_delete_entry(entry_id: int) -> tuple[int, object]:
+def maintenance_log_delete_entry(entry_id: int, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
-        row = con.execute("SELECT history_id FROM maintenance_log_entries WHERE id = ?", (entry_id,)).fetchone()
+        scope = _printer_scope_for_caller(con, caller)
+        row = con.execute("SELECT history_id, printer_id FROM maintenance_log_entries WHERE id = ?",
+                          (entry_id,)).fetchone()
         if row is None:
+            return 404, {"detail": "Maintenance log entry not found"}
+        if scope is not None and (row["printer_id"] is None or not _printer_scope_allows(scope, int(row["printer_id"]))):
             return 404, {"detail": "Maintenance log entry not found"}
         if row["history_id"] is not None:
             con.execute("DELETE FROM maintenance_history WHERE id = ?", (row["history_id"],))
@@ -5801,16 +5858,19 @@ def maintenance_log_delete_entry(entry_id: int) -> tuple[int, object]:
         con.close()
 
 
-def maintenance_summary() -> tuple[int, object]:
+def maintenance_summary(caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         _maint_ensure_defaults(con)
         con.commit()
         total_due = total_warning = 0
         issues = []
         for printer in _maint_active_printers(con):
+            if not _printer_scope_allows(scope, int(printer["id"])):
+                continue
             ov = _maint_overview(con, printer)
             total_due += ov["due_count"]
             total_warning += ov["warning_count"]
@@ -5822,15 +5882,17 @@ def maintenance_summary() -> tuple[int, object]:
         con.close()
 
 
-def maintenance_printer_set_hours(printer_id: int, total_hours: float) -> tuple[int, object]:
+def maintenance_printer_set_hours(printer_id: int, total_hours: float,
+                                  caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if not math.isfinite(total_hours):
         return 422, {"detail": "Invalid request"}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         printer = _maint_load_printer(con, printer_id)
-        if printer is None:
+        if printer is None or not _printer_scope_allows(scope, int(printer["id"])):
             return 404, {"detail": "Printer not found"}
         runtime_hours = float(printer["runtime_seconds"] or 0) / 3600.0
         offset = max(0.0, total_hours - runtime_hours)
@@ -5851,20 +5913,26 @@ def _maint_csv_safe(value: object) -> object:
     return value
 
 
-def maintenance_log_csv(printer_id: int | None = None) -> tuple[int, object, str | None]:
+def maintenance_log_csv(printer_id: int | None = None,
+                        caller: dict | None = None) -> tuple[int, object, str | None]:
     """Returns (status, bytes_or_error_dict, filename); Excel-friendly UTF-8 BOM CSV."""
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}, None
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         scope_label = "all"
-        where, params = "", ()
+        where, params = "", []
         if printer_id is not None:
             printer = _maint_load_printer(con, printer_id)
-            if printer is None:
+            if printer is None or not _printer_scope_allows(scope, int(printer["id"])):
                 return 404, {"detail": "Printer not found"}, None
             scope_label = printer["name"]
-            where, params = "WHERE printer_id = ? ", (printer_id,)
+            where, params = "WHERE printer_id = ? ", [printer_id]
+        else:
+            scope_clause = _printer_scope_where(scope, "printer_id", params, strict=True)
+            if scope_clause is not None:
+                where = f"WHERE {scope_clause} "
         rows = con.execute(
             f"SELECT performed_at, printer_name, maintenance_type_name, performed_by_username, hours_at_maintenance, "
             f"notes FROM maintenance_log_entries {where}ORDER BY performed_at DESC, id DESC", params).fetchall()
@@ -8617,7 +8685,7 @@ def print_log_list(search: str | None, has_printer: bool, printer_id: int | None
                    created_by_username: str | None, status_filter: str | None,
                    date_from: datetime.datetime | None, date_to: datetime.datetime | None,
                    limit: int, offset: int, sort_by: str, sort_dir: str,
-                   owner_user_id: int | None) -> tuple[int, object]:
+                   owner_user_id: int | None, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if sort_by not in _PRINT_LOG_SORT_COLUMNS:
@@ -8646,11 +8714,15 @@ def print_log_list(search: str | None, has_printer: bool, printer_id: int | None
     if date_to is not None:
         where.append("created_at <= ?")
         args.append(date_to.strftime("%Y-%m-%d %H:%M:%S"))
-    clause = " AND ".join(where)
     column = _PRINT_LOG_SORT_COLUMNS[sort_by]
     order = f"({column} IS NULL) ASC, {column} {sort_dir.upper()}, id DESC"
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
+        scope_clause = _printer_scope_where(scope, "printer_id", args)
+        if scope_clause is not None:
+            where.append(scope_clause)
+        clause = " AND ".join(where)
         total = int(con.execute(f"SELECT COUNT(*) FROM print_log_entries WHERE {clause}", args).fetchone()[0])
         rows = con.execute(
             f"SELECT {_PRINT_LOG_ROW_COLUMNS} FROM print_log_entries WHERE {clause} "
@@ -8669,14 +8741,15 @@ def print_log_list(search: str | None, has_printer: bool, printer_id: int | None
 
 
 def print_log_patch(entry_id: int, payload: dict, can_modify_all: bool,
-                    user_id: int | None) -> tuple[int, object]:
+                    user_id: int | None, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         row = con.execute(f"SELECT {_PRINT_LOG_ROW_COLUMNS} FROM print_log_entries "
                           "WHERE id = ? AND status != 'running'", (entry_id,)).fetchone()
-        if row is None:
+        if row is None or not _printer_scope_allows(scope, row["printer_id"]):
             return 404, {"detail": "Print log entry not found"}
         if not can_modify_all and (row["created_by_id"] is None or row["created_by_id"] != user_id):
             return 403, {"detail": "You can only update your own print log entries"}
@@ -8709,14 +8782,16 @@ def print_log_patch(entry_id: int, payload: dict, can_modify_all: bool,
     return 200, print_log_entry_json(updated)
 
 
-def print_log_delete(entry_id: int, can_modify_all: bool, user_id: int | None) -> tuple[int, object]:
+def print_log_delete(entry_id: int, can_modify_all: bool, user_id: int | None,
+                     caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
-        row = con.execute("SELECT created_by_id FROM print_log_entries WHERE id = ? AND status != 'running'",
-                          (entry_id,)).fetchone()
-        if row is None:
+        scope = _printer_scope_for_caller(con, caller)
+        row = con.execute("SELECT created_by_id, printer_id FROM print_log_entries "
+                          "WHERE id = ? AND status != 'running'", (entry_id,)).fetchone()
+        if row is None or not _printer_scope_allows(scope, row["printer_id"]):
             return 404, {"detail": "Print log entry not found"}
         if not can_modify_all and (row["created_by_id"] is None or row["created_by_id"] != user_id):
             return 403, {"detail": "You can only delete your own print log entries"}
@@ -8727,12 +8802,18 @@ def print_log_delete(entry_id: int, can_modify_all: bool, user_id: int | None) -
     return 200, {"status": "deleted", "id": entry_id}
 
 
-def print_log_clear() -> tuple[int, object]:
+def print_log_clear(caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
-        cur = con.execute("DELETE FROM print_log_entries WHERE status != 'running'")
+        scope = _printer_scope_for_caller(con, caller)
+        where = ["status != 'running'"]
+        args: list[object] = []
+        scope_clause = _printer_scope_where(scope, "printer_id", args)
+        if scope_clause is not None:
+            where.append(scope_clause)
+        cur = con.execute(f"DELETE FROM print_log_entries WHERE {' AND '.join(where)}", args)
         deleted = int(cur.rowcount)
         con.commit()
     finally:
@@ -8740,14 +8821,16 @@ def print_log_clear() -> tuple[int, object]:
     return 200, {"deleted": deleted}
 
 
-def print_log_thumbnail(entry_id: int, read_all: bool, user_id: int | None) -> tuple[int, object]:
+def print_log_thumbnail(entry_id: int, read_all: bool, user_id: int | None,
+                        caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
-        row = con.execute("SELECT thumbnail_path, created_by_id FROM print_log_entries "
+        scope = _printer_scope_for_caller(con, caller)
+        row = con.execute("SELECT thumbnail_path, created_by_id, printer_id FROM print_log_entries "
                           "WHERE id = ? AND status != 'running'", (entry_id,)).fetchone()
-        if row is None or not row["thumbnail_path"]:
+        if row is None or not row["thumbnail_path"] or not _printer_scope_allows(scope, row["printer_id"]):
             return 404, {"detail": "Thumbnail not found"}
         if not read_all and (user_id is None or row["created_by_id"] != user_id):
             return 404, {"detail": "Thumbnail not found"}
@@ -18814,7 +18897,7 @@ class Handler(BaseHTTPRequestHandler):
                                 self._error(422, "Invalid request")
                                 return True
                             printer_filter = int(value)
-                    self._result(*assignments_list(printer_filter))
+                    self._result(*assignments_list(printer_filter, res["caller"]))
                     return True
                 if method == "POST":
                     res = self._authorize(("inventory:update",))
@@ -18827,7 +18910,7 @@ class Handler(BaseHTTPRequestHandler):
                         return True
                     caller = res["caller"]
                     user_id = int(caller["user_id"]) if caller.get("has_user") else 0
-                    self._result(*assignments_create(user_id, payload))
+                    self._result(*assignments_create(user_id, payload, res["caller"]))
                     return True
                 self._error(405, "Method Not Allowed")
                 return True
@@ -18837,7 +18920,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not res["allowed"]:
                     self._send_gate_failure(res)
                     return True
-                self._result(*assignments_delete(int(rest[0]), int(rest[1]), int(rest[2])))
+                self._result(*assignments_delete(int(rest[0]), int(rest[1]), int(rest[2]), res["caller"]))
                 return True
             self._error(404, "Not Found")
             return True
@@ -18887,32 +18970,38 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "GET":
             if segs == ["log", "export"]:
-                if gate("maintenance:read") is None: return True
-                send_csv(maintenance_log_csv())
+                res = gate("maintenance:read")
+                if res is None: return True
+                send_csv(maintenance_log_csv(None, res["caller"]))
                 return True
             if len(segs) == 4 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "log" \
                     and segs[3] == "export":
-                if gate("maintenance:read") is None: return True
-                send_csv(maintenance_log_csv(pos(segs[1])))
+                res = gate("maintenance:read")
+                if res is None: return True
+                send_csv(maintenance_log_csv(pos(segs[1]), res["caller"]))
                 return True
             if segs == ["types"]:
                 if gate("maintenance:read") is None: return True
                 self._result(*maintenance_types_list())
                 return True
             if segs == ["overview"]:
-                if gate("maintenance:read") is None: return True
-                self._result(*maintenance_overview())
+                res = gate("maintenance:read")
+                if res is None: return True
+                self._result(*maintenance_overview(res["caller"]))
                 return True
             if segs == ["summary"]:
-                if gate("maintenance:read") is None: return True
-                self._result(*maintenance_summary())
+                res = gate("maintenance:read")
+                if res is None: return True
+                self._result(*maintenance_summary(res["caller"]))
                 return True
             if len(segs) == 2 and segs[0] == "printers" and pos(segs[1]) is not None:
-                if gate("maintenance:read") is None: return True
-                self._result(*maintenance_printer_overview(pos(segs[1])))
+                res = gate("maintenance:read")
+                if res is None: return True
+                self._result(*maintenance_printer_overview(pos(segs[1]), res["caller"]))
                 return True
             if len(segs) == 3 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "log":
-                if gate("maintenance:read") is None: return True
+                res = gate("maintenance:read")
+                if res is None: return True
                 try:
                     limit = int(params.get("limit", "50"))
                     offset = int(params.get("offset", "0"))
@@ -18920,11 +19009,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(422, "Invalid request"); return True
                 if limit < 1 or limit > 500 or offset < 0:
                     self._error(422, "Invalid request"); return True
-                self._result(*maintenance_printer_log(pos(segs[1]), limit, offset))
+                self._result(*maintenance_printer_log(pos(segs[1]), limit, offset, res["caller"]))
                 return True
             if len(segs) == 3 and segs[0] == "items" and pos(segs[1]) is not None and segs[2] == "history":
-                if gate("maintenance:read") is None: return True
-                self._result(*maintenance_item_history(pos(segs[1])))
+                res = gate("maintenance:read")
+                if res is None: return True
+                self._result(*maintenance_item_history(pos(segs[1]), res["caller"]))
                 return True
             self._error(404, "Not Found"); return True
 
@@ -18942,8 +19032,9 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if len(segs) == 4 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "assign" \
                     and pos(segs[3]) is not None:
-                if gate("maintenance:create") is None: return True
-                self._result(*maintenance_assign(pos(segs[1]), pos(segs[3])))
+                res = gate("maintenance:create")
+                if res is None: return True
+                self._result(*maintenance_assign(pos(segs[1]), pos(segs[3]), res["caller"]))
                 return True
             if len(segs) == 3 and segs[0] == "items" and pos(segs[1]) is not None and segs[2] == "perform":
                 res = gate("maintenance:update")
@@ -18964,21 +19055,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._result(*maintenance_types_update(pos(segs[1]), payload))
                 return True
             if len(segs) == 2 and segs[0] == "items" and pos(segs[1]) is not None:
-                if gate("maintenance:update") is None: return True
+                res = gate("maintenance:update")
+                if res is None: return True
                 payload, err = self._read_json()
                 if err:
                     self._error(400, err); return True
-                self._result(*maintenance_item_update(pos(segs[1]), payload))
+                self._result(*maintenance_item_update(pos(segs[1]), payload, res["caller"]))
                 return True
             if len(segs) == 3 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "hours":
-                if gate("maintenance:update") is None: return True
+                res = gate("maintenance:update")
+                if res is None: return True
                 try:
                     total_hours = float(params["total_hours"])
                 except (KeyError, ValueError):
                     self._error(422, "Invalid request"); return True
                 if not math.isfinite(total_hours):
                     self._error(422, "Invalid request"); return True
-                self._result(*maintenance_printer_set_hours(pos(segs[1]), total_hours))
+                self._result(*maintenance_printer_set_hours(pos(segs[1]), total_hours, res["caller"]))
                 return True
             self._error(404, "Not Found"); return True
 
@@ -18988,27 +19081,30 @@ class Handler(BaseHTTPRequestHandler):
                 self._result(*maintenance_types_delete(pos(segs[1])))
                 return True
             if len(segs) == 2 and segs[0] == "items" and pos(segs[1]) is not None:
-                if gate("maintenance:delete") is None: return True
-                self._result(*maintenance_item_remove(pos(segs[1])))
+                res = gate("maintenance:delete")
+                if res is None: return True
+                self._result(*maintenance_item_remove(pos(segs[1]), res["caller"]))
                 return True
             if segs == ["log"] or (len(segs) == 2 and segs[0] == "log" and pos(segs[1]) is not None):
-                if gate("maintenance:delete") is None: return True
+                res = gate("maintenance:delete")
+                if res is None: return True
                 if len(segs) == 2:
-                    self._result(*maintenance_log_delete_entry(pos(segs[1])))
+                    self._result(*maintenance_log_delete_entry(pos(segs[1]), res["caller"]))
                     return True
                 try:
                     days = int(params["older_than_days"])
                 except (KeyError, ValueError):
                     self._error(422, "Invalid request"); return True
-                self._result(*maintenance_log_delete_older(days))
+                self._result(*maintenance_log_delete_older(days, None, res["caller"]))
                 return True
             if len(segs) == 3 and segs[0] == "printers" and pos(segs[1]) is not None and segs[2] == "log":
-                if gate("maintenance:delete") is None: return True
+                res = gate("maintenance:delete")
+                if res is None: return True
                 try:
                     days = int(params["older_than_days"])
                 except (KeyError, ValueError):
                     self._error(422, "Invalid request"); return True
-                self._result(*maintenance_log_delete_older(days, pos(segs[1])))
+                self._result(*maintenance_log_delete_older(days, pos(segs[1]), res["caller"]))
                 return True
             self._error(404, "Not Found"); return True
 
@@ -22792,7 +22888,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 con.close()
             if not auth_on:
-                return {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                return {"auth_enabled": False, "has_user": False, "via_jwt": False, "user_id": 0}, True
             token = params.get("token", "")
             if token:
                 username = verify_media_token(token)
@@ -22807,10 +22903,12 @@ class Handler(BaseHTTPRequestHandler):
                 if user is None or not user["is_active"]:
                     self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
                     return None
+                token_caller = {"auth_enabled": True, "via_jwt": True, "has_user": True,
+                                "user_id": user["id"], "is_admin": bool(user["is_admin"])}
                 if _has_permission(user, "archives:read_all"):
-                    return {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                    return dict(token_caller), True
                 if _has_permission(user, "archives:read_own"):
-                    return {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                    return dict(token_caller), False
                 self._error(403, "Missing permission: archives:read_own or archives:read_all")
                 return None
             return ownership("archives:read_all", "archives:read_own")
@@ -22822,7 +22920,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                status, res = print_log_thumbnail(entry_id, read_all, jwt_user_id(caller))
+                status, res = print_log_thumbnail(entry_id, read_all, jwt_user_id(caller), caller)
                 if status != 200:
                     self._result(status, res)
                     return True
@@ -22870,7 +22968,7 @@ class Handler(BaseHTTPRequestHandler):
                 owner = None if read_all else (jwt_user_id(caller) or -1)
                 self._result(*print_log_list(
                     params.get("search"), has_printer, printer_id, params.get("created_by_username"),
-                    params.get("status"), date_from, date_to, limit, offset, sort_by, sort_dir, owner))
+                    params.get("status"), date_from, date_to, limit, offset, sort_by, sort_dir, owner, caller))
                 return True
             self._error(404, "Not Found")
             return True
@@ -22892,7 +22990,7 @@ class Handler(BaseHTTPRequestHandler):
                     if key in payload and payload[key] is not None and not isinstance(payload[key], str):
                         self._error(422, "Invalid request")
                         return True
-                self._result(*print_log_patch(entry_id, payload, read_all, jwt_user_id(caller)))
+                self._result(*print_log_patch(entry_id, payload, read_all, jwt_user_id(caller), caller))
                 return True
             self._error(404, "Not Found")
             return True
@@ -22902,7 +23000,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
-                self._result(*print_log_clear())
+                self._result(*print_log_clear(res["caller"]))
                 return True
             if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
                 entry_id = int(segs[0])
@@ -22910,7 +23008,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                self._result(*print_log_delete(entry_id, read_all, jwt_user_id(caller)))
+                self._result(*print_log_delete(entry_id, read_all, jwt_user_id(caller), caller))
                 return True
             self._error(404, "Not Found")
             return True

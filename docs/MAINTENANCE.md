@@ -85,7 +85,17 @@ API-key scopes: `maintenance:read` → `can_read_status`; `maintenance:create/up
   rod-type-specific system tasks per printer model; this port seeds only the 9 universal
   default types and applies all system types to every printer.
 - No maintenance-due notifications / MQTT relay publish on perform (notification/MQTT services
-  are later phases); no printer-scope filtering (all printers visible, as in the other Phase-2
-  routes).
+  are later phases).
+- **Printer scope (#1727, auth enabled):** `/maintenance/overview` and `/maintenance/summary`
+  list/count only printers in the caller's scope; per-printer routes (`GET /printers/{id}`,
+  `/printers/{id}/log`, `/printers/{id}/log/export`, `DELETE /printers/{id}/log`,
+  `PATCH /printers/{id}/hours`, `POST /printers/{id}/assign/{type}`) answer `404 Printer not
+  found` for out-of-scope ids; item routes (`PATCH`/`DELETE /items/{id}`, `POST .../perform`,
+  `GET .../history`) answer `404 Maintenance item not found` when the item's printer is out of
+  scope (`history` still `[]` for an unknown item); `GET /log/export` and
+  `DELETE /log?older_than_days=` use the strict scope filter (entries of deleted printers /
+  `printer_id NULL` are only visible/deletable to unrestricted callers, and every printer
+  entry is filtered), while `DELETE /log/{entry_id}` hides out-of-scope and NULL-printer
+  entries with `404 Maintenance log entry not found`.
 - Ownerless API-key log attribution uses the key prefix (`API key: bb_…`) instead of the key's
   display name (the auth caller struct does not carry the name).
