@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v24, 42 tables, upstream-compatible; see
+Schema created on first open (schema v25, 42 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -255,6 +255,8 @@ CREATE TABLE IF NOT EXISTS library_files (
   created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, deleted_at DATETIME,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+-- Phase 2c: external library file mtime (#2680), schema_version -> '25' (ALTER TABLE ADD COLUMN)
+ALTER TABLE library_files ADD COLUMN fs_modified_at DATETIME;
 CREATE INDEX IF NOT EXISTS ix_library_files_deleted_at ON library_files (deleted_at);
 CREATE INDEX IF NOT EXISTS ix_library_files_file_hash ON library_files (file_hash);
 

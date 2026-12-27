@@ -4893,6 +4893,40 @@ esp_err_t library_folders_list_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+
+esp_err_t library_folders_external_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_create_external_folder_json(doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_folders_scan_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/folders");
+  int64_t id = 0;
+  if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "scan")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"library:upload"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_scan_external_folder_json(id, &actor, &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t library_folders_create_handler(httpd_req_t *req) {
   static const char *const perms[] = {"library:upload"};
   bam_auth_caller_t caller = {};
@@ -6163,7 +6197,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.server_port = BAM_HTTP_PORT;
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 224;  // 180+ routes incl. exact + wildcard aliases
+  cfg.max_uri_handlers = 240;  // 180+ routes incl. exact + wildcard aliases
   cfg.max_open_sockets = 10;  // HTTP + up to 8 realtime /api/v1/ws clients
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
@@ -6332,6 +6366,8 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/library/folders", HTTP_POST, library_folders_create_handler);
   register_uri(s_httpd, "/api/v1/library/folders/", HTTP_POST, library_folders_create_handler);
   register_uri(s_httpd, "/api/v1/library/folders/*", HTTP_GET, library_folders_get_handler);
+  register_uri(s_httpd, "/api/v1/library/folders/external", HTTP_POST, library_folders_external_create_handler);
+  register_uri(s_httpd, "/api/v1/library/folders/*", HTTP_POST, library_folders_scan_handler);
   register_uri(s_httpd, "/api/v1/library/folders/*", HTTP_PUT, library_folders_put_handler);
   register_uri(s_httpd, "/api/v1/library/folders/*", HTTP_DELETE, library_folders_delete_handler);
 

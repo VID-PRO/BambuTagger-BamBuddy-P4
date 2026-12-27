@@ -85,6 +85,8 @@ cJSON *bam_library_folder_create_json(const cJSON *body, const bam_library_actor
 cJSON *bam_library_folder_update_json(int64_t folder_id, const cJSON *body, const bam_library_actor_t *actor,
                                       int *status);
 cJSON *bam_library_folder_delete_json(int64_t folder_id, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_create_external_folder_json(const cJSON *body, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_scan_external_folder_json(int64_t folder_id, const bam_library_actor_t *actor, int *status);
 // Folder lookups + markdown readme (#3201 / #1268): arrays of FolderResponse
 // sorted by name for folders linked to a project/archive that the caller may
 // see (by-archive answers [] when the archive is missing/invisible/deleted);

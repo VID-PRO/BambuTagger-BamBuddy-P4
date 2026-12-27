@@ -3,14 +3,17 @@
 
 #include "bam_library.h"
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ctime>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -48,15 +51,16 @@ struct LibRow {
        has_last_printed = false, has_notes = false, has_external_url = false, has_creator = false, has_u_name = false,
        has_folder_name = false, has_variant_group = false, has_variant_target = false, has_photos = false;
   int64_t variant_group_id = 0, variant_position = 0;
+  bool has_fs_modified = false;
   std::string filename, file_path, file_type, file_hash, thumbnail_path, metadata, last_printed_at, notes, external_url,
-      created_at, updated_at, u_username, folder_name, variant_target_model, photos;
+      created_at, updated_at, u_username, folder_name, variant_target_model, photos, fs_modified_at;
 };
 
 const char *kLibSelect =
     "SELECT f.id, f.folder_id, f.project_id, f.is_external, f.filename, f.file_path, f.file_type, f.file_size, "
     "f.file_hash, f.thumbnail_path, f.file_metadata, f.print_count, f.last_printed_at, f.notes, f.clears_plate, "
     "f.external_url, f.source_url, f.created_by_id, f.deleted_at, f.created_at, f.updated_at, u.username, fo.name, "
-    "f.variant_group_id, f.variant_position, f.variant_target_model, f.photos "
+    "f.variant_group_id, f.variant_position, f.variant_target_model, f.photos, f.fs_modified_at "
     "FROM library_files f LEFT JOIN users u ON u.id = f.created_by_id "
     "LEFT JOIN library_folders fo ON fo.id = f.folder_id";
 
@@ -103,6 +107,7 @@ void load_lib_row(sqlite3_stmt *st, LibRow &f) {
   f.variant_position = col_has(st, 24) ? sqlite3_column_int64(st, 24) : 0;
   f.variant_target_model = col_opt(st, 25, &f.has_variant_target);
   f.photos = col_opt(st, 26, &f.has_photos);
+  f.fs_modified_at = col_opt(st, 27, &f.has_fs_modified);
 }
 
 std::vector<std::string> lib_photo_list(const LibRow &f) {
@@ -131,12 +136,14 @@ struct FolderRow {
   int64_t id = 0, parent_id = 0, project_id = 0, archive_id = 0, created_by_id = 0;
   bool has_parent = false, has_project = false, has_archive = false, has_creator = false;
   bool is_external = false, shared = false;
-  std::string name, created_at, updated_at;
+  bool external_readonly = false, external_show_hidden = false;
+  bool has_external_path = false, has_fs_modified = false;
+  std::string name, created_at, updated_at, external_path, fs_modified_at;
 };
 
 const char *kFolderSelect =
-    "SELECT id, name, parent_id, project_id, archive_id, is_external, shared, created_by_id, created_at, updated_at "
-    "FROM library_folders";
+    "SELECT id, name, parent_id, project_id, archive_id, is_external, shared, created_by_id, created_at, updated_at, "
+    "external_readonly, external_show_hidden, external_path, fs_modified_at FROM library_folders";
 
 void load_folder_row(sqlite3_stmt *st, FolderRow &f) {
   f = FolderRow{};
@@ -154,6 +161,12 @@ void load_folder_row(sqlite3_stmt *st, FolderRow &f) {
   f.created_by_id = f.has_creator ? sqlite3_column_int64(st, 7) : 0;
   f.created_at = col_text(st, 8);
   f.updated_at = col_text(st, 9);
+  f.external_readonly = sqlite3_column_int(st, 10) != 0;
+  f.external_show_hidden = sqlite3_column_int(st, 11) != 0;
+  f.has_external_path = col_has(st, 12);
+  f.external_path = col_text(st, 12);
+  f.has_fs_modified = col_has(st, 13);
+  f.fs_modified_at = col_text(st, 13);
 }
 
 cJSON *status_error(int code, const char *detail, int *status) {
@@ -292,7 +305,8 @@ cJSON *lib_to_json_list_locked(sqlite3 *db, const LibRow &f, const ListVariantIn
   add_nullable_num(o, "created_by_id", f.has_creator, static_cast<double>(f.created_by_id));
   add_nullable_str(o, "created_by_username", f.has_u_name, f.u_username);
   cJSON_AddStringToObject(o, "created_at", to_iso_datetime(f.created_at).c_str());
-  cJSON_AddNullToObject(o, "fs_modified_at");
+  if (f.has_fs_modified && !f.fs_modified_at.empty()) cJSON_AddStringToObject(o, "fs_modified_at", to_iso_datetime(f.fs_modified_at).c_str());
+  else cJSON_AddNullToObject(o, "fs_modified_at");
   cJSON *meta = parse_metadata(f);
   add_metadata_summary(o, meta);
   if (meta != nullptr) cJSON_Delete(meta);
@@ -541,8 +555,8 @@ void folder_file_stats_locked(sqlite3 *db, int64_t folder_id, int64_t owner_filt
   *count = 0;
   latest_updated->clear();
   const std::string sql =
-      "SELECT COUNT(*), MAX(updated_at) FROM library_files WHERE folder_id = ?1 AND deleted_at IS NULL" +
-      std::string(owner_filter > 0 ? " AND created_by_id = ?2" : "") + ";";
+      "SELECT COUNT(*), MAX(COALESCE(fs_modified_at, updated_at)) FROM library_files WHERE folder_id = ?1 "
+      "AND deleted_at IS NULL" + std::string(owner_filter > 0 ? " AND created_by_id = ?2" : "") + ";";
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
     sqlite3_bind_int64(st, 1, folder_id);
@@ -670,7 +684,7 @@ cJSON *folder_common_json_locked(sqlite3 *db, const FolderRow &f, const bam_libr
   int64_t file_count = 0;
   std::string latest_file;
   folder_file_stats_locked(db, f.id, owner_filter, &file_count, &latest_file);
-  std::string latest = f.updated_at;
+  std::string latest = (f.has_fs_modified && !f.fs_modified_at.empty()) ? f.fs_modified_at : f.updated_at;
   if (!latest_file.empty() && latest_file > latest) latest = latest_file;
   if (latest_override != nullptr) latest = *latest_override;
   int64_t link_id = 0;
@@ -684,8 +698,8 @@ cJSON *folder_common_json_locked(sqlite3 *db, const FolderRow &f, const bam_libr
   cJSON_AddNullToObject(o, "project_name");
   add_nullable_str(o, "archive_name", link_id > 0, link_name);
   cJSON_AddBoolToObject(o, "is_external", f.is_external);
-  cJSON_AddNullToObject(o, "external_path");
-  cJSON_AddBoolToObject(o, "external_readonly", false);
+  add_nullable_str(o, "external_path", f.has_external_path, f.external_path);
+  cJSON_AddBoolToObject(o, "external_readonly", f.external_readonly);
   cJSON_AddNumberToObject(o, "file_count", static_cast<double>(file_count));
   if (!latest.empty()) cJSON_AddStringToObject(o, "latest_activity_at", to_iso_datetime(latest).c_str());
   else cJSON_AddNullToObject(o, "latest_activity_at");
@@ -700,7 +714,7 @@ cJSON *folder_common_json_locked(sqlite3 *db, const FolderRow &f, const bam_libr
 cJSON *folder_response_locked(sqlite3 *db, const FolderRow &f, const bam_library_actor_t *actor) {
   cJSON *o = folder_common_json_locked(db, f, actor, nullptr);
   if (o == nullptr) return nullptr;
-  cJSON_AddBoolToObject(o, "external_show_hidden", false);
+  cJSON_AddBoolToObject(o, "external_show_hidden", f.external_show_hidden);
   cJSON_AddStringToObject(o, "created_at", to_iso_datetime(f.created_at).c_str());
   cJSON_AddStringToObject(o, "updated_at", to_iso_datetime(f.updated_at).c_str());
   return o;
@@ -744,6 +758,9 @@ void release_file_queue_refs_locked(sqlite3 *db, int64_t file_id, const std::str
   }
   exec_sql_locked(("UPDATE print_queue SET library_file_id = NULL WHERE library_file_id = " +
                    std::to_string(file_id) + ";")
+                      .c_str());
+  // delete_dependent_variants: FK cascades are not enforced on SQLite.
+  exec_sql_locked(("DELETE FROM print_queue_variants WHERE library_file_id = " + std::to_string(file_id) + ";")
                       .c_str());
 }
 
@@ -1067,6 +1084,8 @@ esp_err_t bam_library_init(const char *data_dir) {
       "variant_position INTEGER NOT NULL DEFAULT 0, variant_target_model VARCHAR(50), "
       "created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, deleted_at DATETIME, "
       "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+      // Phase 2c: external file mtime (schema v25).
+      "ALTER TABLE library_files ADD COLUMN fs_modified_at DATETIME;",
       "CREATE INDEX IF NOT EXISTS ix_library_files_deleted_at ON library_files (deleted_at);",
       "CREATE INDEX IF NOT EXISTS ix_library_files_file_hash ON library_files (file_hash);",
       // Phase 2c: library folders (schema v13)
@@ -1096,8 +1115,8 @@ esp_err_t bam_library_init(const char *data_dir) {
       "created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, "
       "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
       "CREATE INDEX IF NOT EXISTS ix_library_files_variant_group_id ON library_files (variant_group_id);",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '15') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 15 THEN '15' ELSE value END;",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '25') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 25 THEN '25' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;
@@ -1142,7 +1161,7 @@ cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bo
       sql += " AND f.folder_id IS NULL";
     }
     if (internal_only) sql += " AND f.is_external = 0";
-    if (external_only) sql += " AND 1 = 0";
+    if (external_only) sql += " AND f.is_external = 1";
   }
   if (owner_filter > 0) sql += " AND f.created_by_id = " + std::to_string(owner_filter);
   sql += " ORDER BY f.created_at DESC, f.id DESC;";
@@ -1174,7 +1193,7 @@ cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bo
     gsql += ")";
     if (owner_filter > 0) gsql += " AND f.created_by_id = " + std::to_string(owner_filter);
     if (internal_only) gsql += " AND f.is_external = 0";
-    if (external_only) gsql += " AND 1 = 0";
+    if (external_only) gsql += " AND f.is_external = 1";
     gsql += " ORDER BY f.variant_group_id, f.variant_position, f.id;";
     std::set<int64_t> shown_ids;
     for (const auto &f : rows) shown_ids.insert(f.id);
@@ -1919,7 +1938,7 @@ cJSON *bam_library_folders_tree_json(const bam_library_actor_t *actor, int *stat
     int64_t count = 0;
     std::string latest_file;
     folder_file_stats_locked(db, f.id, owner_filter, &count, &latest_file);
-    std::string latest = f.updated_at;
+    std::string latest = (f.has_fs_modified && !f.fs_modified_at.empty()) ? f.fs_modified_at : f.updated_at;
     if (!latest_file.empty() && latest_file > latest) latest = latest_file;
     Node n;
     n.folder = &f;
@@ -4018,3 +4037,406 @@ cJSON *bam_library_upload_preview_thumbnail_json(int64_t file_id, const uint8_t 
 }
 
 }  // extern "C"
+
+cJSON *bam_library_create_external_folder_json(const cJSON *body, const bam_library_actor_t *actor, int *status) {
+  (void)actor;
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *name_j = cJSON_GetObjectItemCaseSensitive(body, "name");
+  const cJSON *path_j = cJSON_GetObjectItemCaseSensitive(body, "external_path");
+  if (name_j == nullptr || !cJSON_IsString(name_j) || name_j->valuestring == nullptr) {
+    return status_error(422, "Invalid request", status);
+  }
+  const std::string name(name_j->valuestring);
+  if (name.empty() || name.size() > 255) return status_error(422, "Invalid request", status);
+  if (path_j == nullptr || !cJSON_IsString(path_j) || path_j->valuestring == nullptr) {
+    return status_error(422, "Invalid request", status);
+  }
+  const std::string ext_path(path_j->valuestring);
+  if (ext_path.empty() || ext_path.size() > 500) return status_error(422, "Invalid request", status);
+  const cJSON *ro = cJSON_GetObjectItemCaseSensitive(body, "readonly");
+  if (ro != nullptr && !cJSON_IsBool(ro)) return status_error(422, "Invalid request", status);
+  const cJSON *sh = cJSON_GetObjectItemCaseSensitive(body, "show_hidden");
+  if (sh != nullptr && !cJSON_IsBool(sh)) return status_error(422, "Invalid request", status);
+  const cJSON *pid = cJSON_GetObjectItemCaseSensitive(body, "parent_id");
+  if (pid != nullptr && !cJSON_IsNull(pid)) {
+    const bool is_int = cJSON_IsNumber(pid) && std::isfinite(pid->valuedouble) &&
+                        std::floor(pid->valuedouble) == pid->valuedouble;
+    if (!is_int) return status_error(422, "Invalid request", status);
+  }
+  // Firmware has no host-filesystem allowlist env: upstream's default deployment
+  // behaviour applies (BAMBUDDY_EXTERNAL_ROOTS unset -> external folders disabled).
+  return status_error(400,
+                      "External folders are not enabled on this deployment. Ask the operator to set "
+                      "BAMBUDDY_EXTERNAL_ROOTS=<colon-separated paths>.",
+                      status);
+}
+
+cJSON *bam_library_scan_external_folder_json(int64_t folder_id, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  FolderRow root;
+  if (!fetch_folder_locked(db, folder_id, &root)) return status_error(404, "Folder not found", status);
+  if (!sees_all(actor) && !folder_is_visible(db, folder_id, actor)) {
+    return status_error(404, "Folder not found", status);
+  }
+  if (!root.is_external || !root.has_external_path || root.external_path.empty()) {
+    return status_error(400, "Not an external folder", status);
+  }
+  struct stat rst = {};
+  if (stat(root.external_path.c_str(), &rst) != 0 || !S_ISDIR(rst.st_mode)) {
+    const std::string msg = "External path is not accessible: " + root.external_path;
+    return status_error(400, msg.c_str(), status);
+  }
+  auto mtime_str = [](const std::string &path) -> std::string {
+    struct stat st = {};
+    if (stat(path.c_str(), &st) != 0) return "";
+    struct tm tmv = {};
+    gmtime_r(&st.st_mtime, &tmv);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+    return buf;
+  };
+  auto join_path = [](const std::string &a, const std::string &b) -> std::string {
+    if (a.empty()) return b;
+    if (a.back() == '/') return a + b;
+    return a + "/" + b;
+  };
+  auto lower_str = [](std::string s) {
+    for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+  };
+  auto last_ext = [&](const std::string &name) -> std::string {
+    const size_t slash = name.find_last_of("/\\");
+    const std::string base = slash == std::string::npos ? name : name.substr(slash + 1);
+    const size_t dot = base.find_last_of('.');
+    if (dot == std::string::npos || dot == 0) return "";
+    return lower_str(base.substr(dot));
+  };
+  auto scannable = [&](const std::string &name) -> bool {
+    const std::string lower = lower_str(name);
+    static const char *const exts[] = {".3mf", ".gcode", ".stl", ".obj", ".step", ".stp", ".png", ".jpg",
+                                       ".jpeg", ".gif", ".webp", ".svg", ".md", ".pdf", ".csv", ".xlsx", ".ods"};
+    for (const char *e : exts) {
+      const size_t n = std::strlen(e);
+      if (lower.size() >= n && lower.compare(lower.size() - n, n, e) == 0) return true;
+    }
+    return lower.size() >= 10 && lower.compare(lower.size() - 10, 10, ".gcode.3mf") == 0;
+  };
+  auto list_children = [&](int64_t parent, std::vector<int64_t> *out) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT id FROM library_folders WHERE is_external = 1 AND parent_id = ?1 "
+                               "ORDER BY id;", -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, parent);
+      while (sqlite3_step(st) == SQLITE_ROW) out->push_back(sqlite3_column_int64(st, 0));
+      sqlite3_finalize(st);
+    }
+  };
+  std::vector<int64_t> all_ids{folder_id};
+  std::map<int64_t, FolderRow> by_id;
+  for (size_t i = 0; i < all_ids.size(); i++) {
+    std::vector<int64_t> kids;
+    list_children(all_ids[i], &kids);
+    for (int64_t kid : kids) {
+      FolderRow cf;
+      if (fetch_folder_locked(db, kid, &cf)) by_id[kid] = cf;
+      all_ids.push_back(kid);
+    }
+  }
+  struct ExistingFile {
+    int64_t id = 0;
+    std::string filename, thumbnail_path;
+  };
+  std::map<std::string, ExistingFile> existing;
+  {
+    std::string sql =
+        "SELECT id, file_path, filename, thumbnail_path FROM library_files WHERE deleted_at IS NULL "
+        "AND is_external = 1 AND folder_id IN (";
+    for (size_t i = 0; i < all_ids.size(); i++) sql += i == 0 ? "?" : ",?";
+    sql += ");";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      int idx = 1;
+      for (int64_t id : all_ids) sqlite3_bind_int64(st, idx++, id);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        ExistingFile ef;
+        ef.id = sqlite3_column_int64(st, 0);
+        std::string fp = col_text(st, 1);
+        ef.filename = col_text(st, 2);
+        ef.thumbnail_path = col_has(st, 3) ? col_text(st, 3) : "";
+        existing[fp] = ef;
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  std::map<std::string, int64_t> folder_cache;
+  folder_cache[""] = folder_id;
+  const std::string root_prefix = root.external_path + "/";
+  for (auto &kv : by_id) {
+    if (!kv.second.has_external_path) continue;
+    const std::string &p = kv.second.external_path;
+    if (p.size() > root_prefix.size() && p.compare(0, root_prefix.size(), root_prefix) == 0) {
+      std::string rel = p.substr(root_prefix.size());
+      for (char &c : rel) if (c == '\\') c = '/';
+      if (!rel.empty()) folder_cache[rel] = kv.first;
+    }
+  }
+  const bool show_hidden = root.external_show_hidden;
+  int added = 0, removed = 0;
+  std::set<std::string> found_paths, seen_rel_dirs;
+  std::map<int64_t, std::string> folder_mtimes;
+
+  std::function<void(const std::string &, const std::string &)> walk =
+      [&](const std::string &full, const std::string &rel) {
+        seen_rel_dirs.insert(rel);
+        int64_t target_folder = folder_id;
+        if (!rel.empty()) {
+          auto hit = folder_cache.find(rel);
+          if (hit != folder_cache.end()) {
+            target_folder = hit->second;
+          } else {
+            std::string current_path;
+            int64_t parent_id = folder_id;
+            size_t pos = 0;
+            while (pos <= rel.size()) {
+              const size_t next = rel.find('/', pos);
+              const std::string part = next == std::string::npos ? rel.substr(pos) : rel.substr(pos, next - pos);
+              if (!part.empty()) {
+                current_path = current_path.empty() ? part : current_path + "/" + part;
+                auto h = folder_cache.find(current_path);
+                if (h != folder_cache.end()) {
+                  parent_id = h->second;
+                } else {
+                  int64_t found_id = 0;
+                  sqlite3_stmt *qs = nullptr;
+                  if (sqlite3_prepare_v2(db, "SELECT id FROM library_folders WHERE name = ?1 AND parent_id = ?2 "
+                                             "AND is_external = 1 LIMIT 1;", -1, &qs, nullptr) == SQLITE_OK) {
+                    sqlite3_bind_text(qs, 1, part.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(qs, 2, parent_id);
+                    if (sqlite3_step(qs) == SQLITE_ROW) found_id = sqlite3_column_int64(qs, 0);
+                    sqlite3_finalize(qs);
+                  }
+                  if (found_id <= 0) {
+                    sqlite3_stmt *ins = nullptr;
+                    const char *isql =
+                        "INSERT INTO library_folders (name, parent_id, is_external, shared, external_path, "
+                        "external_readonly, external_show_hidden, created_by_id, created_at, updated_at) "
+                        "VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);";
+                    if (sqlite3_prepare_v2(db, isql, -1, &ins, nullptr) == SQLITE_OK) {
+                      const std::string sub_path = join_path(root.external_path, current_path);
+                      sqlite3_bind_text(ins, 1, part.c_str(), -1, SQLITE_TRANSIENT);
+                      sqlite3_bind_int64(ins, 2, parent_id);
+                      sqlite3_bind_int(ins, 3, root.shared ? 1 : 0);
+                      sqlite3_bind_text(ins, 4, sub_path.c_str(), -1, SQLITE_TRANSIENT);
+                      sqlite3_bind_int(ins, 5, root.external_readonly ? 1 : 0);
+                      sqlite3_bind_int(ins, 6, root.external_show_hidden ? 1 : 0);
+                      if (root.has_creator) sqlite3_bind_int64(ins, 7, root.created_by_id);
+                      else sqlite3_bind_null(ins, 7);
+                      if (sqlite3_step(ins) == SQLITE_DONE) found_id = sqlite3_last_insert_rowid(db);
+                      sqlite3_finalize(ins);
+                    }
+                  }
+                  if (found_id <= 0) return;
+                  folder_cache[current_path] = found_id;
+                  parent_id = found_id;
+                }
+              }
+              if (next == std::string::npos) break;
+              pos = next + 1;
+            }
+            target_folder = parent_id;
+          }
+        }
+        const std::string mt = mtime_str(full);
+        if (!mt.empty()) folder_mtimes[target_folder] = mt;
+        DIR *dir = opendir(full.c_str());
+        if (dir == nullptr) return;
+        struct dirent *ent = nullptr;
+        while ((ent = readdir(dir)) != nullptr) {
+          const std::string name(ent->d_name);
+          if (name == "." || name == "..") continue;
+          if (!show_hidden && !name.empty() && name[0] == '.') continue;
+          const std::string child = join_path(full, name);
+          const std::string rel_child = rel.empty() ? name : rel + "/" + name;
+          struct stat cst = {};
+          if (stat(child.c_str(), &cst) != 0) continue;
+          if (S_ISDIR(cst.st_mode)) {
+            walk(child, rel_child);
+            continue;
+          }
+          if (!S_ISREG(cst.st_mode)) continue;
+          if (!scannable(name)) continue;
+          found_paths.insert(child);
+          const std::string f_mtime = mtime_str(child);
+          auto existing_it = existing.find(child);
+          if (existing_it != existing.end()) {
+            sqlite3_stmt *us = nullptr;
+            if (sqlite3_prepare_v2(db, "UPDATE library_files SET fs_modified_at = ?1 WHERE id = ?2;", -1, &us,
+                                   nullptr) == SQLITE_OK) {
+              sqlite3_bind_text(us, 1, f_mtime.c_str(), -1, SQLITE_TRANSIENT);
+              sqlite3_bind_int64(us, 2, existing_it->second.id);
+              sqlite3_step(us);
+              sqlite3_finalize(us);
+            }
+            continue;
+          }
+          std::string content;
+          const bool read_ok = cst.st_size >= 0 && cst.st_size <= 16 * 1024 * 1024 && read_file(child, &content);
+          const std::string lower_name = lower_str(name);
+          const std::string ext = last_ext(name);
+          std::string file_type = "unknown";
+          std::string meta_text, rel_thumb;
+          std::vector<uint8_t> thumb;
+          std::string thumb_ext = ".png";
+          const uint8_t *bytes = read_ok ? reinterpret_cast<const uint8_t *>(content.data()) : nullptr;
+          const size_t blen = read_ok ? content.size() : 0;
+          if (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".3mf") == 0) {
+            bamthreemf::Metadata meta;
+            if (bytes != nullptr && bamthreemf::parse(bytes, blen, &meta)) {
+              cJSON *mo = cJSON_CreateObject();
+              if (mo != nullptr) {
+                if (meta.has_time) cJSON_AddNumberToObject(mo, "print_time_seconds", static_cast<double>(meta.print_time_seconds));
+                if (meta.has_grams) cJSON_AddNumberToObject(mo, "filament_used_grams", meta.filament_used_grams);
+                if (!meta.filament_type.empty()) cJSON_AddStringToObject(mo, "filament_type", meta.filament_type.c_str());
+                if (!meta.filament_color.empty()) cJSON_AddStringToObject(mo, "filament_color", meta.filament_color.c_str());
+                if (meta.has_layer) cJSON_AddNumberToObject(mo, "layer_height", meta.layer_height);
+                if (meta.has_nozzle) cJSON_AddNumberToObject(mo, "nozzle_diameter", meta.nozzle_diameter);
+                if (!meta.bed_type.empty()) cJSON_AddStringToObject(mo, "bed_type", meta.bed_type.c_str());
+                if (!meta.sliced_for_model.empty()) cJSON_AddStringToObject(mo, "sliced_for_model", meta.sliced_for_model.c_str());
+                if (cJSON_GetArraySize(mo) > 0) {
+                  char *printed = cJSON_PrintUnformatted(mo);
+                  if (printed != nullptr) {
+                    meta_text = printed;
+                    cJSON_free(printed);
+                  }
+                }
+                cJSON_Delete(mo);
+              }
+              if (!meta.thumbnail_png.empty()) thumb = meta.thumbnail_png;
+              file_type = meta.has_gcode ? "gcode.3mf" : "3mf";
+            } else {
+              file_type = "3mf";
+            }
+          } else if (lower_name.size() >= 6 && lower_name.compare(lower_name.size() - 6, 6, ".gcode") == 0) {
+            file_type = "gcode";
+            if (bytes != nullptr) thumb = lib_gcode_thumbnail(bytes, blen);
+          } else {
+            file_type = ext.size() > 1 ? ext.substr(1) : "unknown";
+            static const char *const imgs[] = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif"};
+            bool is_img = false;
+            for (const char *ie : imgs) if (ext == ie) is_img = true;
+            if (is_img && blen > 0 && blen < 500000) {
+              thumb.assign(bytes, bytes + blen);
+              thumb_ext = ext;
+            }
+          }
+          if (!thumb.empty()) {
+            rel_thumb = "library/thumbnails/" + random_hex(16) + thumb_ext;
+            mkdir(full_path("library/thumbnails").c_str(), 0777);
+            if (!write_file(full_path(rel_thumb), thumb.data(), thumb.size())) rel_thumb.clear();
+          }
+          sqlite3_stmt *ins = nullptr;
+          const char *isql =
+              "INSERT INTO library_files (folder_id, is_external, filename, file_path, file_type, file_size, "
+              "file_hash, thumbnail_path, file_metadata, fs_modified_at, created_at, updated_at) "
+              "VALUES (?1, 1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);";
+          if (sqlite3_prepare_v2(db, isql, -1, &ins, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(ins, 1, target_folder);
+            sqlite3_bind_text(ins, 2, name.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 3, child.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 4, file_type.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(ins, 5, static_cast<int64_t>(cst.st_size));
+            if (!rel_thumb.empty()) sqlite3_bind_text(ins, 6, rel_thumb.c_str(), -1, SQLITE_TRANSIENT);
+            else sqlite3_bind_null(ins, 6);
+            if (!meta_text.empty()) sqlite3_bind_text(ins, 7, meta_text.c_str(), -1, SQLITE_TRANSIENT);
+            else sqlite3_bind_null(ins, 7);
+            sqlite3_bind_text(ins, 8, f_mtime.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(ins) == SQLITE_DONE) added++;
+            sqlite3_finalize(ins);
+          }
+        }
+        closedir(dir);
+      };
+  walk(root.external_path, "");
+  for (const auto &kv : existing) {
+    if (found_paths.count(kv.first) != 0) continue;
+    struct stat st = {};
+    if (stat(kv.first.c_str(), &st) == 0) continue;
+    if (!kv.second.thumbnail_path.empty()) unlink(full_path(kv.second.thumbnail_path).c_str());
+    release_file_queue_refs_locked(db, kv.second.id, kv.second.filename);
+    {
+      sqlite3_stmt *ds = nullptr;
+      if (sqlite3_prepare_v2(db, "DELETE FROM library_file_tags WHERE file_id = ?1;", -1, &ds, nullptr) ==
+          SQLITE_OK) {
+        sqlite3_bind_int64(ds, 1, kv.second.id);
+        sqlite3_step(ds);
+        sqlite3_finalize(ds);
+      }
+    }
+    {
+      sqlite3_stmt *ds = nullptr;
+      if (sqlite3_prepare_v2(db, "DELETE FROM library_files WHERE id = ?1;", -1, &ds, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(ds, 1, kv.second.id);
+        if (sqlite3_step(ds) == SQLITE_DONE) removed++;
+        sqlite3_finalize(ds);
+      }
+    }
+  }
+  std::vector<std::pair<std::string, int64_t>> subs;
+  for (const auto &kv : folder_cache) {
+    if (!kv.first.empty() && kv.second != folder_id) subs.push_back({kv.first, kv.second});
+  }
+  std::sort(subs.begin(), subs.end(), [](const auto &a, const auto &b) {
+    const auto depth = [](const std::string &s) { return std::count(s.begin(), s.end(), '/'); };
+    return depth(a.first) > depth(b.first);
+  });
+  for (const auto &sp : subs) {
+    if (seen_rel_dirs.count(sp.first) != 0) continue;
+    int64_t files_count = 0, child_count = 0;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM library_files WHERE folder_id = ?1 AND deleted_at IS NULL;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, sp.second);
+      if (sqlite3_step(st) == SQLITE_ROW) files_count = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+    st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM library_folders WHERE parent_id = ?1;", -1, &st, nullptr) ==
+        SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, sp.second);
+      if (sqlite3_step(st) == SQLITE_ROW) child_count = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+    if (files_count == 0 && child_count == 0) {
+      st = nullptr;
+      if (sqlite3_prepare_v2(db, "DELETE FROM library_folders WHERE id = ?1;", -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, sp.second);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+      }
+      folder_mtimes.erase(sp.second);
+    }
+  }
+  for (const auto &kv : folder_mtimes) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE library_folders SET fs_modified_at = ?1 WHERE id = ?2;", -1, &st,
+                           nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, kv.second.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(st, 2, kv.first);
+      sqlite3_step(st);
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) {
+    cJSON_AddStringToObject(o, "status", "success");
+    cJSON_AddNumberToObject(o, "added", added);
+    cJSON_AddNumberToObject(o, "removed", removed);
+  }
+  if (status != nullptr) *status = 200;
+  return o;
+}

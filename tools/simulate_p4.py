@@ -531,6 +531,7 @@ CREATE TABLE IF NOT EXISTS library_files (
   variant_group_id INTEGER,
   variant_position INTEGER NOT NULL DEFAULT 0,
   variant_target_model VARCHAR(50),
+  fs_modified_at DATETIME,
   created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
   deleted_at DATETIME,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -799,8 +800,8 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
 CREATE INDEX IF NOT EXISTS ix_budget_reservations_cost_center_id ON budget_reservations (cost_center_id);
 CREATE INDEX IF NOT EXISTS ix_budget_reservations_status ON budget_reservations (status);
 CREATE INDEX IF NOT EXISTS ix_budget_reservations_source_id ON budget_reservations (source_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '24')
-  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 24 THEN '24' ELSE value END;
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '25')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 25 THEN '25' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -867,6 +868,9 @@ def init_db() -> None:
     try:
         con.executescript(SETTINGS_SCHEMA)
         con.executescript(AUTH_SCHEMA)
+        library_cols = {r["name"] for r in con.execute("PRAGMA table_info(library_files)")}
+        if "fs_modified_at" not in library_cols:
+            con.execute("ALTER TABLE library_files ADD COLUMN fs_modified_at DATETIME")
         archive_cols = {r["name"] for r in con.execute("PRAGMA table_info(print_archives)")}
         if "photos" not in archive_cols:
             con.execute("ALTER TABLE print_archives ADD COLUMN photos TEXT")
@@ -9533,7 +9537,7 @@ _LIB_COLUMNS = (
     "f.id, f.folder_id, f.project_id, f.is_external, f.filename, f.file_path, f.file_type, f.file_size, "
     "f.file_hash, f.thumbnail_path, f.file_metadata, f.print_count, f.last_printed_at, f.notes, f.clears_plate, "
     "f.external_url, f.source_url, f.created_by_id, f.deleted_at, f.created_at, f.updated_at, "
-    "f.variant_group_id, f.variant_position, f.variant_target_model, f.photos"
+    "f.variant_group_id, f.variant_position, f.variant_target_model, f.photos, f.fs_modified_at"
 )
 _LIB_INVALID_ZIP = (
     "This .3mf file isn't a valid ZIP container. 3MF files are ZIP archives - either the file is corrupted or "
@@ -9541,7 +9545,8 @@ _LIB_INVALID_ZIP = (
 )
 _LIB_RESERVED = {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
                  "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
-_FOLDER_COLUMNS = ("id, name, parent_id, project_id, archive_id, is_external, shared, created_by_id, "
+_FOLDER_COLUMNS = ("id, name, parent_id, project_id, archive_id, is_external, external_readonly, "
+                   "external_show_hidden, external_path, fs_modified_at, shared, created_by_id, "
                    "created_at, updated_at")
 
 
@@ -9864,7 +9869,7 @@ def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row, *, with_members
         "created_by_id": int(row["created_by_id"]) if row["created_by_id"] is not None else None,
         "created_by_username": row["u_username"],
         "created_at": _iso(row["created_at"]),
-        "fs_modified_at": None,
+        "fs_modified_at": _iso(row["fs_modified_at"]) if row["fs_modified_at"] else None,
     }
     out.update(_lib_meta_summary(meta))
     gid = row["variant_group_id"]
@@ -9914,7 +9919,7 @@ def library_files_list(has_folder: bool, folder_id: int | None, include_root: bo
         if internal_only:
             sql += " AND f.is_external = 0"
         if external_only:
-            sql += " AND 1 = 0"
+            sql += " AND f.is_external = 1"
     if owner_user_id:
         sql += " AND f.created_by_id = ?"
         args.append(owner_user_id)
@@ -10140,12 +10145,13 @@ def _folder_delete_blocker(con: sqlite3.Connection, folder: sqlite3.Row, actor: 
 def _folder_file_stats(con: sqlite3.Connection, folder_id: int, owner_filter: int) -> tuple[int, str | None]:
     if owner_filter > 0:
         row = con.execute(
-            "SELECT COUNT(*), MAX(updated_at) FROM library_files WHERE folder_id = ? AND deleted_at IS NULL "
-            "AND created_by_id = ?", (folder_id, owner_filter)).fetchone()
+            "SELECT COUNT(*), MAX(COALESCE(fs_modified_at, updated_at)) FROM library_files "
+            "WHERE folder_id = ? AND deleted_at IS NULL AND created_by_id = ?",
+            (folder_id, owner_filter)).fetchone()
     else:
         row = con.execute(
-            "SELECT COUNT(*), MAX(updated_at) FROM library_files WHERE folder_id = ? AND deleted_at IS NULL",
-            (folder_id,)).fetchone()
+            "SELECT COUNT(*), MAX(COALESCE(fs_modified_at, updated_at)) FROM library_files "
+            "WHERE folder_id = ? AND deleted_at IS NULL", (folder_id,)).fetchone()
     return int(row[0] or 0), (row[1] if row[1] is not None else None)
 
 
@@ -10153,7 +10159,7 @@ def _folder_common_json(con: sqlite3.Connection, folder: sqlite3.Row, actor: dic
                         latest_override: str | None = None) -> dict:
     owner_filter = 0 if _lib_sees_all(actor) else _lib_uid(actor)
     file_count, latest_file = _folder_file_stats(con, int(folder["id"]), owner_filter)
-    latest = folder["updated_at"]
+    latest = folder["fs_modified_at"] or folder["updated_at"]
     if latest_file is not None and latest_file > latest:
         latest = latest_file
     if latest_override is not None:
@@ -10168,8 +10174,8 @@ def _folder_common_json(con: sqlite3.Connection, folder: sqlite3.Row, actor: dic
         "project_name": None,
         "archive_name": link_name,
         "is_external": bool(folder["is_external"]),
-        "external_path": None,
-        "external_readonly": False,
+        "external_path": folder["external_path"],
+        "external_readonly": bool(folder["external_readonly"]),
         "file_count": file_count,
         "latest_activity_at": _iso(latest) if latest else None,
         "created_by_id": int(folder["created_by_id"]) if folder["created_by_id"] is not None else None,
@@ -10182,7 +10188,7 @@ def _folder_common_json(con: sqlite3.Connection, folder: sqlite3.Row, actor: dic
 
 def _folder_response(con: sqlite3.Connection, folder: sqlite3.Row, actor: dict | None) -> dict:
     out = _folder_common_json(con, folder, actor)
-    out["external_show_hidden"] = False
+    out["external_show_hidden"] = bool(folder["external_show_hidden"])
     out["created_at"] = _iso(folder["created_at"])
     out["updated_at"] = _iso(folder["updated_at"])
     return out
@@ -10201,7 +10207,7 @@ def library_folders_tree(actor: dict | None) -> tuple[int, object]:
         for f in rows:
             fid = int(f["id"])
             file_count, latest_file = _folder_file_stats(con, fid, owner_filter)
-            latest = f["updated_at"]
+            latest = f["fs_modified_at"] or f["updated_at"]
             if latest_file is not None and latest_file > latest:
                 latest = latest_file
             nodes[fid] = {"row": f, "children": [], "latest": latest, "file_count": file_count}
@@ -13177,6 +13183,323 @@ def finance_rebuild_balance_ledger() -> tuple[int, object]:
     finally:
         con.close()
 
+
+# ---- external library folders + scanning -------------------------------------
+
+_EXTERNAL_SCANNABLE_EXTENSIONS = {
+    ".3mf", ".gcode", ".gcode.3mf", ".stl", ".obj", ".step", ".stp", ".png", ".jpg", ".jpeg", ".gif",
+    ".webp", ".svg", ".md", ".pdf", ".csv", ".xlsx", ".ods",
+}
+
+
+def _allowed_external_roots() -> tuple[Path, ...]:
+    raw = os.environ.get("BAMBUDDY_EXTERNAL_ROOTS", "")
+    roots: list[Path] = []
+    for entry in raw.split(":"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved.is_absolute():
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _external_path_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_external_path(path_str: str) -> tuple[Path | None, tuple[int, dict] | None]:
+    resolved = Path(path_str).resolve()
+    if not resolved.is_absolute():
+        return None, (400, {"detail": "Path must be absolute"})
+    roots = _allowed_external_roots()
+    if not roots:
+        return None, (400, {"detail": "External folders are not enabled on this deployment. Ask the "
+                                     "operator to set BAMBUDDY_EXTERNAL_ROOTS=<colon-separated paths>."})
+    for reserved in (SIM_DATA.resolve(),):
+        if _external_path_within(resolved, reserved):
+            return None, (400, {"detail": f"Cannot mount Bambuddy-managed directory: {reserved}"})
+    if not any(_external_path_within(resolved, root) for root in roots):
+        return None, (400, {"detail": f"Path '{resolved}' is not within an allowed external root. "
+                                     f"Allowed roots: {', '.join(str(r) for r in roots)}"})
+    if not resolved.exists():
+        return None, (400, {"detail": f"Path does not exist: {resolved}"})
+    if not resolved.is_dir():
+        return None, (400, {"detail": f"Path is not a directory: {resolved}"})
+    if not os.access(resolved, os.R_OK):
+        return None, (400, {"detail": f"Path is not readable: {resolved}"})
+    return resolved, None
+
+
+def _external_mtime_str(path: Path) -> str:
+    return datetime.datetime.fromtimestamp(path.stat().st_mtime, tz=datetime.timezone.utc).replace(
+        tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def library_folder_create_external(payload: object, current_user_id: int | None,
+                                   actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    name = payload.get("name")
+    ext_raw = payload.get("external_path")
+    if not isinstance(name, str) or not (1 <= len(name) <= 255):
+        return 422, {"detail": "Invalid request"}
+    if not isinstance(ext_raw, str) or not (1 <= len(ext_raw) <= 500):
+        return 422, {"detail": "Invalid request"}
+    readonly = True
+    if "readonly" in payload:
+        if not isinstance(payload["readonly"], bool):
+            return 422, {"detail": "Invalid request"}
+        readonly = payload["readonly"]
+    show_hidden = False
+    if "show_hidden" in payload:
+        if not isinstance(payload["show_hidden"], bool):
+            return 422, {"detail": "Invalid request"}
+        show_hidden = payload["show_hidden"]
+    parent_id = None
+    if "parent_id" in payload and payload["parent_id"] is not None:
+        if not _is_int(payload["parent_id"]):
+            return 422, {"detail": "Invalid request"}
+        parent_id = int(payload["parent_id"])
+    resolved, problem = _validate_external_path(ext_raw)
+    if problem is not None:
+        return problem
+    con = db_connect()
+    try:
+        dup = con.execute("SELECT 1 FROM library_folders WHERE is_external = 1 AND external_path = ? LIMIT 1",
+                          (str(resolved),)).fetchone()
+        if dup is not None:
+            return 409, {"detail": "An external folder already exists for this path"}
+        if parent_id is not None and _folder_row(con, parent_id) is None:
+            return 404, {"detail": "Parent folder not found"}
+        cur = con.execute(
+            "INSERT INTO library_folders (name, parent_id, is_external, shared, external_path, "
+            "external_readonly, external_show_hidden, created_by_id) VALUES (?, ?, 1, 1, ?, ?, ?, ?)",
+            (name, parent_id, str(resolved), 1 if readonly else 0, 1 if show_hidden else 0,
+             current_user_id))
+        con.commit()
+        folder = _folder_row(con, int(cur.lastrowid))
+        return 200, _folder_response(con, folder, actor)
+    finally:
+        con.close()
+
+
+def _external_classify(filename: str, content: bytes) -> str:
+    lower = filename.lower()
+    if lower.endswith(".3mf"):
+        meta = _archive_parse_3mf(content)
+        return "gcode.3mf" if (meta is not None and meta.get("has_gcode")) else "3mf"
+    if lower.endswith(".gcode"):
+        return "gcode"
+    dot = lower.rfind(".")
+    return lower[dot + 1:] if dot >= 0 else "unknown"
+
+
+def library_folder_scan(folder_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        folder = _folder_row(con, folder_id)
+        if folder is None or not _folder_is_visible(con, folder_id, actor):
+            return 404, {"detail": "Folder not found"}
+        if not bool(folder["is_external"]) or not folder["external_path"]:
+            return 400, {"detail": "Not an external folder"}
+        ext_path = Path(str(folder["external_path"]))
+        if not ext_path.exists() or not ext_path.is_dir():
+            return 400, {"detail": f"External path is not accessible: {folder['external_path']}"}
+        ext_resolved = ext_path.resolve()
+        show_hidden = bool(folder["external_show_hidden"])
+        # Descendant external folders (existing).
+        all = con.execute(f"SELECT {_FOLDER_COLUMNS} FROM library_folders WHERE is_external = 1 "
+                          "AND parent_id IS NOT NULL ORDER BY id").fetchall()
+        children_map: dict[int, list[int]] = {}
+        by_id: dict[int, sqlite3.Row] = {}
+        for f in all:
+            by_id[int(f["id"])] = f
+            children_map.setdefault(int(f["parent_id"]), []).append(int(f["id"]))
+        all_ids = [folder_id]
+        queue = [folder_id]
+        while queue:
+            pid = queue.pop()
+            for child in children_map.get(pid, []):
+                all_ids.append(child)
+                queue.append(child)
+        placeholders = ",".join("?" for _ in all_ids)
+        existing_rows = con.execute(
+            f"SELECT * FROM library_files WHERE deleted_at IS NULL AND is_external = 1 "
+            f"AND folder_id IN ({placeholders})", all_ids).fetchall()
+        existing_files = {str(r["file_path"]): r for r in existing_rows}
+        folder_cache: dict[str, int] = {"": folder_id}
+        for fid in all_ids:
+            if fid == folder_id:
+                continue
+            cf = by_id.get(fid)
+            if cf is None or not cf["external_path"]:
+                continue
+            try:
+                rel = Path(str(cf["external_path"])).relative_to(ext_path)
+                rel_str = "/".join(rel.parts)
+                if rel_str and rel_str != ".":
+                    folder_cache[rel_str] = fid
+            except ValueError:
+                pass
+        added = 0
+        removed = 0
+        found_paths: set[str] = set()
+        seen_rel_dirs: set[str] = set()
+        folder_mtimes: dict[int, str] = {}
+        for dirpath, dirnames, filenames in os.walk(ext_path):
+            if not show_hidden:
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            rel = Path(dirpath).relative_to(ext_path)
+            rel_dir = "/".join(rel.parts)
+            if rel_dir == ".":
+                rel_dir = ""
+            seen_rel_dirs.add(rel_dir)
+            if rel_dir and rel_dir not in folder_cache:
+                parts = rel_dir.split("/")
+                current_path = ""
+                current_parent = folder_id
+                for idx, part in enumerate(parts):
+                    current_path = f"{current_path}/{part}".lstrip("/")
+                    if current_path in folder_cache:
+                        current_parent = folder_cache[current_path]
+                    else:
+                        existing_sub = con.execute(
+                            "SELECT id FROM library_folders WHERE name = ? AND parent_id = ? "
+                            "AND is_external = 1 LIMIT 1", (part, current_parent)).fetchone()
+                        if existing_sub is not None:
+                            current_parent = int(existing_sub["id"])
+                        else:
+                            new_path = str(ext_path / Path(*parts[:idx + 1]))
+                            cur = con.execute(
+                                "INSERT INTO library_folders (name, parent_id, is_external, external_path, "
+                                "external_readonly, external_show_hidden, created_by_id, shared) "
+                                "VALUES (?, ?, 1, ?, ?, ?, ?, ?)",
+                                (part, current_parent, new_path, int(folder["external_readonly"]),
+                                 int(folder["external_show_hidden"]), folder["created_by_id"],
+                                 int(folder["shared"])))
+                            current_parent = int(cur.lastrowid)
+                        folder_cache[current_path] = current_parent
+            target_folder_id = folder_cache.get(rel_dir, folder_id)
+            try:
+                folder_mtimes[target_folder_id] = _external_mtime_str(Path(dirpath))
+            except OSError:
+                pass
+            for filename in filenames:
+                if not show_hidden and filename.startswith("."):
+                    continue
+                filepath = Path(dirpath) / filename
+                ext = filepath.suffix.lower()
+                suffixes = filepath.suffixes
+                compound = "".join(suffixes[-2:]).lower() if len(suffixes) >= 2 else ""
+                if ext not in _EXTERNAL_SCANNABLE_EXTENSIONS and compound not in _EXTERNAL_SCANNABLE_EXTENSIONS:
+                    continue
+                try:
+                    real_path = filepath.resolve()
+                    if not _external_path_within(real_path, ext_resolved):
+                        continue
+                except (ValueError, OSError):
+                    continue
+                key = str(filepath)
+                found_paths.add(key)
+                if key in existing_files:
+                    tracked = existing_files[key]
+                    try:
+                        fs_mtime = _external_mtime_str(filepath)
+                    except OSError:
+                        fs_mtime = None
+                    if fs_mtime is not None and str(tracked["fs_modified_at"] or "") != fs_mtime:
+                        con.execute("UPDATE library_files SET fs_modified_at = ? WHERE id = ?",
+                                    (fs_mtime, int(tracked["id"])))
+                    continue
+                try:
+                    stat = filepath.stat()
+                    content = filepath.read_bytes()
+                except OSError:
+                    continue
+                file_type = _external_classify(filename, content)
+                metadata = None
+                thumb_rel = None
+                if file_type in ("3mf", "gcode.3mf"):
+                    meta = _archive_parse_3mf(content)
+                    if meta is not None:
+                        metadata = _lib_metadata(meta)
+                        thumb = meta.get("thumbnail_png")
+                        if thumb:
+                            thumb_rel = f"library/thumbnails/{secrets.token_hex(16)}.png"
+                            (SIM_DATA / thumb_rel).parent.mkdir(parents=True, exist_ok=True)
+                            (SIM_DATA / thumb_rel).write_bytes(thumb)
+                if file_type == "gcode" and thumb_rel is None:
+                    thumb = _lib_gcode_thumbnail(content)
+                    if thumb:
+                        thumb_rel = f"library/thumbnails/{secrets.token_hex(16)}.png"
+                        (SIM_DATA / thumb_rel).parent.mkdir(parents=True, exist_ok=True)
+                        (SIM_DATA / thumb_rel).write_bytes(thumb)
+                if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif") and thumb_rel is None:
+                    if len(content) < 500000:
+                        thumb_rel = f"library/thumbnails/{secrets.token_hex(16)}{ext}"
+                        (SIM_DATA / thumb_rel).parent.mkdir(parents=True, exist_ok=True)
+                        (SIM_DATA / thumb_rel).write_bytes(content)
+                meta_text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) if metadata else None
+                con.execute(
+                    "INSERT INTO library_files (folder_id, is_external, filename, file_path, file_type, "
+                    "file_size, file_hash, thumbnail_path, file_metadata, fs_modified_at) "
+                    "VALUES (?, 1, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                    (target_folder_id, filename, key, file_type, int(stat.st_size), thumb_rel, meta_text,
+                     _external_mtime_str(filepath)))
+                added += 1
+        vanished: list[int] = []
+        for path_str, row in existing_files.items():
+            if path_str not in found_paths and not os.path.exists(path_str):
+                if row["thumbnail_path"]:
+                    try:
+                        (SIM_DATA / str(row["thumbnail_path"])).unlink()
+                    except OSError:
+                        pass
+                photo_dir = _lib_photo_dir(int(row["id"]))
+                if photo_dir.exists():
+                    shutil.rmtree(photo_dir, ignore_errors=True)
+                vanished.append(int(row["id"]))
+        for fid in vanished:
+            row = con.execute("SELECT filename FROM library_files WHERE id = ?", (fid,)).fetchone()
+            if row is None:
+                continue
+            _release_file_queue_refs(con, fid, str(row["filename"]))
+            con.execute("DELETE FROM library_file_tags WHERE file_id = ?", (fid,))
+            con.execute("DELETE FROM library_files WHERE id = ?", (fid,))
+            removed += 1
+        sub_entries = sorted([(rel, fid) for rel, fid in folder_cache.items() if rel and fid != folder_id],
+                             key=lambda x: x[0].count("/"), reverse=True)
+        for rel_path, sub_fid in sub_entries:
+            if rel_path in seen_rel_dirs:
+                continue
+            active_files = con.execute(
+                "SELECT COUNT(*) FROM library_files WHERE folder_id = ? AND deleted_at IS NULL",
+                (sub_fid,)).fetchone()[0]
+            child_count = con.execute("SELECT COUNT(*) FROM library_folders WHERE parent_id = ?",
+                                      (sub_fid,)).fetchone()[0]
+            if active_files == 0 and child_count == 0:
+                con.execute("DELETE FROM library_folders WHERE id = ?", (sub_fid,))
+                folder_mtimes.pop(sub_fid, None)
+        for fid, mtime in folder_mtimes.items():
+            con.execute("UPDATE library_folders SET fs_modified_at = ? WHERE id = ?", (mtime, fid))
+        con.commit()
+        return 200, {"status": "success", "added": added, "removed": removed}
+    finally:
+        con.close()
+
 def _lib_find_writable_folder(con: sqlite3.Connection, name: str, parent_id: int | None,
                                   actor: dict | None) -> int | None:
     if parent_id is None:
@@ -13432,6 +13755,7 @@ def _release_file_queue_refs(con: sqlite3.Connection, file_id: int, filename: st
         "WHERE library_file_id = ? AND archive_id IS NULL AND status IN ('pending', 'skipped')",
         (msg, file_id))
     con.execute("UPDATE print_queue SET library_file_id = NULL WHERE library_file_id = ?", (file_id,))
+    con.execute("DELETE FROM print_queue_variants WHERE library_file_id = ?", (file_id,))
 
 
 def _trash_can_all(actor: dict | None) -> bool:
@@ -21062,6 +21386,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._result(*library_folder_readme(target_id, actor))
             return True
         if method == "POST":
+            if segs == ["external"]:
+                res = self._authorize(("settings:update",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                caller = res["caller"]
+                current_uid = None
+                actor = None
+                if caller.get("auth_enabled") and caller.get("via_jwt") and caller.get("has_user"):
+                    current_uid = int(caller.get("user_id") or 0) or None
+                    actor = build_actor(caller)
+                self._result(*library_folder_create_external(payload, current_uid, actor))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "scan":
+                res = self._authorize(("library:upload",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*library_folder_scan(int(segs[0]), build_actor(res["caller"])))
+                return True
             if segs:
                 self._error(404, "Not Found")
                 return True

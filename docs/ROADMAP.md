@@ -224,6 +224,14 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: external library folders + scanning** (`POST
+      /api/v1/library/folders/external`, `POST /api/v1/library/folders/{id}/scan`,
+      `docs/LIBRARY.md`): allowlist/reserved-path validation + disabled default, shared
+      external folder creation, recursive scan with nested external subfolders, extension
+      whitelist, hidden filtering, 3MF/G-code/image thumbnails + metadata, fs mtimes,
+      vanished-file/empty-subfolder cleanup and queue reference release; simulator +
+      `tests/test_simulator_library_external_folders.py`; firmware keeps the upstream
+      default-disabled create response (no host env allowlist on the P4).
 - [x] **Phase 2c: finance wallet transactions & ledger** (`docs/FINANCE.md`):
   me/all/user transaction lists (running personal balances), deposits/withdrawals,
   manual print charges, transaction edit/void, `repair_wallet_ledger_internal`-equivalent
@@ -493,7 +501,7 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
       `can_write`/`can_rename`/`can_delete`, upload `?folder_id=` / file PUT `folder_id` with
       writable-folder gates, cascade delete removing files/thumbnails/rows and releasing queue
       references (pending rows cancelled), simulator + `tests/test_simulator_library_folders.py`;
-      external folders/scan/readme and by-project/by-archive lookups deferred.
+      readme/by-project/by-archive lookups and external folders/scan implemented in later slices.
 - [x] **Phase 2c: library trash + admin purge** (`/api/v1/library/trash*`,
       `/api/v1/library/purge*`, `docs/LIBRARY.md`): trash list (`limit`/`offset`,
       `retention_days`, `auto_purge_at`; delete_all sees all, delete_own own rows), restore,
@@ -538,7 +546,7 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
       fingerprints, AMS labels); printer/filament scope enforcement for groups and API keys.
 - [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library
       files/folders core (schema v13, `docs/ARCHIVES.md`, `docs/QUEUE.md`, `docs/LIBRARY.md`);
-      remaining: slicer → server upload flow, library photos/external folders/sweeper,
+      remaining: slicer → server upload flow, library sweeper,
       colors catalog, filament presets, K-profiles, suppliers, spool usage history, queue
       scheduler/dispatch and `target_location` rename rewrite.
 - [x] WebSocket `/api/v1/ws?token=` gate (ws-token verifier + `principal_may_connect`
@@ -581,7 +589,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v24 / 42 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v25 / 42 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and
