@@ -224,6 +224,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: library file photos** (`POST/GET/DELETE
+      /api/v1/library/files/{id}/photos*`): 8-hex named photos under
+      `library/photos/<id>/`, 10 MB limit, `photos` list and `photo_count` in
+      responses, media-token/ownership gates; simulator +
+      `tests/test_simulator_library_photos.py`.
 - [x] **Phase 2c: print batches** (`POST/GET /queue/batches*`, `PATCH/DELETE
       /queue/batches/{id}`, `POST /queue/batches/{id}/dispatch|ungroup`, schema v21 / 34
       tables adds `print_batches` + `print_batch_plates`): order targets, progress/cost

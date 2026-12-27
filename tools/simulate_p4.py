@@ -9407,7 +9407,7 @@ _LIB_COLUMNS = (
     "f.id, f.folder_id, f.project_id, f.is_external, f.filename, f.file_path, f.file_type, f.file_size, "
     "f.file_hash, f.thumbnail_path, f.file_metadata, f.print_count, f.last_printed_at, f.notes, f.clears_plate, "
     "f.external_url, f.source_url, f.created_by_id, f.deleted_at, f.created_at, f.updated_at, "
-    "f.variant_group_id, f.variant_position, f.variant_target_model"
+    "f.variant_group_id, f.variant_position, f.variant_target_model, f.photos"
 )
 _LIB_INVALID_ZIP = (
     "This .3mf file isn't a valid ZIP container. 3MF files are ZIP archives - either the file is corrupted or "
@@ -9472,6 +9472,105 @@ def _lib_sees_all(actor: dict | None) -> bool:
 def _lib_actor_owns(actor: dict | None, creator: object) -> bool:
     uid = _lib_uid(actor)
     return uid > 0 and creator is not None and creator == uid
+
+
+def _lib_photos_list(raw: object) -> list[str] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(str(raw))
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(parsed, list):
+        return None
+    return [str(v) for v in parsed]
+
+
+def _lib_photo_dir(file_id: int) -> Path:
+    return SIM_DATA / "library" / "photos" / str(file_id)
+
+
+def library_upload_photo(file_id: int, content: bytes, filename: str, caller: dict,
+                         is_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _lib_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "File not found"}
+        if not is_all:
+            uid = int(caller.get("user_id") or 0) if caller.get("has_user") else 0
+            if uid <= 0 or row["created_by_id"] is None or int(row["created_by_id"]) != uid:
+                return 403, {"detail": "You can only update your own files"}
+        base = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        dot = base.rfind(".")
+        ext = base[dot:].lower() if dot >= 0 else ""
+        if ext not in _PHOTO_TYPES:
+            return 400, {"detail": "File must be an image (.jpg, .jpeg, .png, .webp)"}
+        if len(content) > 10 * 1024 * 1024:
+            return 413, {"detail": "Photo too large (max 10 MB)"}
+        photos = _lib_photos_list(row["photos"]) or []
+        photos.append(secrets.token_hex(4) + ext)
+        directory = _lib_photo_dir(file_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / photos[-1]).write_bytes(content)
+        con.execute("UPDATE library_files SET photos = ? WHERE id = ?",
+                    (json.dumps(photos, separators=(",", ":")), file_id))
+        con.commit()
+        return 200, {"status": "uploaded", "filename": photos[-1], "photos": photos}
+    finally:
+        con.close()
+
+
+def library_get_photo(file_id: int, filename: str) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _lib_row(con, file_id)
+        photos = _lib_photos_list(row["photos"]) if row is not None else None
+    finally:
+        con.close()
+    if row is None:
+        return 404, {"detail": "File not found"}
+    if not photos or filename not in photos:
+        return 404, {"detail": "Photo not found"}
+    path = _lib_photo_dir(file_id) / filename
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return 404, {"detail": "Photo not found"}
+    dot = filename.rfind(".")
+    ext = filename[dot:].lower() if dot >= 0 else ""
+    return 200, {"bytes": data, "content_type": _PHOTO_TYPES.get(ext, "image/jpeg")}
+
+
+def library_delete_photo(file_id: int, filename: str, caller: dict, is_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _lib_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "File not found"}
+        if not is_all:
+            uid = int(caller.get("user_id") or 0) if caller.get("has_user") else 0
+            if uid <= 0 or row["created_by_id"] is None or int(row["created_by_id"]) != uid:
+                return 403, {"detail": "You can only update your own files"}
+        photos = _lib_photos_list(row["photos"]) or []
+        if filename not in photos:
+            return 404, {"detail": "Photo not found"}
+        remaining = [p for p in photos if p != filename]
+        path = _lib_photo_dir(file_id) / filename
+        if path.is_file():
+            path.unlink()
+        value = json.dumps(remaining, separators=(",", ":")) if remaining else None
+        con.execute("UPDATE library_files SET photos = ? WHERE id = ?", (value, file_id))
+        con.commit()
+        return 200, {"status": "deleted", "photos": remaining}
+    finally:
+        con.close()
 
 
 def _lib_row(con: sqlite3.Connection, file_id: int) -> sqlite3.Row | None:
@@ -9541,7 +9640,7 @@ def _lib_to_json_full(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
         "notes": row["notes"],
         "external_url": row["external_url"],
         "clears_plate": bool(row["clears_plate"]),
-        "photos": [],
+        "photos": _lib_photos_list(row["photos"]) or [],
         "source_url": None,
         "duplicates": dups,
         "duplicate_count": dup_count,
@@ -9593,7 +9692,7 @@ def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row, *, with_members
         "variant_elsewhere": bool(variant_elsewhere),
         "folder_name": row["folder_name"] if row["folder_id"] is not None else None,
         "external_url": row["external_url"], "clears_plate": bool(row["clears_plate"]),
-        "has_notes": bool(row["notes"]), "photo_count": 0,
+        "has_notes": bool(row["notes"]), "photo_count": len(_lib_photos_list(row["photos"]) or []),
     })
     return out
 
@@ -17978,6 +18077,7 @@ class Handler(BaseHTTPRequestHandler):
             file_id = None
             kind = None
             plate_index = None
+            photo_name: str | None = None
             if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
                 file_id, kind = int(segs[0]), "get"
             elif len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] in ("download", "thumbnail",
@@ -17987,6 +18087,8 @@ class Handler(BaseHTTPRequestHandler):
             elif (len(segs) == 3 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "plate-thumbnail"
                   and _signed_path_int(segs[2]) is not None):
                 file_id, kind, plate_index = int(segs[0]), "plate-thumbnail", _signed_path_int(segs[2])
+            elif len(segs) == 3 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "photos":
+                file_id, kind, photo_name = int(segs[0]), "photos", unquote(segs[2])
             elif len(segs) == 4 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "dl":
                 file_id, kind = int(segs[0]), "dl"
             if file_id is None:
@@ -18017,7 +18119,7 @@ class Handler(BaseHTTPRequestHandler):
                     "Cache-Control": "no-store",
                 })
                 return True
-            if kind in ("thumbnail", "plate-thumbnail"):
+            if kind in ("thumbnail", "plate-thumbnail", "photos"):
                 con = db_connect()
                 try:
                     auth_on = _is_auth_enabled(con)
@@ -18173,6 +18275,13 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 self._error(400, "Unsupported file type")
                 return True
+            if kind == "photos":
+                status, res = library_get_photo(file_id, photo_name or "")
+                if status != 200:
+                    self._result(status, res)
+                    return True
+                send_binary(res["bytes"], res["content_type"], {"Cache-Control": "no-cache"})
+                return True
             if kind == "thumbnail":
                 if body.get("thumbnail_path") is None:
                     self._error(404, "Thumbnail not found")
@@ -18198,6 +18307,40 @@ class Handler(BaseHTTPRequestHandler):
                 "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
             return True
         if method == "POST":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "photos":
+                file_id = int(segs[0])
+                access = ownership("library:update_all", "library:update_own")
+                if access is None:
+                    return True
+                caller, is_all = access
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                if length > 12 * 1024 * 1024:
+                    self._error(413, "Photo too large (max 10 MB)")
+                    return True
+                raw = self.rfile.read(length)
+                upload = None
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " + self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                        b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                    if message.is_multipart():
+                        for part in message.get_payload():
+                            if part.get_param("name", header="content-disposition") == "file":
+                                upload = (part.get_filename(), part.get_payload(decode=True))
+                                break
+                except Exception:
+                    upload = None
+                if upload is None or upload[0] is None or upload[1] is None:
+                    self._error(400, "Invalid request body")
+                    return True
+                self._result(*library_upload_photo(file_id, upload[1], upload[0], caller, is_all))
+                return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "slicer-token":
                 file_id = int(segs[0])
                 access = ownership("library:read_all", "library:read_own")
@@ -18275,6 +18418,14 @@ class Handler(BaseHTTPRequestHandler):
             self._result(*library_file_update(file_id, payload, build_actor(caller)))
             return True
         if method == "DELETE":
+            if len(segs) == 3 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "photos":
+                file_id = int(segs[0])
+                access = ownership("library:update_all", "library:update_own")
+                if access is None:
+                    return True
+                caller, is_all = access
+                self._result(*library_delete_photo(file_id, unquote(segs[2]), caller, is_all))
+                return True
             if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
                 self._error(404, "Not Found")
                 return True

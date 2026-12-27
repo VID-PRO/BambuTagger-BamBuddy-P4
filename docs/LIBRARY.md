@@ -24,6 +24,9 @@ the `library_files.variant_*` columns (v15) (30 tables total). Firmware:
 | `DELETE` | `/api/v1/library/files/{id}` | `library:delete_all` / `library:delete_own` | Soft delete to trash (`deleted_at`; bytes/thumbnail stay on disk until a future trash sweep). Own-only mismatch -> `403 You can only delete your own files`. Returns `{"status": "success", "message": "File moved to trash", "trashed": true}` |
 | `GET` | `/api/v1/library/files/{id}/download` | `library:read_all` / `library:read_own` | Raw bytes, `Content-Type: application/octet-stream`, `Content-Disposition: attachment; filename="<name>"`. DB row missing/invisible -> `404 File not found`; bytes missing on disk -> `404 File not found on disk` |
 | `GET` | `/api/v1/library/files/{id}/thumbnail` | media token (`?token=`) or header ownership | Auth disabled: anonymous allowed. Auth enabled with `?token=`: media token resolved to an active local user holding `library:read_all` (all) or `library:read_own` (owner check); invalid/expired/API-key-minted/deactivated -> `401 Valid media token required. Obtain one from POST /api/v1/auth/media-token`; neither permission -> `403 Missing permission: library:read_own or library:read_all`. No token: regular header ownership gate. `image/png`, `Cache-Control: no-cache, must-revalidate`; no thumbnail path -> `404 Thumbnail not found`; invisible row -> `404 File not found` |
+| `POST` | `/api/v1/library/files/{id}/photos` | `library:update_all` / `library:update_own` | Multipart `file` part (empty/malformed -> `400 Invalid request body`, multipart body > 12 MiB -> `413 Photo too large (max 10 MB)`). Active file missing -> `404 File not found`; own-only caller not creator -> `403 You can only update your own files` (checked before extension); basename extension allowlist case-insensitive `.jpg`/`.jpeg`/`.png`/`.webp` else `400 File must be an image (.jpg, .jpeg, .png, .webp)`; content > 10 MiB -> `413 Photo too large (max 10 MB)`. Stores content at `library/photos/<file_id>/<8 hex><lower ext>` and appends the name to `library_files.photos`; returns `{"status": "uploaded", "filename": <name>, "photos": [...]}`. Schema unchanged (`library_files.photos` already existed) |
+| `GET` | `/api/v1/library/files/{id}/photos/{filename}` | media token (`?token=`) or `library:read_all` / `library:read_own` | Same media-token/ownership gate as thumbnail/plate-thumbnail (`401 Valid media token required...`, `403 Missing permission: library:read_own or library:read_all`); invisible/own-only foreign or inactive file -> `404 File not found`; filename not in the file's photos list or missing on disk -> `404 Photo not found`. Serves raw bytes with extension content type (`image/jpeg` for jpg/jpeg, `image/png`, `image/webp`; fallback `image/jpeg`) and `Cache-Control: no-cache` |
+| `DELETE` | `/api/v1/library/files/{id}/photos/{filename}` | `library:update_all` / `library:update_own` | Active file missing -> `404 File not found`; own-only caller not creator -> `403 You can only update your own files`; filename not listed -> `404 Photo not found`. Unlinks the file and removes the name from `photos` (column set NULL when empty); returns `{"status": "deleted", "photos": [...]}` where the remaining list is `[]` when empty (not null) |
 | `GET` | `/api/v1/library/files/{id}/gcode` | `library:read_all` / `library:read_own` | Query `plate` optional signed int (invalid -> `422 Invalid request`). Visible active file (`404 File not found`) and stored bytes (`404 File not found on disk`) are checked first; `plate < 1` -> `400 Plate index must be >= 1`. `file_type` `3mf`/`gcode.3mf` (or filename ending `.gcode.3mf`) reads `*.gcode` members from any ZIP path (not only `Metadata/`): default = lowest numbered `plate_<n>.gcode` else first `.gcode` member, `?plate=N` exact (`404 Plate N not found in this file`); no members -> `404 No gcode found in 3MF file`; unreadable ZIP -> `400 Invalid 3MF file`; entry > 16 MiB -> `413 G-code too large`; success raw G-code `text/plain; charset=utf-8`. Legacy `file_type == "gcode"` serves stored bytes as text/plain; any other type -> `400 Unsupported file type` |
 | `POST` | `/api/v1/library/files/{id}/slicer-token` | `library:read_all` / `library:read_own` | Visible active file (`404 File not found`); returns `{"token"}` stored in `auth_ephemeral_tokens` (`token_type='slicer_download'`, `nonce='library:<id>'`, TTL 300 s; expired slicer tokens pruned on mint) |
 | `GET` | `/api/v1/library/files/{id}/dl/{token}/{filename}` | slicer token only (no auth headers) | Token verified unexpired + bound to `library:<id>` (multi-use within TTL), else `403 Invalid or expired download token` (before file lookup). Missing/trashed file -> `404 File not found`; stored bytes missing -> `404 File not found on disk`. Serves stored upload bytes `Content-Type: application/octet-stream`, `Content-Disposition: attachment; filename="<file.filename>"`, `Cache-Control: no-store`; `{filename}` is cosmetic |
@@ -90,7 +93,7 @@ thumbnail_path, duplicate_of, metadata`.
 `FileResponse` (`GET /files/{id}`, `PUT`): `id, folder_id, folder_name (null), project_id,
 project_name (null), is_external (false), filename, file_path (relative
 `library/library_<hex>.3mf`), file_type, file_size, file_hash, thumbnail_path, metadata,
-print_count (0), last_printed_at (null), notes, external_url, clears_plate, photos ([]),
+print_count (0), last_printed_at (null), notes, external_url, clears_plate, photos (stored list or []),
 source_url (null), duplicates (array of `{id, filename, folder_id, folder_name, created_at}` or
 null), duplicate_count, created_by_id, created_by_username, created_at, updated_at (ISO
 `YYYY-MM-DDTHH:MM:SS`), print_name (null), print_time_seconds, filament_used_grams,
@@ -103,7 +106,7 @@ sliced_for_model, tags ([{id, name}]), variant_group_id, variant_count, variant_
 (null unless `with_variant_members`), variant_position (null unless `with_variant_members`),
 variant_group_editable (null unless `with_variant_members`), variant_elsewhere (false; true on
 filtered-out members appended by `with_variant_members`), folder_name, external_url,
-clears_plate, has_notes, photo_count (0)`.
+clears_plate, has_notes, photo_count (stored photos list length)`.
 
 ## Folders (`/api/v1/library/folders*`)
 
@@ -327,10 +330,10 @@ External folders + scanning (`/folders/external`, `/folders/{id}/scan`), backgro
 sweeper / auto-purge loop (settings persist, no periodic task on the P4), variant-group
 consumption on
 the queue/File Manager print action (the group catalog exists; cross-model queue variants and
-auto-matching on dispatch are deferred), photos, non-3MF file types (`.gcode`, STL, images,
+auto-matching on dispatch are deferred), non-3MF file types (`.gcode`, STL, images,
 PDF), `POST /files/extract-zip|combine`, browser preview thumbnails,
 library file stdout printing, queue job-added announcements. `project_id`, `project_name`,
-`source_*`, `photos`, `last_printed_at` stay `null`/`[]`/0 until those slices. Plate responses
+`source_*` and `last_printed_at` stay `null`/0 until those slices. Plate responses
 compute `mixed_filaments` / `has_mixed_filaments`, embedded presets, design overrides,
 filament setting overrides and `build_volume` (see `docs/ARCHIVES.md`). Filament-requirements
 omits slicer sidecar previews, 3MF geometry slot scoping, and `nozzle_id`/rack group

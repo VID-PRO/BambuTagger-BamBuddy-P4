@@ -546,6 +546,10 @@ since the library slice)
   groups by hash/owner/project, busy/recent/running/queued and conflicting-file skips,
   run/queue/folder moves, photo merge, flattened aliases, soft-delete; simulator +
   `tests/test_simulator_archive_merge.py`
+- [x] Library file photos (`POST/GET/DELETE /api/v1/library/files/{id}/photos*`): stored
+  under `library/photos/<id>/`, 10 MB/image allowlist validation, `photos` list and
+  `photo_count` in file responses, media-token/ownership gates; simulator +
+  `tests/test_simulator_library_photos.py`
 - [x] Print batches (`POST/GET /api/v1/queue/batches`, `GET/PATCH/DELETE
   /api/v1/queue/batches/{id}`, `POST /api/v1/queue/batches/{id}/dispatch|ungroup`,
   schema v21 / 34 tables adds `print_batches`/`print_batch_plates`): targets, progress/cost

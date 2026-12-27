@@ -317,6 +317,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   deleted archive skip, ownership/read-all/own visibility, archive/library permission gates,
   review-gate forced `manual_start`, held-job clearing, API-key `can_queue` scope and
   SD-missing paths
+- `tests/test_simulator_library_photos.py` - library photo upload/GET/DELETE, extension and
+  10 MB limits, stored paths, response photos/photo_count, media-token and ownership gates
 - `tests/test_simulator_queue_batches.py` - batch create/list/get/patch/delete/ungroup/dispatch,
   plate targets + progress/costs/status refresh, clone semantics, external link conflicts,
   queue batch binding/auto-batching, ownership/permissions/API keys

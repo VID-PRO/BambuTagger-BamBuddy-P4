@@ -4561,6 +4561,7 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
   int64_t plate_thumb_index = 0;
   const bool plate_thumb = segs.size() == 3 && parse_positive_id(segs[0], &id) &&
                            segs[1] == "plate-thumbnail" && parse_signed_int_str(segs[2], &plate_thumb_index);
+  const bool photos = segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "photos";
   if (dl) {
     if (!bam_auth_verify_slicer_token(segs[2].c_str(), "library", id, false)) {
       return send_error_json(req, 403, "Invalid or expired download token");
@@ -4591,12 +4592,12 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
-  if (!single && !download && !thumbnail && !gcode && !plates && !plate_thumb && !filament_req) {
+  if (!single && !download && !thumbnail && !gcode && !plates && !plate_thumb && !filament_req && !photos) {
     return send_error_json(req, 404, "Not Found");
   }
   OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
-  if (thumbnail || plate_thumb) {
+  if (thumbnail || plate_thumb || photos) {
     if (!library_thumbnail_access(req, &access, &send_err)) return send_err;
   } else {
     if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
@@ -4605,6 +4606,20 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
     cJSON *resp = library_get_visible(req, id, access, &send_err);
     if (resp == nullptr) return send_err;
     return send_api_result(req, resp, 200, false);
+  }
+  if (photos) {
+    cJSON *frow = library_get_visible(req, id, access, &send_err);
+    if (frow == nullptr) return send_err;
+    cJSON_Delete(frow);
+    std::string photo_bytes, photo_type;
+    int photo_status = 500;
+    if (!bam_library_get_photo(id, url_decode_path(segs[2]), &photo_bytes, &photo_type, &photo_status)) {
+      if (photo_status == 503) return send_error_json(req, 503, "Library storage not ready");
+      return send_error_json(req, 404, "Photo not found");
+    }
+    httpd_resp_set_type(req, photo_type.c_str());
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    return httpd_resp_send(req, photo_bytes.data(), photo_bytes.size());
   }
   if (gcode) {
     int64_t plate = 0;
@@ -4782,6 +4797,16 @@ esp_err_t library_files_put_handler(httpd_req_t *req) {
 esp_err_t library_files_delete_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
   int64_t id = 0;
+  if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "photos") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+    bam_library_actor_t actor = {};
+    library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+    int status = 500;
+    cJSON *resp = bam_library_delete_photo_json(id, url_decode_path(segs[2]), &actor, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
   OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
@@ -5278,6 +5303,30 @@ esp_err_t archives_purge_settings_put_handler(httpd_req_t *req) {
 esp_err_t library_files_slicer_token_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "photos") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+    bam_library_actor_t actor = {};
+    library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+    if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+    constexpr size_t kPhotoMultipartCap = 12UL * 1024UL * 1024UL;
+    if (static_cast<size_t>(req->content_len) > kPhotoMultipartCap) {
+      return send_error_json(req, 413, "Photo too large (max 10 MB)");
+    }
+    std::string body;
+    if (!read_body_limit(req, kPhotoMultipartCap, body)) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    MultipartFile part;
+    if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part) || !part.found) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    int status = 500;
+    cJSON *resp = bam_library_upload_photo_json(id, reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                                part.filename.c_str(), &actor, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "slicer-token")) {
     return send_error_json(req, 404, "Not Found");
   }

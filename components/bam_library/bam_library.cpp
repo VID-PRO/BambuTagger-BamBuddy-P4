@@ -46,17 +46,17 @@ struct LibRow {
   bool is_external = false, clears_plate = false;
   bool has_folder = false, has_project = false, has_hash = false, has_thumb = false, has_meta = false,
        has_last_printed = false, has_notes = false, has_external_url = false, has_creator = false, has_u_name = false,
-       has_folder_name = false, has_variant_group = false, has_variant_target = false;
+       has_folder_name = false, has_variant_group = false, has_variant_target = false, has_photos = false;
   int64_t variant_group_id = 0, variant_position = 0;
   std::string filename, file_path, file_type, file_hash, thumbnail_path, metadata, last_printed_at, notes, external_url,
-      created_at, updated_at, u_username, folder_name, variant_target_model;
+      created_at, updated_at, u_username, folder_name, variant_target_model, photos;
 };
 
 const char *kLibSelect =
     "SELECT f.id, f.folder_id, f.project_id, f.is_external, f.filename, f.file_path, f.file_type, f.file_size, "
     "f.file_hash, f.thumbnail_path, f.file_metadata, f.print_count, f.last_printed_at, f.notes, f.clears_plate, "
     "f.external_url, f.source_url, f.created_by_id, f.deleted_at, f.created_at, f.updated_at, u.username, fo.name, "
-    "f.variant_group_id, f.variant_position, f.variant_target_model "
+    "f.variant_group_id, f.variant_position, f.variant_target_model, f.photos "
     "FROM library_files f LEFT JOIN users u ON u.id = f.created_by_id "
     "LEFT JOIN library_folders fo ON fo.id = f.folder_id";
 
@@ -102,6 +102,29 @@ void load_lib_row(sqlite3_stmt *st, LibRow &f) {
   f.variant_group_id = f.has_variant_group ? sqlite3_column_int64(st, 23) : 0;
   f.variant_position = col_has(st, 24) ? sqlite3_column_int64(st, 24) : 0;
   f.variant_target_model = col_opt(st, 25, &f.has_variant_target);
+  f.photos = col_opt(st, 26, &f.has_photos);
+}
+
+std::vector<std::string> lib_photo_list(const LibRow &f) {
+  std::vector<std::string> out;
+  if (!f.has_photos || f.photos.empty()) return out;
+  cJSON *arr = cJSON_ParseWithLength(f.photos.data(), f.photos.size());
+  if (arr == nullptr) return out;
+  if (cJSON_IsArray(arr)) {
+    const cJSON *it = nullptr;
+    cJSON_ArrayForEach(it, arr) {
+      if (cJSON_IsString(it) && it->valuestring != nullptr) out.emplace_back(it->valuestring);
+    }
+  }
+  cJSON_Delete(arr);
+  return out;
+}
+
+cJSON *lib_photos_json(const std::vector<std::string> &photos) {
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  for (const auto &p : photos) cJSON_AddItemToArray(arr, cJSON_CreateString(p.c_str()));
+  return arr;
 }
 
 struct FolderRow {
@@ -207,7 +230,7 @@ cJSON *lib_to_json_full_locked(sqlite3 *db, const LibRow &f) {
   add_nullable_str(o, "notes", f.has_notes, f.notes);
   add_nullable_str(o, "external_url", f.has_external_url, f.external_url);
   cJSON_AddBoolToObject(o, "clears_plate", f.clears_plate);
-  cJSON_AddItemToObject(o, "photos", cJSON_CreateArray());
+  cJSON_AddItemToObject(o, "photos", lib_photos_json(lib_photo_list(f)));
   cJSON_AddNullToObject(o, "source_url");
   cJSON *dups = nullptr;
   int64_t dup_count = 0;
@@ -317,7 +340,7 @@ cJSON *lib_to_json_list_locked(sqlite3 *db, const LibRow &f, const ListVariantIn
   add_nullable_str(o, "external_url", f.has_external_url, f.external_url);
   cJSON_AddBoolToObject(o, "clears_plate", f.clears_plate);
   cJSON_AddBoolToObject(o, "has_notes", f.has_notes && !f.notes.empty());
-  cJSON_AddNumberToObject(o, "photo_count", 0);
+  cJSON_AddNumberToObject(o, "photo_count", static_cast<double>(lib_photo_list(f).size()));
   return o;
 }
 
@@ -3480,5 +3503,141 @@ cJSON *bam_library_folder_readme_json(int64_t folder_id, const bam_library_actor
   return o;
 }
 
+
+
+std::string lib_photo_ext_lower(const char *filename) {
+  std::string base = filename != nullptr ? filename : "";
+  const size_t slash = base.find_last_of("/\\");
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  const size_t dot = base.rfind('.');
+  if (dot == std::string::npos) return "";
+  return to_lower_ascii(base.substr(dot));
+}
+
+bool lib_photo_write_list_locked(sqlite3 *db, int64_t file_id, const std::vector<std::string> &photos) {
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "UPDATE library_files SET photos = ?1 WHERE id = ?2;", -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  if (photos.empty()) {
+    sqlite3_bind_null(st, 1);
+  } else {
+    cJSON *arr = lib_photos_json(photos);
+    char *printed = arr != nullptr ? cJSON_PrintUnformatted(arr) : nullptr;
+    if (arr != nullptr) cJSON_Delete(arr);
+    if (printed == nullptr) {
+      sqlite3_finalize(st);
+      return false;
+    }
+    sqlite3_bind_text(st, 1, printed, -1, SQLITE_TRANSIENT);
+    cJSON_free(printed);
+  }
+  sqlite3_bind_int64(st, 2, file_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+bool lib_photo_ownership_ok(const LibRow &f, const bam_library_actor_t *actor) {
+  if (actor == nullptr || !actor->auth_enabled || actor->update_all) return true;
+  const int64_t uid = actor_uid(actor);
+  return uid > 0 && f.has_creator && f.created_by_id == uid;
+}
+
+cJSON *bam_library_upload_photo_json(int64_t file_id, const uint8_t *data, size_t len, const char *filename,
+                                     const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (data == nullptr && len > 0) return status_error(400, "Invalid request body", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Library storage not ready", status);
+  LibRow f;
+  if (!fetch_lib_locked(db, file_id, &f)) return status_error(404, "File not found", status);
+  if (!lib_photo_ownership_ok(f, actor)) return status_error(403, "You can only update your own files", status);
+  const std::string ext = lib_photo_ext_lower(filename);
+  if (ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp") {
+    return status_error(400, "File must be an image (.jpg, .jpeg, .png, .webp)", status);
+  }
+  if (len > 10UL * 1024UL * 1024UL) return status_error(413, "Photo too large (max 10 MB)", status);
+  std::vector<std::string> photos = lib_photo_list(f);
+  const std::string dir_rel = "library/photos/" + std::to_string(file_id);
+  const std::string dir = full_path(dir_rel);
+  mkdir(full_path("library").c_str(), 0777);
+  mkdir(full_path("library/photos").c_str(), 0777);
+  mkdir(dir.c_str(), 0777);
+  std::string stored = random_hex(4) + ext;
+  for (int attempt = 0; attempt < 5; attempt++) {
+    struct stat stbuf = {};
+    if (stat(full_path(dir_rel + "/" + stored).c_str(), &stbuf) != 0) break;
+    stored = random_hex(4) + ext;
+  }
+  if (!write_file(full_path(dir_rel + "/" + stored), data, len)) {
+    return status_error(500, "Failed to save photo", status);
+  }
+  photos.push_back(stored);
+  if (!lib_photo_write_list_locked(db, file_id, photos)) {
+    unlink(full_path(dir_rel + "/" + stored).c_str());
+    return status_error(500, "Failed to save photo", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "uploaded");
+  cJSON_AddStringToObject(o, "filename", stored.c_str());
+  cJSON_AddItemToObject(o, "photos", lib_photos_json(photos));
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+bool bam_library_get_photo(int64_t file_id, const std::string &filename, std::string *bytes,
+                           std::string *content_type, int *status) {
+  if (status != nullptr) *status = 404;
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  LibRow f;
+  if (!fetch_lib_locked(db, file_id, &f)) return false;
+  const std::vector<std::string> photos = lib_photo_list(f);
+  if (std::find(photos.begin(), photos.end(), filename) == photos.end()) return false;
+  std::string raw;
+  if (!read_file(full_path("library/photos/" + std::to_string(file_id) + "/" + filename), &raw)) return false;
+  *bytes = std::move(raw);
+  const std::string ext = lib_photo_ext_lower(filename.c_str());
+  if (ext == ".png") *content_type = "image/png";
+  else if (ext == ".webp") *content_type = "image/webp";
+  else *content_type = "image/jpeg";
+  if (status != nullptr) *status = 200;
+  return true;
+}
+
+cJSON *bam_library_delete_photo_json(int64_t file_id, const std::string &filename,
+                                     const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Library storage not ready", status);
+  LibRow f;
+  if (!fetch_lib_locked(db, file_id, &f)) return status_error(404, "File not found", status);
+  if (!lib_photo_ownership_ok(f, actor)) return status_error(403, "You can only update your own files", status);
+  std::vector<std::string> photos = lib_photo_list(f);
+  if (std::find(photos.begin(), photos.end(), filename) == photos.end()) {
+    return status_error(404, "Photo not found", status);
+  }
+  photos.erase(std::remove(photos.begin(), photos.end(), filename), photos.end());
+  const std::string path = full_path("library/photos/" + std::to_string(file_id) + "/" + filename);
+  struct stat stbuf = {};
+  if (stat(path.c_str(), &stbuf) == 0) unlink(path.c_str());
+  if (!lib_photo_write_list_locked(db, file_id, photos)) {
+    return status_error(500, "Failed to delete photo", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "deleted");
+  cJSON_AddItemToObject(o, "photos", lib_photos_json(photos));
+  if (status != nullptr) *status = 200;
+  return o;
+}
 
 }  // extern "C"

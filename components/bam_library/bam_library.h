@@ -56,6 +56,15 @@ cJSON *bam_library_file_delete_json(int64_t file_id, const bam_library_actor_t *
 bool bam_library_file_read(int64_t file_id, bool thumbnail, std::string *bytes, std::string *filename,
                            std::string *content_type, int *status);
 
+// Result photos of a library file stored under library/photos/<id>/ with the
+// 8-hex+ext names listed in library_files.photos.
+cJSON *bam_library_upload_photo_json(int64_t file_id, const uint8_t *data, size_t len, const char *filename,
+                                     const bam_library_actor_t *actor, int *status);
+bool bam_library_get_photo(int64_t file_id, const std::string &filename, std::string *bytes,
+                           std::string *content_type, int *status);
+cJSON *bam_library_delete_photo_json(int64_t file_id, const std::string &filename,
+                                     const bam_library_actor_t *actor, int *status);
+
 // ---- folders ---------------------------------------------------------------
 
 cJSON *bam_library_folders_tree_json(const bam_library_actor_t *actor, int *status);
