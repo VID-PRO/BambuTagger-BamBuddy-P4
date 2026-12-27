@@ -144,6 +144,13 @@ cJSON *bam_archives_stats_json(bool has_from, const char *date_from, bool has_to
 // setting or 25.0); mirrors newest completed run cost; spoolman_enabled preserves
 // already-priced archives.
 cJSON *bam_archives_recalculate_costs_json(int *status);
+// Archive merge: duplicate active archives grouped by (content_hash, created_by_id,
+// project_id); preview reports busy/conflicting_files skips; merge moves runs,
+// queue items, library folders, photos and extras, soft-deletes merged rows and
+// stores flattened archive_aliases (schema v19).
+cJSON *bam_archives_merge_count_json(int *status);
+cJSON *bam_archives_merge_preview_json(int *status);
+cJSON *bam_archives_merge_json(const cJSON *body, int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

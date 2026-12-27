@@ -633,8 +633,15 @@ CREATE TABLE IF NOT EXISTS print_log_entries (
 CREATE INDEX IF NOT EXISTS ix_print_log_entries_archive_id ON print_log_entries (archive_id);
 CREATE INDEX IF NOT EXISTS ix_print_log_entries_queue_item_id ON print_log_entries (queue_item_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ix_print_log_entries_confirm_token ON print_log_entries (confirm_token) WHERE confirm_token IS NOT NULL;
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '18')
-  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 18 THEN '18' ELSE value END;
+-- Phase 2c: archive merge aliases, schema_version -> '19'
+CREATE TABLE IF NOT EXISTS archive_aliases (
+  merged_archive_id INTEGER PRIMARY KEY,
+  archive_id INTEGER NOT NULL REFERENCES print_archives (id) ON DELETE CASCADE,
+  merged_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_archive_aliases_archive_id ON archive_aliases (archive_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '19')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 19 THEN '19' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -8861,6 +8868,162 @@ def archives_prints(date_from: str, date_to: str, has_printer: bool, printer_id:
     return 200, {"items": [print_log_entry_json(r) for r in rows], "total": total, "deleted_archive_ids": []}
 
 
+def _merge_digest(rel: str | None) -> str | None:
+    if not rel:
+        return None
+    path = SIM_DATA / rel
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def archive_merge_groups() -> list[dict]:
+    con = db_connect()
+    try:
+        rows = con.execute(
+            "SELECT id, content_hash, created_by_id, project_id, print_name, filename, created_at, "
+            "source_3mf_path, f3d_path, status, completed_at, photos, timelapse_path "
+            "FROM print_archives WHERE deleted_at IS NULL AND content_hash IS NOT NULL ORDER BY id").fetchall()
+        by_key: dict[tuple, list[sqlite3.Row]] = {}
+        for r in rows:
+            by_key.setdefault((r["content_hash"], r["created_by_id"], r["project_id"]), []).append(r)
+        groups: list[dict] = []
+        for members in by_key.values():
+            if len(members) < 2:
+                continue
+            members.sort(key=lambda r: int(r["id"]))
+            skipped = None
+            for m in members:
+                mid = int(m["id"])
+                busy = (
+                    (m["status"] == "printing")
+                    or (m["completed_at"] is not None and con.execute(
+                        "SELECT ? >= datetime('now', '-30 minutes')", (m["completed_at"],)).fetchone()[0])
+                    or con.execute(
+                        "SELECT 1 FROM print_log_entries WHERE archive_id = ? AND (status = 'running' OR "
+                        "(completed_at IS NOT NULL AND completed_at >= datetime('now', '-30 minutes'))) LIMIT 1",
+                        (mid,)).fetchone() is not None
+                    or con.execute(
+                        "SELECT 1 FROM print_queue WHERE archive_id = ? AND status IN ('pending', 'printing') LIMIT 1",
+                        (mid,)).fetchone() is not None
+                )
+                if busy:
+                    skipped = "busy"
+                    break
+            if skipped is None:
+                for col in ("source_3mf_path", "f3d_path"):
+                    digests = {_merge_digest(m[col]) for m in members if m[col]}
+                    digests.discard(None)
+                    if len(digests) > 1:
+                        skipped = "conflicting_files"
+                        break
+            run_counts: dict[int, int] = {}
+            for m in members:
+                run_counts[int(m["id"])] = int(con.execute(
+                    "SELECT COUNT(*) FROM print_log_entries WHERE archive_id = ? AND status != 'running'",
+                    (m["id"],)).fetchone()[0])
+            groups.append({"members": [dict(m) for m in members], "skipped": skipped, "run_counts": run_counts})
+    finally:
+        con.close()
+    groups.sort(key=lambda g: int(g["members"][0]["id"]))
+    return groups
+
+
+def _merge_brief(member: dict, run_count: int) -> dict:
+    return {"id": int(member["id"]), "print_name": member["print_name"],
+            "filename": member["filename"], "created_at": _iso(member["created_at"]),
+            "run_count": run_count}
+
+
+def archive_merge_preview() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    groups = archive_merge_groups()
+    return 200, {"groups": [{
+        "survivor": _merge_brief(g["members"][0], g["run_counts"][int(g["members"][0]["id"])]),
+        "merged": [_merge_brief(m, g["run_counts"][int(m["id"])]) for m in g["members"][1:]],
+        "skipped": g["skipped"],
+    } for g in groups]}
+
+
+def archive_merge_count() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    return 200, {"groups": len(archive_merge_groups())}
+
+
+def archive_merge(survivor_ids: list[int]) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    groups = {int(g["members"][0]["id"]): g for g in archive_merge_groups()}
+    merged_done: list[dict] = []
+    skipped: list[dict] = []
+    seen: set[int] = set()
+    for survivor_id in survivor_ids:
+        if survivor_id in seen:
+            continue
+        seen.add(survivor_id)
+        group = groups.get(survivor_id)
+        if group is None:
+            skipped.append({"survivor_id": survivor_id, "reason": "not_a_group"})
+            continue
+        if group["skipped"] is not None:
+            skipped.append({"survivor_id": survivor_id, "reason": group["skipped"]})
+            continue
+        merged_ids = [int(m["id"]) for m in group["members"][1:]]
+        con = db_connect()
+        try:
+            marks = ",".join("?" for _ in merged_ids)
+            con.execute(f"UPDATE print_log_entries SET archive_id = ? WHERE archive_id IN ({marks})",
+                        [survivor_id, *merged_ids])
+            con.execute(f"UPDATE print_queue SET archive_id = ? WHERE archive_id IN ({marks})",
+                        [survivor_id, *merged_ids])
+            con.execute(f"UPDATE library_folders SET archive_id = ? WHERE archive_id IN ({marks})",
+                        [survivor_id, *merged_ids])
+            srow = con.execute("SELECT photos, timelapse_path, source_3mf_path, f3d_path FROM print_archives "
+                               "WHERE id = ?", (survivor_id,)).fetchone()
+            photos = _archive_photos_list(srow["photos"]) or []
+            timelapse = srow["timelapse_path"]
+            source = srow["source_3mf_path"]
+            f3d = srow["f3d_path"]
+            for mid in merged_ids:
+                mrow = con.execute("SELECT photos, timelapse_path, source_3mf_path, f3d_path FROM print_archives "
+                                   "WHERE id = ?", (mid,)).fetchone()
+                for name in _archive_photos_list(mrow["photos"]) or []:
+                    src_path = _photo_dir(mid) / name
+                    dst_path = _photo_dir(survivor_id) / name
+                    if src_path.is_file():
+                        dst_path.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            src_path.replace(dst_path)
+                        except OSError:
+                            pass
+                    if name not in photos:
+                        photos.append(name)
+                if not timelapse and mrow["timelapse_path"]:
+                    timelapse = mrow["timelapse_path"]
+                if not source and mrow["source_3mf_path"]:
+                    source = mrow["source_3mf_path"]
+                if not f3d and mrow["f3d_path"]:
+                    f3d = mrow["f3d_path"]
+            con.execute("UPDATE print_archives SET photos = ?, timelapse_path = ?, source_3mf_path = ?, f3d_path = ? "
+                        "WHERE id = ?", (json.dumps(photos, separators=(",", ":")) if photos else None,
+                                         timelapse, source, f3d, survivor_id))
+            con.execute(f"UPDATE archive_aliases SET archive_id = ? WHERE archive_id IN ({marks})",
+                        [survivor_id, *merged_ids])
+            for mid in merged_ids:
+                con.execute("INSERT OR REPLACE INTO archive_aliases (merged_archive_id, archive_id) VALUES (?, ?)",
+                            (mid, survivor_id))
+            con.execute(f"UPDATE print_archives SET deleted_at = CURRENT_TIMESTAMP, photos = NULL, "
+                        f"timelapse_path = NULL WHERE id IN ({marks})", merged_ids)
+            con.commit()
+        finally:
+            con.close()
+        merged_done.append({"survivor_id": survivor_id, "merged_ids": merged_ids})
+    return 200, {"merged": merged_done, "skipped": skipped}
+
+
 def archives_runs(archive_id: int) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -13965,6 +14128,20 @@ class Handler(BaseHTTPRequestHandler):
                     "Content-Disposition": build_content_disposition("attachment", safe),
                 })
                 return True
+            if segs == ["merge-count"]:
+                res = self._authorize(("archives:update_all", "archives:delete_all"))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*archive_merge_count())
+                return True
+            if segs == ["merge-preview"]:
+                res = self._authorize(("archives:update_all", "archives:delete_all"))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*archive_merge_preview())
+                return True
             if segs == ["compare"]:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:
@@ -15177,6 +15354,25 @@ class Handler(BaseHTTPRequestHandler):
                 ws_broadcast_archive_updated(ws_pid)
             return True
         if method == "POST":
+            if segs == ["merge"]:
+                res = self._authorize(("archives:update_all", "archives:delete_all"))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                raw_ids = payload.get("survivor_ids")
+                if (not isinstance(raw_ids, list) or len(raw_ids) < 1 or len(raw_ids) > 500
+                        or any(isinstance(v, bool) or not isinstance(v, int) for v in raw_ids)):
+                    self._error(422, "Invalid request")
+                    return True
+                status, body = archive_merge(raw_ids)
+                self._result(status, body)
+                if status == 200:
+                    for g in body["merged"]:
+                        _ws_archive_updated_by_id(int(g["survivor_id"]))
+                return True
             if segs == ["recalculate-costs"]:
                 res = self._authorize(("archives:update_all",))
                 if not res["allowed"]:

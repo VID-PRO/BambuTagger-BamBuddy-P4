@@ -499,12 +499,12 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `print_archives.timelapse_path`, still 30 tables): `.mp4/.avi/.mkv` upload, media
   streaming headers/ETag, single-use download tokens, media-token auth; simulator +
   `tests/test_simulator_archive_timelapse.py`
-- [x] Print-log table + archive runs (`print_log_entries`, schema v18 / 31 tables;
+- [x] Print-log table + archive runs (`print_log_entries`, schema v18 / 31 tables, now v19 / 32 with archive merge;
   `GET /api/v1/archives/{id}/runs`): newest-first finished runs, hidden `running` rows,
   archive-photo filtering, single-run estimate fallback; simulator +
   `tests/test_simulator_archive_runs.py`
 - [x] Print log API (`GET/DELETE /api/v1/print-log`, `PATCH/DELETE /api/v1/print-log/{id}`,
-  `GET /api/v1/print-log/{id}/thumbnail`, schema v18 / 31 tables): filtering, whitelisted
+  `GET /api/v1/print-log/{id}/thumbnail`, schema v18 / 31 tables, v19 / 32 with archive merge): filtering, whitelisted
   sort with NULLs last, paging, classification edits + archive latest-run mirror,
   clear/open-run protection, thumbnail self-heal, ownership/media-token/API-key gates;
   simulator + `tests/test_simulator_print_log.py`
@@ -530,6 +530,11 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   catalogue/default rate pricing, half-up rounding, latest completed run mirror, Spoolman
   preserve mode, `archives:update_all` gate; simulator +
   `tests/test_simulator_archive_recalculate_costs.py`
+- [x] Archive merge (`GET /api/v1/archives/merge-count|merge-preview`,
+  `POST /api/v1/archives/merge`, schema v19 / 32 tables adds `archive_aliases`): duplicate
+  groups by hash/owner/project, busy/recent/running/queued and conflicting-file skips,
+  run/queue/folder moves, photo merge, flattened aliases, soft-delete; simulator +
+  `tests/test_simulator_archive_merge.py`
 - [x] Archive plate preview (`GET /api/v1/archives/{id}/plate-preview`): slice_info plate
   index selection with fallbacks to plate_1/thumbnail/any non-small plate PNG,
   invalid-ZIP/not-found errors and media-token gate; simulator +

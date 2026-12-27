@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v18, 31 tables, upstream-compatible; see
+Schema created on first open (schema v19, 32 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -290,6 +290,42 @@ CREATE TABLE IF NOT EXISTS file_variant_groups (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_library_files_variant_group_id ON library_files (variant_group_id);
+
+-- Phase 2c: archive photos + timelapse, schema_version -> '16' / '17'
+ALTER TABLE print_archives ADD COLUMN photos TEXT;
+ALTER TABLE print_archives ADD COLUMN timelapse_path VARCHAR(500);
+
+-- Phase 2c: print log entries, schema_version -> '18'
+CREATE TABLE IF NOT EXISTS print_log_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  queue_item_id INTEGER, print_name VARCHAR(255), plate_id INTEGER, printer_name VARCHAR(255),
+  printer_id INTEGER, status VARCHAR(20) NOT NULL, started_at DATETIME, completed_at DATETIME,
+  duration_seconds INTEGER, filament_type VARCHAR(50), filament_color VARCHAR(200),
+  filament_used_grams REAL, cost REAL, energy_kwh REAL, energy_cost REAL, wear_cost REAL,
+  duration_unmeasured BOOLEAN, failure_reason VARCHAR(100), user_verdict VARCHAR(10),
+  thumbnail_path VARCHAR(500), created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_by_username VARCHAR(100), created_at DATETIME DEFAULT CURRENT_TIMESTAMP, subtask_id VARCHAR(64),
+  billing_run_id VARCHAR(36), cost_center_id INTEGER, wallet_charge_skipped BOOLEAN,
+  energy_start_kwh REAL, energy_start_at DATETIME, energy_start_plug_id INTEGER, energy_start_price REAL,
+  user_verdict_source VARCHAR(16), user_verdict_at DATETIME, confirm_requested BOOLEAN,
+  confirm_token VARCHAR(64), confirm_token_used_at DATETIME, photos TEXT, timelapse_path VARCHAR(500),
+  timelapse_baseline TEXT, timelapse_baseline_unread BOOLEAN, timelapse_baseline_sizes TEXT,
+  bambuddy_forced_timelapse BOOLEAN, notes TEXT, quantity INTEGER, ended_offline BOOLEAN,
+  planned_cost REAL, planned_grams REAL, pending_charge TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_print_log_entries_archive_id ON print_log_entries (archive_id);
+CREATE INDEX IF NOT EXISTS ix_print_log_entries_queue_item_id ON print_log_entries (queue_item_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_print_log_entries_confirm_token ON print_log_entries (confirm_token)
+  WHERE confirm_token IS NOT NULL;
+
+-- Phase 2c: archive merge aliases, schema_version -> '19'
+CREATE TABLE IF NOT EXISTS archive_aliases (
+  merged_archive_id INTEGER PRIMARY KEY,
+  archive_id INTEGER NOT NULL REFERENCES print_archives (id) ON DELETE CASCADE,
+  merged_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_archive_aliases_archive_id ON archive_aliases (archive_id);
 ```
 
 The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch

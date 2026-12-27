@@ -434,8 +434,13 @@ esp_err_t bam_archives_init(const char *data_dir) {
       "CREATE INDEX IF NOT EXISTS ix_print_log_entries_queue_item_id ON print_log_entries (queue_item_id);",
       "CREATE UNIQUE INDEX IF NOT EXISTS ix_print_log_entries_confirm_token ON print_log_entries (confirm_token) "
       "WHERE confirm_token IS NOT NULL;",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '18') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 18 THEN '18' ELSE value END;",
+      "CREATE TABLE IF NOT EXISTS archive_aliases ("
+      "merged_archive_id INTEGER PRIMARY KEY, "
+      "archive_id INTEGER NOT NULL REFERENCES print_archives (id) ON DELETE CASCADE, "
+      "merged_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+      "CREATE INDEX IF NOT EXISTS ix_archive_aliases_archive_id ON archive_aliases (archive_id);",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '19') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 19 THEN '19' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;
@@ -3118,6 +3123,401 @@ cJSON *bam_archives_recalculate_costs_json(int *status) {
   cJSON_AddNumberToObject(o, "spoolman_unreachable", 0);
   if (status != nullptr) *status = 200;
   return o;
+}
+
+namespace {
+
+struct MergeMember {
+  int64_t id = 0;
+  bool has_print_name = false;
+  std::string print_name, filename, created_at;
+  std::string source_path, f3d_path, status, completed_at, photos, timelapse_path;
+  bool has_created_by = false, has_project = false;
+  int64_t created_by_id = 0, project_id = 0;
+  std::string hash;
+};
+
+struct MergeGroup {
+  std::vector<MergeMember> members;
+  std::string skipped;
+  std::vector<int64_t> run_counts;
+};
+
+std::string merge_file_digest(const std::string &rel) {
+  if (rel.empty()) return "";
+  std::string data;
+  if (!read_file(full_path(rel), &data)) return "";
+  unsigned char hash[32] = {};
+  mbedtls_sha256(reinterpret_cast<const unsigned char *>(data.data()), data.size(), hash, 0);
+  std::string hex;
+  append_hex(hex, hash, sizeof(hash));
+  return hex;
+}
+
+bool merge_archive_busy(sqlite3 *db, const MergeMember &m) {
+  if (m.status == "printing") return true;
+  if (!m.completed_at.empty()) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT ?1 >= datetime('now', '-30 minutes');", -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, m.completed_at.c_str(), -1, SQLITE_TRANSIENT);
+      const bool recent = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) != 0;
+      sqlite3_finalize(st);
+      if (recent) return true;
+    }
+  }
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM print_log_entries WHERE archive_id = ?1 AND (status = 'running' OR "
+                               "(completed_at IS NOT NULL AND completed_at >= datetime('now', '-30 minutes'))) "
+                               "LIMIT 1;", -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, m.id);
+      const bool busy = sqlite3_step(st) == SQLITE_ROW;
+      sqlite3_finalize(st);
+      if (busy) return true;
+    }
+  }
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM print_queue WHERE archive_id = ?1 AND status IN ('pending', 'printing') "
+                               "LIMIT 1;", -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, m.id);
+      const bool busy = sqlite3_step(st) == SQLITE_ROW;
+      sqlite3_finalize(st);
+      if (busy) return true;
+    }
+  }
+  return false;
+}
+
+std::vector<MergeGroup> merge_load_groups_locked(sqlite3 *db) {
+  std::vector<MergeMember> rows;
+  {
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "SELECT id, print_name, filename, created_at, content_hash, created_by_id, project_id, source_3mf_path, "
+        "f3d_path, status, completed_at, photos, timelapse_path FROM print_archives "
+        "WHERE deleted_at IS NULL AND content_hash IS NOT NULL ORDER BY id;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+      auto text = [st](int i, bool *p) -> std::string {
+        if (sqlite3_column_type(st, i) == SQLITE_NULL) {
+          *p = false;
+          return "";
+        }
+        *p = true;
+        const unsigned char *t = sqlite3_column_text(st, i);
+        return t != nullptr ? std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, i)))
+                            : std::string();
+      };
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        MergeMember m;
+        m.id = sqlite3_column_int64(st, 0);
+        m.print_name = text(1, &m.has_print_name);
+        bool p = false;
+        m.filename = text(2, &p);
+        m.created_at = text(3, &p);
+        m.hash = text(4, &p);
+        m.has_created_by = sqlite3_column_type(st, 5) != SQLITE_NULL;
+        m.created_by_id = sqlite3_column_int64(st, 5);
+        m.has_project = sqlite3_column_type(st, 6) != SQLITE_NULL;
+        m.project_id = sqlite3_column_int64(st, 6);
+        m.source_path = text(7, &p);
+        m.f3d_path = text(8, &p);
+        m.status = text(9, &p);
+        m.completed_at = text(10, &p);
+        m.photos = text(11, &p);
+        m.timelapse_path = text(12, &p);
+        rows.push_back(std::move(m));
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  std::map<std::string, std::vector<MergeMember>> by_key;
+  std::vector<std::string> key_order;
+  for (const auto &m : rows) {
+    const std::string key = m.hash + "|" + (m.has_created_by ? std::to_string(m.created_by_id) : "N") + "|" +
+                            (m.has_project ? std::to_string(m.project_id) : "N");
+    if (by_key.find(key) == by_key.end()) key_order.push_back(key);
+    by_key[key].push_back(m);
+  }
+  std::vector<MergeGroup> groups;
+  for (const auto &key : key_order) {
+    auto &members = by_key[key];
+    if (members.size() < 2) continue;
+    MergeGroup g;
+    g.members = members;
+    for (const auto &m : g.members) {
+      if (merge_archive_busy(db, m)) {
+        g.skipped = "busy";
+        break;
+      }
+    }
+    if (g.skipped.empty()) {
+      for (int which = 0; which < 2 && g.skipped.empty(); which++) {
+        std::set<std::string> digests;
+        for (const auto &m : g.members) {
+          const std::string &rel = which == 0 ? m.source_path : m.f3d_path;
+          if (rel.empty()) continue;
+          const std::string d = merge_file_digest(rel);
+          if (!d.empty()) digests.insert(d);
+        }
+        if (digests.size() > 1) g.skipped = "conflicting_files";
+      }
+    }
+    for (const auto &m : g.members) {
+      int64_t cnt = 0;
+      sqlite3_stmt *cs = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM print_log_entries WHERE archive_id = ?1 AND status != 'running';",
+                             -1, &cs, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(cs, 1, m.id);
+        if (sqlite3_step(cs) == SQLITE_ROW) cnt = sqlite3_column_int64(cs, 0);
+        sqlite3_finalize(cs);
+      }
+      g.run_counts.push_back(cnt);
+    }
+    groups.push_back(std::move(g));
+  }
+  std::sort(groups.begin(), groups.end(), [](const MergeGroup &a, const MergeGroup &b) {
+    return a.members[0].id < b.members[0].id;
+  });
+  return groups;
+}
+
+cJSON *merge_brief_json(const MergeMember &m, int64_t run_count) {
+  cJSON *o = cJSON_CreateObject();
+  cJSON_AddNumberToObject(o, "id", static_cast<double>(m.id));
+  if (m.has_print_name) cJSON_AddStringToObject(o, "print_name", m.print_name.c_str());
+  else cJSON_AddNullToObject(o, "print_name");
+  cJSON_AddStringToObject(o, "filename", m.filename.c_str());
+  cJSON_AddStringToObject(o, "created_at", run_iso_text(m.created_at).c_str());
+  cJSON_AddNumberToObject(o, "run_count", static_cast<double>(run_count));
+  return o;
+}
+
+}  // namespace
+
+cJSON *bam_archives_merge_count_json(int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  int groups = 0;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    groups = static_cast<int>(merge_load_groups_locked(db).size());
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "groups", groups);
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_merge_preview_json(int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  std::vector<MergeGroup> groups;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    groups = merge_load_groups_locked(db);
+  }
+  cJSON *root = cJSON_CreateObject();
+  cJSON *arr = cJSON_CreateArray();
+  for (const auto &g : groups) {
+    cJSON *go = cJSON_CreateObject();
+    cJSON_AddItemToObject(go, "survivor", merge_brief_json(g.members[0], g.run_counts[0]));
+    cJSON *merged = cJSON_CreateArray();
+    for (size_t i = 1; i < g.members.size(); i++) {
+      cJSON_AddItemToArray(merged, merge_brief_json(g.members[i], g.run_counts[i]));
+    }
+    cJSON_AddItemToObject(go, "merged", merged);
+    if (g.skipped.empty()) cJSON_AddNullToObject(go, "skipped");
+    else cJSON_AddStringToObject(go, "skipped", g.skipped.c_str());
+    cJSON_AddItemToArray(arr, go);
+  }
+  cJSON_AddItemToObject(root, "groups", arr);
+  if (status != nullptr) *status = 200;
+  return root;
+}
+
+cJSON *bam_archives_merge_json(const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *ids = cJSON_GetObjectItemCaseSensitive(body, "survivor_ids");
+  if (!cJSON_IsArray(ids)) return status_error(422, "Invalid request", status);
+  std::vector<int64_t> survivor_ids;
+  const cJSON *it = nullptr;
+  cJSON_ArrayForEach(it, ids) {
+    if (!cJSON_IsNumber(it) || std::floor(it->valuedouble) != it->valuedouble ||
+        std::fabs(it->valuedouble) > 9.0e15) {
+      return status_error(422, "Invalid request", status);
+    }
+    survivor_ids.push_back(static_cast<int64_t>(it->valuedouble));
+  }
+  if (survivor_ids.empty() || survivor_ids.size() > 500) return status_error(422, "Invalid request", status);
+  cJSON *root = cJSON_CreateObject();
+  cJSON *merged_out = cJSON_CreateArray();
+  cJSON *skipped_out = cJSON_CreateArray();
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
+      cJSON_Delete(root);
+      cJSON_Delete(merged_out);
+      cJSON_Delete(skipped_out);
+      return status_error(503, kStorageNotReadyDetail, status);
+    }
+    std::vector<MergeGroup> groups = merge_load_groups_locked(db);
+    std::set<int64_t> seen;
+    for (int64_t sid : survivor_ids) {
+      if (!seen.insert(sid).second) continue;
+      const MergeGroup *group = nullptr;
+      for (const auto &g : groups) {
+        if (g.members[0].id == sid) {
+          group = &g;
+          break;
+        }
+      }
+      if (group == nullptr) {
+        cJSON *s = cJSON_CreateObject();
+        cJSON_AddNumberToObject(s, "survivor_id", static_cast<double>(sid));
+        cJSON_AddStringToObject(s, "reason", "not_a_group");
+        cJSON_AddItemToArray(skipped_out, s);
+        continue;
+      }
+      if (!group->skipped.empty()) {
+        cJSON *s = cJSON_CreateObject();
+        cJSON_AddNumberToObject(s, "survivor_id", static_cast<double>(sid));
+        cJSON_AddStringToObject(s, "reason", group->skipped.c_str());
+        cJSON_AddItemToArray(skipped_out, s);
+        continue;
+      }
+      // Perform merge: move references/photos/extras, soft delete, aliases.
+      bool ok = true;
+      std::vector<int64_t> mids;
+      for (size_t i = 1; i < group->members.size(); i++) mids.push_back(group->members[i].id);
+      const MergeMember &surv = group->members[0];
+      std::string photos_raw = surv.photos, timelapse = surv.timelapse_path, source = surv.source_path,
+                  f3d = surv.f3d_path;
+      std::vector<std::string> photos;
+      {
+        cJSON *arr = photos_raw.empty() ? nullptr : cJSON_ParseWithLength(photos_raw.data(), photos_raw.size());
+        if (arr != nullptr && cJSON_IsArray(arr)) {
+          const cJSON *p = nullptr;
+          cJSON_ArrayForEach(p, arr) if (cJSON_IsString(p) && p->valuestring) photos.push_back(p->valuestring);
+        }
+        if (arr != nullptr) cJSON_Delete(arr);
+      }
+      for (size_t i = 1; i < group->members.size(); i++) {
+        const MergeMember &m = group->members[i];
+        std::vector<std::string> mphotos;
+        cJSON *arr = m.photos.empty() ? nullptr : cJSON_ParseWithLength(m.photos.data(), m.photos.size());
+        if (arr != nullptr && cJSON_IsArray(arr)) {
+          const cJSON *p = nullptr;
+          cJSON_ArrayForEach(p, arr) if (cJSON_IsString(p) && p->valuestring) mphotos.push_back(p->valuestring);
+        }
+        if (arr != nullptr) cJSON_Delete(arr);
+        const std::string sdir = full_path("archives/" + std::to_string(sid) + "/photos");
+        const std::string mdir = full_path("archives/" + std::to_string(m.id) + "/photos");
+        if (!mphotos.empty()) mkdir(sdir.c_str(), 0777);
+        for (const auto &name : mphotos) {
+          const std::string src_f = mdir + "/" + name;
+          const std::string dst_f = sdir + "/" + name;
+          if (rename(src_f.c_str(), dst_f.c_str()) != 0) {
+            std::string data;
+            if (read_file(src_f, &data)) {
+              write_file(dst_f, reinterpret_cast<const uint8_t *>(data.data()), data.size());
+              unlink(src_f.c_str());
+            }
+          }
+          if (std::find(photos.begin(), photos.end(), name) == photos.end()) photos.push_back(name);
+        }
+        if (timelapse.empty()) timelapse = m.timelapse_path;
+        if (source.empty()) source = m.source_path;
+        if (f3d.empty()) f3d = m.f3d_path;
+        std::string marks;
+        for (size_t k = 0; k < 1; k++) marks += "?";
+        (void)marks;
+      }
+      // Update references for all merged ids using inline number lists.
+      std::string in_list;
+      for (size_t i = 0; i < mids.size(); i++) {
+        if (i > 0) in_list += ",";
+        in_list += std::to_string(mids[i]);
+      }
+      const std::string sid_s = std::to_string(sid);
+      const char *updates[] = {
+          "UPDATE print_log_entries SET archive_id = ",
+          "UPDATE print_queue SET archive_id = ",
+          "UPDATE library_folders SET archive_id = ",
+      };
+      for (const char *prefix : updates) {
+        std::string sql = std::string(prefix) + sid_s + " WHERE archive_id IN (" + in_list + ");";
+        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) ok = false;
+      }
+      sqlite3_stmt *us = nullptr;
+      if (sqlite3_prepare_v2(db, "UPDATE print_archives SET photos = ?1, timelapse_path = ?2, source_3mf_path = ?3, "
+                                 "f3d_path = ?4 WHERE id = ?5;", -1, &us, nullptr) == SQLITE_OK) {
+        std::string pjson;
+        if (!photos.empty()) {
+          cJSON *pa = cJSON_CreateArray();
+          for (const auto &n : photos) cJSON_AddItemToArray(pa, cJSON_CreateString(n.c_str()));
+          char *pr = cJSON_PrintUnformatted(pa);
+          cJSON_Delete(pa);
+          if (pr != nullptr) {
+            pjson = pr;
+            cJSON_free(pr);
+          }
+        }
+        if (pjson.empty()) sqlite3_bind_null(us, 1);
+        else sqlite3_bind_text(us, 1, pjson.c_str(), static_cast<int>(pjson.size()), SQLITE_TRANSIENT);
+        if (timelapse.empty()) sqlite3_bind_null(us, 2);
+        else sqlite3_bind_text(us, 2, timelapse.c_str(), -1, SQLITE_TRANSIENT);
+        if (source.empty()) sqlite3_bind_null(us, 3);
+        else sqlite3_bind_text(us, 3, source.c_str(), -1, SQLITE_TRANSIENT);
+        if (f3d.empty()) sqlite3_bind_null(us, 4);
+        else sqlite3_bind_text(us, 4, f3d.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(us, 5, sid);
+        if (sqlite3_step(us) != SQLITE_DONE) ok = false;
+        sqlite3_finalize(us);
+      }
+      std::string alias_update = "UPDATE archive_aliases SET archive_id = " + sid_s + " WHERE archive_id IN (" +
+                                 in_list + ");";
+      if (sqlite3_exec(db, alias_update.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) ok = false;
+      for (int64_t mid : mids) {
+        sqlite3_stmt *ia = nullptr;
+        if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO archive_aliases (merged_archive_id, archive_id) "
+                                   "VALUES (?1, ?2);", -1, &ia, nullptr) == SQLITE_OK) {
+          sqlite3_bind_int64(ia, 1, mid);
+          sqlite3_bind_int64(ia, 2, sid);
+          if (sqlite3_step(ia) != SQLITE_DONE) ok = false;
+          sqlite3_finalize(ia);
+        }
+      }
+      std::string del_sql = "UPDATE print_archives SET deleted_at = CURRENT_TIMESTAMP, photos = NULL, "
+                            "timelapse_path = NULL WHERE id IN (" + in_list + ");";
+      if (sqlite3_exec(db, del_sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) ok = false;
+      if (ok) {
+        cJSON *mo = cJSON_CreateObject();
+        cJSON_AddNumberToObject(mo, "survivor_id", static_cast<double>(sid));
+        cJSON *marr = cJSON_CreateArray();
+        for (int64_t mid : mids) cJSON_AddItemToArray(marr, cJSON_CreateNumber(static_cast<double>(mid)));
+        cJSON_AddItemToObject(mo, "merged_ids", marr);
+        cJSON_AddItemToArray(merged_out, mo);
+      } else {
+        cJSON *s = cJSON_CreateObject();
+        cJSON_AddNumberToObject(s, "survivor_id", static_cast<double>(sid));
+        cJSON_AddStringToObject(s, "reason", "failed");
+        cJSON_AddItemToArray(skipped_out, s);
+      }
+    }
+  }
+  cJSON_AddItemToObject(root, "merged", merged_out);
+  cJSON_AddItemToObject(root, "skipped", skipped_out);
+  if (status != nullptr) *status = 200;
+  return root;
 }
 
 cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,

@@ -2671,6 +2671,15 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
+  if (segs.size() == 1 && (segs[0] == "merge-count" || segs[0] == "merge-preview")) {
+    static const char *const perms[] = {"archives:update_all", "archives:delete_all"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 2, true, false, nullptr, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = segs[0] == "merge-count" ? bam_archives_merge_count_json(&status)
+                                           : bam_archives_merge_preview_json(&status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 1 && segs[0] == "compare") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -3561,6 +3570,25 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
     int status = 500;
     cJSON *resp = bam_archives_recalculate_costs_json(&status);
+    return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() == 1 && segs[0] == "merge") {
+    static const char *const perms[] = {"archives:update_all", "archives:delete_all"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 2, true, false, nullptr, &send_err)) return send_err;
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_archives_merge_json(doc, &status);
+    cJSON_Delete(doc);
+    if (status == 200 && resp != nullptr) {
+      const cJSON *merged = cJSON_GetObjectItemCaseSensitive(resp, "merged");
+      const cJSON *g = nullptr;
+      cJSON_ArrayForEach(g, merged) {
+        const cJSON *sid = cJSON_GetObjectItemCaseSensitive(g, "survivor_id");
+        if (cJSON_IsNumber(sid)) ws_archive_updated_by_id(static_cast<int64_t>(sid->valuedouble));
+      }
+    }
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 1 && segs[0] == "backfill-hashes") {
