@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v20, 32 tables, upstream-compatible; see
+Schema created on first open (schema v21, 34 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -334,6 +334,36 @@ ALTER TABLE print_archives ADD COLUMN confirm_token VARCHAR(64);
 ALTER TABLE print_archives ADD COLUMN confirm_token_used_at DATETIME;
 CREATE UNIQUE INDEX IF NOT EXISTS ix_print_archives_confirm_token
   ON print_archives (confirm_token) WHERE confirm_token IS NOT NULL;
+
+-- Phase 2c: print batches, schema_version -> '21'
+CREATE TABLE IF NOT EXISTS print_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(255) NOT NULL,
+  archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  library_file_id INTEGER REFERENCES library_files (id) ON DELETE SET NULL,
+  quantity INTEGER DEFAULT 1,
+  status VARCHAR(20) DEFAULT 'active',
+  project_id INTEGER,
+  due_date DATETIME,
+  notes TEXT,
+  external_source VARCHAR(32),
+  external_ref VARCHAR(255),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  completed_at DATETIME,
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_print_batches_external
+  ON print_batches (external_source, external_ref);
+CREATE TABLE IF NOT EXISTS print_batch_plates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INTEGER NOT NULL REFERENCES print_batches (id) ON DELETE CASCADE,
+  plate_id INTEGER,
+  plate_name VARCHAR(255),
+  quantity_target INTEGER DEFAULT 1 NOT NULL,
+  sort_order INTEGER DEFAULT 0 NOT NULL,
+  UNIQUE (batch_id, plate_id)
+);
+CREATE INDEX IF NOT EXISTS ix_print_batch_plates_batch_id ON print_batch_plates (batch_id);
 ```
 
 The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch

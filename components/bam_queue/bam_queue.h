@@ -95,6 +95,19 @@ cJSON *bam_queue_history_clear_json(bool has_printer_filter, int64_t printer_id,
 // update_own+start_unreviewed + own/ownerless ownership.
 cJSON *bam_queue_todo_json(int64_t owner_user_id, bool auth_enabled, bool can_update_all, bool can_update_own,
                            bool can_start_unreviewed, int64_t actor_user_id, int *status);
+// Print batches (schema v21: print_batches + print_batch_plates).
+// owner_user_id 0 = all batches, > 0 = created_by filter, < 0 = none.
+cJSON *bam_queue_batches_list_json(const char *status_filter, const char *external_source, const char *external_ref,
+                                   int64_t owner_user_id, int *status);
+cJSON *bam_queue_batch_get_json(int64_t batch_id, int64_t owner_user_id, int *status);
+cJSON *bam_queue_batch_create_json(const cJSON *body, const bam_queue_actor_t *actor, int *status);
+cJSON *bam_queue_batch_update_json(int64_t batch_id, const cJSON *body, const bam_queue_actor_t *actor,
+                                   int *status);
+// DELETE /queue/batches/{id}: cancel pending items and mark batch cancelled.
+cJSON *bam_queue_batch_delete_json(int64_t batch_id, int *status);
+cJSON *bam_queue_batch_ungroup_json(int64_t batch_id, const bam_queue_actor_t *actor, int *status);
+cJSON *bam_queue_batch_dispatch_json(int64_t batch_id, const cJSON *body, const bam_queue_actor_t *actor,
+                                     int *status);
 
 #ifdef __cplusplus
 }

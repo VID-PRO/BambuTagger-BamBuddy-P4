@@ -107,7 +107,7 @@ Consequences:
   queue (`print_queue`; schema v11) lives in `components/bam_queue/` - see
   `docs/QUEUE.md`. Managed library files and folders (`library_files` v12, `library_folders`
   v13, tags v14, variant groups v15, archive photos column v16, timelapse path column v17,
-print_log_entries v18, archive_aliases v19 + archive confirm columns v20, 32 tables, stored under `library/`, with
+print_log_entries v18, archive_aliases v19 + archive confirm columns v20 + print batches v21, 34 tables, stored under `library/`, with
   trash/restore/purge) live in `components/bam_library/` - see `docs/LIBRARY.md`. Remaining
   domain models (projects, …), printer connectivity as MQTT/FTPS
   client and live slot configuration follow in Phase 2c–4; the realtime WebSocket hub lives in

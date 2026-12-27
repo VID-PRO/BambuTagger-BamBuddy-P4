@@ -254,8 +254,8 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   gate, `clears_plate` permission, `manual_start` review gate), cancel, delete (`printing` blocked),
   reorder (`queue:update_all`), own/all ownership (`queue:*_all|own`, API keys `can_queue`/
   `can_read_status`); simulator + `tests/test_simulator_queue.py` (dispatch/start/stop, batches,
-  variants deferred; history/todo/bulk/duplicate implemented; library-file sources since the
-library slice)
+  variants deferred; history/todo/bulk/duplicate/batches implemented; library-file sources
+since the library slice)
 - [x] Library files core (`/api/v1/library/files/*`, `components/bam_library`, schema v12 added
   `library_files`; now schema v15 /  30 tables): multipart 3MF upload (FAT32-safe filename validation, PNG
   thumbnail + metadata extraction with `print_name` stripped, SHA-256 duplicates/`duplicate_of`,
@@ -536,7 +536,8 @@ library slice)
   409 conflict for existing print files with ownership/visibility gates); simulator +
   `tests/test_simulator_archive_alias_print_file.py`
 - [x] Outcome confirmation links (`GET/POST /api/v1/archives/confirm/{token}/{verdict}`,
-  schema v20 / 32 tables adds archive verdict/confirm columns): unauthenticated capability
+  schema v20 adds archive verdict/confirm columns, v21 adds print batches / 34 tables):
+  unauthenticated capability
   tokens, HTML prompt/already-answered pages, one-tap self-submit gating, single-use token
   retirement, latest-run archive mirror, external_url link; simulator +
   `tests/test_simulator_archive_confirm.py`
@@ -545,6 +546,11 @@ library slice)
   groups by hash/owner/project, busy/recent/running/queued and conflicting-file skips,
   run/queue/folder moves, photo merge, flattened aliases, soft-delete; simulator +
   `tests/test_simulator_archive_merge.py`
+- [x] Print batches (`POST/GET /api/v1/queue/batches`, `GET/PATCH/DELETE
+  /api/v1/queue/batches/{id}`, `POST /api/v1/queue/batches/{id}/dispatch|ungroup`,
+  schema v21 / 34 tables adds `print_batches`/`print_batch_plates`): targets, progress/cost
+  roll-up, status refresh, external links, plate-clone dispatch, ungroup/cancel, queue batch
+  binding and quantity auto-batching; simulator + `tests/test_simulator_queue_batches.py`
 - [x] Queue todo list (`GET /api/v1/queue/todo`): grouped start_staged/restore_file/
   plate_changer_empty entries, name fallbacks, model/location matching, scheduled exclusion,
   permission-dependent can_start and API-key scopes; simulator +
@@ -562,7 +568,7 @@ library slice)
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), archive merge/search/stats +
   `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
-  batches/cross-model variants (+ toasts), library variant-group queue matching,
+  cross-model variants (+ toasts), library variant-group queue matching,
   external folders/sweeper/non-3MF files, remaining media/print routes, filament-requirements
   slicer preview/geometry/additive-nozzle extras, printer/filament scope enforcement including
   WS event filtering

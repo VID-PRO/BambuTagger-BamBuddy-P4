@@ -198,6 +198,10 @@ struct QueueRow {
   std::string p_name;
   bool has_u_name = false;
   std::string u_username;
+  bool has_batch = false;
+  int64_t batch_id = 0;
+  bool has_batch_name = false;
+  std::string batch_name;
 };
 
 const char *kQueueSelect =
@@ -211,12 +215,13 @@ const char *kQueueSelect =
     "q.started_at, q.completed_at, q.error_message, q.created_at, q.created_by_id, "
     "a.id, a.filename, a.print_name, a.thumbnail_path, a.deleted_at, a.print_time_seconds, a.filament_used_grams, "
     "a.filament_type, a.filament_color, a.layer_height, a.nozzle_diameter, a.sliced_for_model, a.bed_type, "
-    "p.name, u.username, lf.id, lf.filename, lf.thumbnail_path, lf.file_metadata "
+    "p.name, u.username, lf.id, lf.filename, lf.thumbnail_path, lf.file_metadata, b.name "
     "FROM print_queue q "
     "LEFT JOIN print_archives a ON a.id = q.archive_id "
     "LEFT JOIN library_files lf ON lf.id = q.library_file_id "
     "LEFT JOIN printers p ON p.id = q.printer_id "
-    "LEFT JOIN users u ON u.id = q.created_by_id";
+    "LEFT JOIN users u ON u.id = q.created_by_id "
+    "LEFT JOIN print_batches b ON b.id = q.batch_id";
 
 std::string col_text_local(sqlite3_stmt *st, int i) {
   const unsigned char *t = sqlite3_column_text(st, i);
@@ -319,6 +324,10 @@ void load_queue_row(sqlite3_stmt *st, QueueRow &q) {
     q.lf_thumbnail = col_opt_text(st, 64, &q.has_lf_thumb);
     q.lf_metadata = col_opt_text(st, 65, &q.has_lf_meta);
   }
+  q.has_batch = col_has_local(st, 10);
+  q.batch_id = sqlite3_column_int64(st, 10);
+  q.has_batch_name = col_has_local(st, 66);
+  q.batch_name = col_opt_text(st, 66, &q.has_batch_name);
 }
 
 // ---- JSON helpers ----------------------------------------------------------
@@ -636,8 +645,10 @@ cJSON *queue_to_json(const QueueRow &q) {
   cJSON_AddNullToObject(o, "slicer_ams_mapping");
   add_nullable_num(o, "created_by_id", q.has_created_by, static_cast<double>(q.created_by_id));
   add_nullable_str(o, "created_by_username", q.has_u_name, q.u_username);
-  cJSON_AddNullToObject(o, "batch_id");
-  cJSON_AddNullToObject(o, "batch_name");
+  if (q.has_batch && q.batch_id > 0) cJSON_AddNumberToObject(o, "batch_id", static_cast<double>(q.batch_id));
+  else cJSON_AddNullToObject(o, "batch_id");
+  if (q.has_batch_name) cJSON_AddStringToObject(o, "batch_name", q.batch_name.c_str());
+  else cJSON_AddNullToObject(o, "batch_name");
   cJSON_AddItemToObject(o, "variants", cJSON_CreateArray());
   cJSON_AddBoolToObject(o, "been_jumped", q.been_jumped);
   cJSON_AddBoolToObject(o, "gcode_injection", q.gcode_injection);
@@ -1216,6 +1227,548 @@ int todo_kind_rank(const std::string &kind) {
   return 9;
 }
 
+struct BatchRow {
+  int64_t id = 0;
+  std::string name;
+  bool has_archive = false;
+  int64_t archive_id = 0;
+  bool has_library = false;
+  int64_t library_id = 0;
+  int64_t quantity = 1;
+  std::string status = "active";
+  bool has_project = false;
+  int64_t project_id = 0;
+  bool has_due = false;
+  std::string due_date;
+  bool has_notes = false;
+  std::string notes;
+  bool has_ext_source = false;
+  std::string ext_source;
+  bool has_ext_ref = false;
+  std::string ext_ref;
+  std::string created_at;
+  std::string completed_at;
+  bool has_created_by = false;
+  int64_t created_by = 0;
+};
+
+struct BatchTarget {
+  bool has_plate = false;
+  int64_t plate_id = 0;
+  bool has_name = false;
+  std::string plate_name;
+  int64_t qty = 1;
+  int64_t sort_order = 0;
+};
+
+struct BatchPlateState {
+  bool has_plate = false;
+  int64_t plate_id = 0;
+  bool has_name = false;
+  std::string plate_name;
+  int64_t qty_target = 0;
+  int64_t sort_order = 0;
+  int64_t pending = 0, printing = 0, completed = 0, failed = 0, cancelled = 0, skipped = 0;
+  bool has_actual = false;
+  double actual = 0.0;
+  bool has_grams = false;
+  double grams = 0.0;
+  int64_t time_seconds = 0;
+  bool has_source = false;
+};
+
+struct BatchProgress {
+  std::vector<BatchPlateState> plates;
+  bool has_targets = false;
+};
+
+struct BatchSummary {
+  int64_t pending = 0, printing = 0, completed = 0, failed = 0, cancelled = 0, skipped = 0;
+  int64_t target = 0, remaining = 0, dispatchable = 0, time_seconds = 0;
+  bool has_actual = false;
+  double actual = 0.0;
+  bool has_est = false;
+  double est = 0.0;
+  bool has_grams = false;
+  double grams = 0.0;
+  bool is_fulfilled = false;
+};
+
+bool batch_load_row_locked(sqlite3 *db, int64_t id, BatchRow *out) {
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT id, name, archive_id, library_file_id, quantity, status, project_id, due_date, "
+                         "notes, external_source, external_ref, created_at, completed_at, created_by_id "
+                         "FROM print_batches WHERE id = ?1 LIMIT 1;",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_int64(st, 1, id);
+  bool found = false;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    BatchRow r;
+    r.id = sqlite3_column_int64(st, 0);
+    r.name = col_text_local(st, 1);
+    r.has_archive = col_has_local(st, 2);
+    r.archive_id = sqlite3_column_int64(st, 2);
+    r.has_library = col_has_local(st, 3);
+    r.library_id = sqlite3_column_int64(st, 3);
+    r.quantity = sqlite3_column_int64(st, 4);
+    if (r.quantity <= 0) r.quantity = 1;
+    r.status = col_text_local(st, 5);
+    if (r.status.empty()) r.status = "active";
+    r.has_project = col_has_local(st, 6);
+    r.project_id = sqlite3_column_int64(st, 6);
+    r.has_due = col_has_local(st, 7);
+    r.due_date = col_text_local(st, 7);
+    r.has_notes = col_has_local(st, 8);
+    r.notes = col_text_local(st, 8);
+    r.has_ext_source = col_has_local(st, 9);
+    r.ext_source = col_text_local(st, 9);
+    r.has_ext_ref = col_has_local(st, 10);
+    r.ext_ref = col_text_local(st, 10);
+    r.created_at = col_text_local(st, 11);
+    r.completed_at = col_text_local(st, 12);
+    r.has_created_by = col_has_local(st, 13);
+    r.created_by = sqlite3_column_int64(st, 13);
+    *out = std::move(r);
+    found = true;
+  }
+  sqlite3_finalize(st);
+  return found;
+}
+
+bool batch_parse_plates(const cJSON *plates, std::vector<BatchTarget> *out, int *err_status, std::string *err) {
+  if (plates == nullptr || !cJSON_IsArray(plates)) {
+    *err_status = 422;
+    *err = "Invalid request";
+    return false;
+  }
+  if (cJSON_GetArraySize(plates) == 0) {
+    *err_status = 400;
+    *err = "plates must contain at least one plate";
+    return false;
+  }
+  std::set<std::pair<bool, int64_t>> seen;
+  bool any_positive = false;
+  const cJSON *item = nullptr;
+  cJSON_ArrayForEach(item, plates) {
+    if (!cJSON_IsObject(item)) {
+      *err_status = 422;
+      *err = "Invalid request";
+      return false;
+    }
+    BatchTarget t;
+    const cJSON *pid = cJSON_GetObjectItemCaseSensitive(item, "plate_id");
+    if (pid != nullptr && !cJSON_IsNull(pid)) {
+      if (!is_int_json(pid)) {
+        *err_status = 422;
+        *err = "Invalid request";
+        return false;
+      }
+      t.has_plate = true;
+      t.plate_id = static_cast<int64_t>(pid->valuedouble);
+    }
+    const cJSON *pname = cJSON_GetObjectItemCaseSensitive(item, "plate_name");
+    if (pname != nullptr && !cJSON_IsNull(pname)) {
+      if (!cJSON_IsString(pname) || pname->valuestring == nullptr) {
+        *err_status = 422;
+        *err = "Invalid request";
+        return false;
+      }
+      t.has_name = true;
+      t.plate_name = pname->valuestring;
+    }
+    const cJSON *qty = cJSON_GetObjectItemCaseSensitive(item, "quantity_target");
+    if (qty != nullptr) {
+      if (!is_int_json(qty)) {
+        *err_status = 422;
+        *err = "Invalid request";
+        return false;
+      }
+      t.qty = static_cast<int64_t>(qty->valuedouble);
+      if (t.qty < 0 || t.qty > 999) {
+        *err_status = 422;
+        *err = "Invalid request";
+        return false;
+      }
+    }
+    const cJSON *so = cJSON_GetObjectItemCaseSensitive(item, "sort_order");
+    if (so != nullptr) {
+      if (!is_int_json(so)) {
+        *err_status = 422;
+        *err = "Invalid request";
+        return false;
+      }
+      t.sort_order = static_cast<int64_t>(so->valuedouble);
+    }
+    if (!seen.insert({t.has_plate, t.plate_id}).second) {
+      *err_status = 400;
+      *err = std::string("Duplicate plate in order: ") + (t.has_plate ? std::to_string(t.plate_id) : "whole file");
+      return false;
+    }
+    if (t.qty > 0) any_positive = true;
+    out->push_back(std::move(t));
+  }
+  if (!any_positive) {
+    *err_status = 400;
+    *err = "Order must request at least one print";
+    return false;
+  }
+  return true;
+}
+
+BatchProgress batch_progress_locked(sqlite3 *db, int64_t batch_id) {
+  BatchProgress progress;
+  std::vector<BatchPlateState> states;
+  std::map<std::pair<bool, int64_t>, size_t> idx;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT plate_id, plate_name, quantity_target, sort_order FROM print_batch_plates "
+                           "WHERE batch_id = ?1 ORDER BY sort_order, COALESCE(plate_id, 0), id;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, batch_id);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        BatchPlateState p;
+        p.has_plate = col_has_local(st, 0);
+        p.plate_id = sqlite3_column_int64(st, 0);
+        p.has_name = col_has_local(st, 1);
+        p.plate_name = p.has_name ? col_text_local(st, 1) : "";
+        p.qty_target = sqlite3_column_int64(st, 2);
+        p.sort_order = sqlite3_column_int64(st, 3);
+        idx[{p.has_plate, p.plate_id}] = states.size();
+        states.push_back(std::move(p));
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  progress.has_targets = !states.empty();
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT plate_id, status, COUNT(*), COALESCE(SUM(print_time_seconds), 0) "
+                           "FROM print_queue WHERE batch_id = ?1 GROUP BY plate_id, status;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, batch_id);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const bool has_plate = col_has_local(st, 0);
+        const int64_t plate_id = sqlite3_column_int64(st, 0);
+        const std::string status = col_text_local(st, 1);
+        const int64_t count = sqlite3_column_int64(st, 2);
+        const int64_t time_sum = sqlite3_column_int64(st, 3);
+        const auto key = std::make_pair(has_plate, plate_id);
+        auto it = idx.find(key);
+        if (it == idx.end()) {
+          BatchPlateState p;
+          p.has_plate = has_plate;
+          p.plate_id = plate_id;
+          p.sort_order = has_plate ? plate_id : 0;
+          if (status == "pending" || status == "printing" || status == "completed") p.qty_target += count;
+          idx[key] = states.size();
+          states.push_back(std::move(p));
+          it = idx.find(key);
+        } else if (!progress.has_targets) {
+          if (status == "pending" || status == "printing" || status == "completed") {
+            states[it->second].qty_target += count;
+          }
+        }
+        BatchPlateState &p = states[it->second];
+        p.has_source = true;
+        if (status == "pending") p.pending += count;
+        else if (status == "printing") p.printing += count;
+        else if (status == "completed") p.completed += count;
+        else if (status == "failed") p.failed += count;
+        else if (status == "cancelled") p.cancelled += count;
+        else if (status == "skipped") p.skipped += count;
+        p.time_seconds += time_sum;
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT q.plate_id, "
+                           "SUM(COALESCE(l.cost, 0.0) + COALESCE(l.energy_cost, 0.0) + COALESCE(l.wear_cost, 0.0)), "
+                           "SUM(l.filament_used_grams) FROM print_log_entries l "
+                           "JOIN print_queue q ON q.id = l.queue_item_id WHERE q.batch_id = ?1 GROUP BY q.plate_id;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, batch_id);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const auto key = std::make_pair(col_has_local(st, 0), static_cast<int64_t>(sqlite3_column_int64(st, 0)));
+        auto it = idx.find(key);
+        if (it == idx.end()) continue;
+        BatchPlateState &p = states[it->second];
+        p.has_actual = col_has_local(st, 1);
+        p.actual = sqlite3_column_double(st, 1);
+        const bool has_g = col_has_local(st, 2);
+        const double g = sqlite3_column_double(st, 2);
+        p.has_grams = has_g && g != 0.0;
+        p.grams = p.has_grams ? g : 0.0;
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  std::stable_sort(states.begin(), states.end(), [](const BatchPlateState &a, const BatchPlateState &b) {
+    const int64_t a_sort = a.sort_order;
+    const int64_t b_sort = b.sort_order;
+    if (a_sort != b_sort) return a_sort < b_sort;
+    return (a.has_plate ? a.plate_id : 0) < (b.has_plate ? b.plate_id : 0);
+  });
+  progress.plates = std::move(states);
+  return progress;
+}
+
+BatchSummary batch_summary(const BatchProgress &progress) {
+  BatchSummary s;
+  for (const auto &p : progress.plates) {
+    const int64_t dispatched = p.pending + p.printing + p.completed;
+    const int64_t remaining = std::max<int64_t>(0, p.qty_target - dispatched);
+    s.pending += p.pending;
+    s.printing += p.printing;
+    s.completed += p.completed;
+    s.failed += p.failed;
+    s.cancelled += p.cancelled;
+    s.skipped += p.skipped;
+    s.target += p.qty_target;
+    s.remaining += remaining;
+    if (p.has_source) s.dispatchable += remaining;
+    if (p.has_actual) {
+      s.has_actual = true;
+      s.actual += p.actual;
+      if (p.completed > 0) {
+        s.has_est = true;
+        s.est += p.actual / static_cast<double>(p.completed) * static_cast<double>(remaining);
+      }
+    }
+    if (p.has_grams) {
+      s.has_grams = true;
+      s.grams += p.grams;
+    }
+    s.time_seconds += p.time_seconds;
+  }
+  s.is_fulfilled = s.target > 0 && s.remaining == 0 && s.pending == 0 && s.printing == 0;
+  return s;
+}
+
+bool batch_refresh_status_locked(sqlite3 *db, int64_t batch_id) {
+  BatchRow row;
+  if (!batch_load_row_locked(db, batch_id, &row)) return false;
+  if (row.status == "cancelled") return false;
+  const BatchProgress progress = batch_progress_locked(db, batch_id);
+  const BatchSummary sum = batch_summary(progress);
+  auto run = [&](const char *sql) -> bool {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, batch_id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+  };
+  if (row.status == "active" && sum.is_fulfilled) {
+    return run("UPDATE print_batches SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?1;");
+  }
+  if (row.status == "active" && !progress.has_targets && sum.completed == 0) {
+    const bool settled = sum.pending == 0 && sum.printing == 0;
+    if (settled && sum.cancelled > 0 && sum.failed == 0 && sum.skipped == 0) {
+      return run("UPDATE print_batches SET status = 'cancelled' WHERE id = ?1;");
+    }
+    if (settled && sum.failed > 0 && sum.skipped == 0) {
+      return run("UPDATE print_batches SET status = 'failed' WHERE id = ?1;");
+    }
+  }
+  if (row.status == "failed" && (sum.pending > 0 || sum.printing > 0)) {
+    return run("UPDATE print_batches SET status = 'active' WHERE id = ?1;");
+  }
+  if (row.status == "completed" && !sum.is_fulfilled) {
+    return run("UPDATE print_batches SET status = 'active', completed_at = NULL WHERE id = ?1;");
+  }
+  return false;
+}
+
+bool batch_validate_source_locked(sqlite3 *db, bool has_archive, int64_t archive_id, bool has_library,
+                                  int64_t library_id, const bam_queue_actor_t *actor, int *err_status,
+                                  std::string *err_detail) {
+  const bool auth = actor != nullptr && actor->auth_enabled;
+  const int64_t uid = actor_user_id(actor);
+  if (has_archive) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT created_by_id, deleted_at FROM print_archives WHERE id = ?1;", -1, &st,
+                           nullptr) != SQLITE_OK) {
+      *err_status = 500;
+      *err_detail = "Failed to validate archive";
+      return false;
+    }
+    sqlite3_bind_int64(st, 1, archive_id);
+    bool found = false, deleted = false, has_owner = false;
+    int64_t owner = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      found = true;
+      has_owner = col_has_local(st, 0);
+      owner = sqlite3_column_int64(st, 0);
+      deleted = col_has_local(st, 1);
+    }
+    sqlite3_finalize(st);
+    if (!found || deleted) {
+      *err_status = 404;
+      *err_detail = "Archive not found";
+      return false;
+    }
+    if (auth) {
+      const bool owns = uid > 0 && has_owner && owner == uid;
+      if (!actor->can_archive_read_all && !owns) {
+        *err_status = 404;
+        *err_detail = "Archive not found";
+        return false;
+      }
+      if (!(actor->can_archive_reprint_all || (owns && actor->can_archive_reprint_own))) {
+        *err_status = 403;
+        *err_detail = "Permission archives:reprint_own or archives:reprint_all required";
+        return false;
+      }
+    }
+  }
+  if (has_library) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT created_by_id, deleted_at FROM library_files WHERE id = ?1;", -1, &st,
+                           nullptr) != SQLITE_OK) {
+      *err_status = 500;
+      *err_detail = "Failed to validate library file";
+      return false;
+    }
+    sqlite3_bind_int64(st, 1, library_id);
+    bool found = false, deleted = false, has_owner = false;
+    int64_t owner = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      found = true;
+      has_owner = col_has_local(st, 0);
+      owner = sqlite3_column_int64(st, 0);
+      deleted = col_has_local(st, 1);
+    }
+    sqlite3_finalize(st);
+    if (!found || deleted) {
+      *err_status = 404;
+      *err_detail = "Library file not found";
+      return false;
+    }
+    if (auth) {
+      const bool owns = uid > 0 && has_owner && owner == uid;
+      if (!actor->can_library_read_all && !owns) {
+        *err_status = 404;
+        *err_detail = "Library file not found";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool batch_load_for_write_locked(sqlite3 *db, int64_t batch_id, const bam_queue_actor_t *actor, BatchRow *out) {
+  if (!batch_load_row_locked(db, batch_id, out)) return false;
+  if (actor != nullptr && actor->auth_enabled && out->has_created_by &&
+      out->created_by != actor_user_id(actor) && !actor->can_queue_update_all) {
+    return false;
+  }
+  return true;
+}
+
+void batch_add_nullable_str(cJSON *o, const char *key, bool has, const std::string &v) {
+  if (has) cJSON_AddStringToObject(o, key, v.c_str()); else cJSON_AddNullToObject(o, key);
+}
+
+cJSON *batch_build_response_locked(sqlite3 *db, const BatchRow &row) {
+  const BatchProgress progress = batch_progress_locked(db, row.id);
+  const BatchSummary sum = batch_summary(progress);
+  std::string username;
+  bool has_username = false;
+  if (row.has_created_by && row.created_by > 0) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT username FROM users WHERE id = ?1;", -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, row.created_by);
+      if (sqlite3_step(st) == SQLITE_ROW) {
+        username = col_text_local(st, 0);
+        has_username = true;
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "id", static_cast<double>(row.id));
+  cJSON_AddStringToObject(o, "name", row.name.c_str());
+  if (row.has_archive) cJSON_AddNumberToObject(o, "archive_id", static_cast<double>(row.archive_id));
+  else cJSON_AddNullToObject(o, "archive_id");
+  if (row.has_library) cJSON_AddNumberToObject(o, "library_file_id", static_cast<double>(row.library_id));
+  else cJSON_AddNullToObject(o, "library_file_id");
+  cJSON_AddNumberToObject(o, "quantity", static_cast<double>(row.quantity));
+  cJSON_AddStringToObject(o, "status", row.status.c_str());
+  cJSON_AddStringToObject(o, "created_at", to_iso_z(row.created_at).c_str());
+  if (row.completed_at.empty()) cJSON_AddNullToObject(o, "completed_at");
+  else cJSON_AddStringToObject(o, "completed_at", to_iso_z(row.completed_at).c_str());
+  if (row.has_created_by) cJSON_AddNumberToObject(o, "created_by_id", static_cast<double>(row.created_by));
+  else cJSON_AddNullToObject(o, "created_by_id");
+  if (has_username) cJSON_AddStringToObject(o, "created_by_username", username.c_str());
+  else cJSON_AddNullToObject(o, "created_by_username");
+  if (row.has_project) cJSON_AddNumberToObject(o, "project_id", static_cast<double>(row.project_id));
+  else cJSON_AddNullToObject(o, "project_id");
+  if (row.has_due && !row.due_date.empty()) cJSON_AddStringToObject(o, "due_date", to_iso_z(row.due_date).c_str());
+  else cJSON_AddNullToObject(o, "due_date");
+  batch_add_nullable_str(o, "notes", row.has_notes, row.notes);
+  batch_add_nullable_str(o, "external_source", row.has_ext_source, row.ext_source);
+  batch_add_nullable_str(o, "external_ref", row.has_ext_ref, row.ext_ref);
+  cJSON_AddNumberToObject(o, "pending_count", static_cast<double>(sum.pending));
+  cJSON_AddNumberToObject(o, "printing_count", static_cast<double>(sum.printing));
+  cJSON_AddNumberToObject(o, "completed_count", static_cast<double>(sum.completed));
+  cJSON_AddNumberToObject(o, "failed_count", static_cast<double>(sum.failed));
+  cJSON_AddNumberToObject(o, "cancelled_count", static_cast<double>(sum.cancelled));
+  cJSON_AddNumberToObject(o, "skipped_count", static_cast<double>(sum.skipped));
+  cJSON_AddBoolToObject(o, "has_targets", progress.has_targets);
+  cJSON_AddNumberToObject(o, "target_count", static_cast<double>(sum.target));
+  cJSON_AddNumberToObject(o, "remaining_count", static_cast<double>(sum.remaining));
+  cJSON_AddNumberToObject(o, "dispatchable_count", static_cast<double>(sum.dispatchable));
+  if (sum.has_actual) cJSON_AddNumberToObject(o, "actual_cost", sum.actual);
+  else cJSON_AddNullToObject(o, "actual_cost");
+  if (sum.has_est) cJSON_AddNumberToObject(o, "estimated_remaining_cost", sum.est);
+  else cJSON_AddNullToObject(o, "estimated_remaining_cost");
+  if (sum.has_grams) cJSON_AddNumberToObject(o, "filament_used_grams", sum.grams);
+  else cJSON_AddNullToObject(o, "filament_used_grams");
+  cJSON_AddNumberToObject(o, "print_time_seconds", static_cast<double>(sum.time_seconds));
+  cJSON *plates = cJSON_CreateArray();
+  for (const auto &p : progress.plates) {
+    const int64_t dispatched = p.pending + p.printing + p.completed;
+    const int64_t remaining = std::max<int64_t>(0, p.qty_target - dispatched);
+    const bool can_dispatch = remaining > 0 && p.has_source;
+    const bool has_est = p.completed > 0 && p.has_actual;
+    const double est = has_est ? p.actual / static_cast<double>(p.completed) * static_cast<double>(remaining) : 0.0;
+    cJSON *po = cJSON_CreateObject();
+    if (p.has_plate) cJSON_AddNumberToObject(po, "plate_id", static_cast<double>(p.plate_id));
+    else cJSON_AddNullToObject(po, "plate_id");
+    batch_add_nullable_str(po, "plate_name", p.has_name, p.plate_name);
+    cJSON_AddNumberToObject(po, "quantity_target", static_cast<double>(p.qty_target));
+    cJSON_AddNumberToObject(po, "dispatched", static_cast<double>(dispatched));
+    cJSON_AddNumberToObject(po, "remaining", static_cast<double>(remaining));
+    cJSON_AddNumberToObject(po, "pending_count", static_cast<double>(p.pending));
+    cJSON_AddNumberToObject(po, "printing_count", static_cast<double>(p.printing));
+    cJSON_AddNumberToObject(po, "completed_count", static_cast<double>(p.completed));
+    cJSON_AddNumberToObject(po, "failed_count", static_cast<double>(p.failed));
+    cJSON_AddNumberToObject(po, "cancelled_count", static_cast<double>(p.cancelled));
+    cJSON_AddNumberToObject(po, "skipped_count", static_cast<double>(p.skipped));
+    if (p.has_actual) cJSON_AddNumberToObject(po, "actual_cost", p.actual);
+    else cJSON_AddNullToObject(po, "actual_cost");
+    if (has_est) cJSON_AddNumberToObject(po, "estimated_remaining_cost", est);
+    else cJSON_AddNullToObject(po, "estimated_remaining_cost");
+    if (p.has_grams) cJSON_AddNumberToObject(po, "filament_used_grams", p.grams);
+    else cJSON_AddNullToObject(po, "filament_used_grams");
+    cJSON_AddNumberToObject(po, "print_time_seconds", static_cast<double>(p.time_seconds));
+    cJSON_AddBoolToObject(po, "can_dispatch", can_dispatch);
+    cJSON_AddItemToArray(plates, po);
+  }
+  cJSON_AddItemToObject(o, "plates", plates);
+  return o;
+}
+
+
 }  // namespace
 
 extern "C" {
@@ -1252,8 +1805,23 @@ esp_err_t bam_queue_init(const char *data_dir) {
       "created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL);",
       "CREATE INDEX IF NOT EXISTS ix_print_queue_printer_id ON print_queue (printer_id);",
       "CREATE INDEX IF NOT EXISTS ix_print_queue_archive_id ON print_queue (archive_id);",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '11') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 11 THEN '11' ELSE value END;",
+      "CREATE TABLE IF NOT EXISTS print_batches ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL, "
+      "archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL, "
+      "library_file_id INTEGER REFERENCES library_files (id) ON DELETE SET NULL, "
+      "quantity INTEGER DEFAULT 1, status VARCHAR(20) DEFAULT 'active', project_id INTEGER, "
+      "due_date DATETIME, notes TEXT, external_source VARCHAR(32), external_ref VARCHAR(255), "
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, completed_at DATETIME, "
+      "created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL);",
+      "CREATE UNIQUE INDEX IF NOT EXISTS uq_print_batches_external ON print_batches (external_source, external_ref);",
+      "CREATE TABLE IF NOT EXISTS print_batch_plates ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+      "batch_id INTEGER NOT NULL REFERENCES print_batches (id) ON DELETE CASCADE, "
+      "plate_id INTEGER, plate_name VARCHAR(255), quantity_target INTEGER DEFAULT 1 NOT NULL, "
+      "sort_order INTEGER DEFAULT 0 NOT NULL, UNIQUE (batch_id, plate_id));",
+      "CREATE INDEX IF NOT EXISTS ix_print_batch_plates_batch_id ON print_batch_plates (batch_id);",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '21') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 21 THEN '21' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;
@@ -1389,7 +1957,6 @@ cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, 
   if (archive_id != 0) library_file_id = 0;  // archive takes precedence when both are sent
   const bool use_library = library_file_id != 0;
   if (project_present) return status_error(404, "Project not found", status);
-  if (batch_present) return status_error(404, "Batch not found", status);
 
   const bool has_printer = field(body, "printer_id") != nullptr && !cJSON_IsNull(field(body, "printer_id"));
   std::string target_model_raw, target_location, bed_levelling = "auto", flow_cali = "auto", nozzle_offset_cali = "auto",
@@ -1583,6 +2150,97 @@ cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, 
   }
 
   const int64_t created_by = actor_user_id(actor);
+  int64_t use_batch_id = 0;
+  if (batch_present) {
+    sqlite3_stmt *bs = nullptr;
+    bool found = false, has_owner = false;
+    int64_t owner = 0;
+    std::string bstatus;
+    if (sqlite3_prepare_v2(db, "SELECT status, created_by_id FROM print_batches WHERE id = ?1;", -1, &bs, nullptr) !=
+        SQLITE_OK) {
+      return status_error(500, "Failed to create queue item", status);
+    }
+    sqlite3_bind_int64(bs, 1, batch_id);
+    if (sqlite3_step(bs) == SQLITE_ROW) {
+      found = true;
+      bstatus = col_text_local(bs, 0);
+      has_owner = col_has_local(bs, 1);
+      owner = sqlite3_column_int64(bs, 1);
+    }
+    sqlite3_finalize(bs);
+    if (!found) return status_error(404, "Batch not found", status);
+    if (bstatus != "active" && bstatus != "failed") {
+      return status_error(400, "Cannot add items to a non-active batch", status);
+    }
+    if (actor != nullptr && actor->auth_enabled && has_owner && owner != actor_user_id(actor) &&
+        !actor->can_queue_update_all) {
+      return status_error(404, "Batch not found", status);
+    }
+    if (bstatus == "failed") {
+      sqlite3_stmt *bu = nullptr;
+      if (sqlite3_prepare_v2(db, "UPDATE print_batches SET status = 'active' WHERE id = ?1;", -1, &bu, nullptr) ==
+          SQLITE_OK) {
+        sqlite3_bind_int64(bu, 1, batch_id);
+        sqlite3_step(bu);
+        sqlite3_finalize(bu);
+      }
+    }
+    use_batch_id = batch_id;
+  } else if (quantity > 1) {
+    std::string base = "Batch";
+    if (use_library) {
+      sqlite3_stmt *ls = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT filename, file_metadata FROM library_files WHERE id = ?1;", -1, &ls,
+                             nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(ls, 1, library_file_id);
+        if (sqlite3_step(ls) == SQLITE_ROW) {
+          std::string meta = col_text_local(ls, 1);
+          std::string pn = todo_metadata_print_name(meta);
+          if (!pn.empty()) base = pn;
+          else {
+            std::string fn = col_text_local(ls, 0);
+            if (!fn.empty()) base = fn;
+          }
+        }
+        sqlite3_finalize(ls);
+      }
+    } else {
+      sqlite3_stmt *as = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT print_name, filename FROM print_archives WHERE id = ?1;", -1, &as,
+                             nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(as, 1, archive_id);
+        if (sqlite3_step(as) == SQLITE_ROW) {
+          std::string pn = col_text_local(as, 0);
+          std::string fn = col_text_local(as, 1);
+          if (!pn.empty()) base = pn;
+          else if (!fn.empty()) base = fn;
+        }
+        sqlite3_finalize(as);
+      }
+    }
+    auto erase_all = [](std::string &s, const std::string &needle) {
+      if (needle.empty()) return;
+      size_t pos = 0;
+      while ((pos = s.find(needle, pos)) != std::string::npos) s.erase(pos, needle.size());
+    };
+    erase_all(base, ".gcode.3mf");
+    erase_all(base, ".3mf");
+    const std::string bname = base + " \xC3\x97" + std::to_string(quantity);
+    sqlite3_stmt *bi = nullptr;
+    if (sqlite3_prepare_v2(db, "INSERT INTO print_batches (name, archive_id, library_file_id, quantity, status, "
+                               "created_by_id) VALUES (?1, ?2, ?3, ?4, 'active', ?5);", -1, &bi, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to create batch", status);
+    }
+    sqlite3_bind_text(bi, 1, bname.c_str(), -1, SQLITE_TRANSIENT);
+    if (use_library) sqlite3_bind_null(bi, 2); else sqlite3_bind_int64(bi, 2, archive_id);
+    if (use_library) sqlite3_bind_int64(bi, 3, library_file_id); else sqlite3_bind_null(bi, 3);
+    sqlite3_bind_int64(bi, 4, quantity);
+    if (created_by > 0) sqlite3_bind_int64(bi, 5, created_by); else sqlite3_bind_null(bi, 5);
+    const bool b_ok = sqlite3_step(bi) == SQLITE_DONE;
+    sqlite3_finalize(bi);
+    if (!b_ok) return status_error(500, "Failed to create batch", status);
+    use_batch_id = sqlite3_last_insert_rowid(db);
+  }
   int64_t first_id = 0;
   for (int64_t i = 0; i < quantity; i++) {
     const char *sql =
@@ -1590,9 +2248,9 @@ cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, 
         "library_file_id, position, scheduled_time, manual_start, require_previous_success, auto_off_after, "
         "skip_filament_check, ams_mapping, filament_overrides, plate_id, print_time_seconds, gcode_injection, "
         "bed_levelling, flow_cali, vibration_cali, layer_inspect, timelapse, use_ams, nozzle_offset_cali, "
-        "confirm_outcome, clears_plate, preheat_override, preheat_chamber_target_override, label, status, created_by_id) "
-        "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,"
-        "?27,?28,?29,'pending',?30);";
+        "confirm_outcome, clears_plate, preheat_override, preheat_chamber_target_override, label, status, created_by_id, "
+        "batch_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,"
+        "?25,?26,?27,?28,?29,'pending',?30,?31);";
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {
       return status_error(500, "Failed to create queue item", status);
@@ -1627,6 +2285,7 @@ cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, 
     if (has_preheat_chamber) sqlite3_bind_int64(st, 28, preheat_chamber); else sqlite3_bind_null(st, 28);
     bind_opt_text(st, 29, has_label && !label.empty(), label);
     if (created_by > 0) sqlite3_bind_int64(st, 30, created_by); else sqlite3_bind_null(st, 30);
+    if (use_batch_id > 0) sqlite3_bind_int64(st, 31, use_batch_id); else sqlite3_bind_null(st, 31);
     const bool inserted = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     if (!inserted) return status_error(500, "Failed to create queue item", status);
@@ -3201,6 +3860,803 @@ cJSON *bam_queue_todo_json(int64_t owner_user_id, bool auth_enabled, bool can_up
   cJSON_AddItemToObject(root, "groups", group_arr);
   if (status != nullptr) *status = 200;
   return root;
+}
+
+
+cJSON *bam_queue_batches_list_json(const char *status_filter, const char *external_source, const char *external_ref,
+                                   int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  if (owner_user_id < 0) {
+    if (status != nullptr) *status = 200;
+    return arr;
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) {
+    cJSON_Delete(arr);
+    return status_error(503, kStorageNotReadyDetail, status);
+  }
+  std::string sql =
+      "SELECT b.id FROM print_batches b WHERE "
+      "(EXISTS (SELECT 1 FROM print_queue q WHERE q.batch_id = b.id) OR "
+      "EXISTS (SELECT 1 FROM print_batch_plates p WHERE p.batch_id = b.id))";
+  std::vector<std::string> binds;
+  if (status_filter != nullptr && status_filter[0] != '\0') {
+    sql += " AND b.status = ?";
+    binds.emplace_back(status_filter);
+  }
+  if (external_source != nullptr) {
+    sql += " AND b.external_source = ?";
+    binds.emplace_back(external_source);
+  }
+  if (external_ref != nullptr) {
+    sql += " AND b.external_ref = ?";
+    binds.emplace_back(external_ref);
+  }
+  if (owner_user_id > 0) sql += " AND b.created_by_id = " + std::to_string(owner_user_id);
+  sql += " ORDER BY b.created_at DESC, b.id DESC;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    for (size_t i = 0; i < binds.size(); i++) {
+      sqlite3_bind_text(st, static_cast<int>(i + 1), binds[i].c_str(), -1, SQLITE_TRANSIENT);
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const int64_t id = sqlite3_column_int64(st, 0);
+      BatchRow row;
+      if (batch_load_row_locked(db, id, &row)) {
+        cJSON *resp = batch_build_response_locked(db, row);
+        if (resp != nullptr) cJSON_AddItemToArray(arr, resp);
+      }
+    }
+    sqlite3_finalize(st);
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
+}
+
+cJSON *bam_queue_batch_get_json(int64_t batch_id, int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  BatchRow row;
+  if (!batch_load_row_locked(db, batch_id, &row)) return status_error(404, "Batch not found", status);
+  if (owner_user_id < 0 || (owner_user_id > 0 && (!row.has_created_by || row.created_by != owner_user_id))) {
+    return status_error(404, "Batch not found", status);
+  }
+  cJSON *resp = batch_build_response_locked(db, row);
+  if (resp != nullptr && status != nullptr) *status = 200;
+  return resp;
+}
+
+cJSON *bam_queue_batch_create_json(const cJSON *body, const bam_queue_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *name_j = field(body, "name");
+  if (name_j == nullptr || !cJSON_IsString(name_j) || name_j->valuestring == nullptr) {
+    return status_error(422, "Invalid request", status);
+  }
+  std::string name = trim_copy_local(name_j->valuestring);
+  if (name.empty()) return status_error(400, "Batch name is required", status);
+  if (name.size() > 255) name.resize(255);
+  int64_t archive_id = 0, library_id = 0, project_id = 0;
+  bool archive_present = false, library_present = false, project_present = false;
+  bool ok = read_int_field(body, "archive_id", &archive_id, &archive_present);
+  ok = ok && read_int_field(body, "library_file_id", &library_id, &library_present);
+  ok = ok && read_int_field(body, "project_id", &project_id, &project_present);
+  if (!ok) return status_error(422, "Invalid request", status);
+  const bool has_archive = archive_present && archive_id != 0;
+  const bool has_library = library_present && library_id != 0;
+  std::vector<int64_t> item_ids;
+  const cJSON *items_j = field(body, "item_ids");
+  if (items_j != nullptr && !cJSON_IsNull(items_j)) {
+    if (!cJSON_IsArray(items_j)) return status_error(422, "Invalid request", status);
+    const cJSON *it = nullptr;
+    cJSON_ArrayForEach(it, items_j) {
+      if (!is_int_json(it)) return status_error(422, "Invalid request", status);
+      item_ids.push_back(static_cast<int64_t>(it->valuedouble));
+    }
+  }
+  std::vector<BatchTarget> targets;
+  const cJSON *plates_j = field(body, "plates");
+  const bool plates_present = plates_j != nullptr && !cJSON_IsNull(plates_j);
+  if (plates_present) {
+    int err_st = 422;
+    std::string err;
+    if (!batch_parse_plates(plates_j, &targets, &err_st, &err)) {
+      return status_error(err_st, err.c_str(), status);
+    }
+  }
+  bool has_notes = false;
+  std::string notes;
+  const cJSON *notes_j = field(body, "notes");
+  if (notes_j != nullptr && !cJSON_IsNull(notes_j)) {
+    if (!cJSON_IsString(notes_j) || notes_j->valuestring == nullptr) {
+      return status_error(422, "Invalid request", status);
+    }
+    has_notes = true;
+    notes = notes_j->valuestring;
+  }
+  bool has_due = false;
+  std::string due_date;
+  const cJSON *due_j = field(body, "due_date");
+  if (due_j != nullptr && !cJSON_IsNull(due_j)) {
+    if (!cJSON_IsString(due_j) || due_j->valuestring == nullptr ||
+        !parse_scheduled_time(due_j->valuestring, &due_date)) {
+      return status_error(422, "Invalid request", status);
+    }
+    has_due = true;
+  }
+  bool has_ext_source = false, has_ext_ref = false;
+  std::string ext_source, ext_ref;
+  const cJSON *es_j = field(body, "external_source");
+  if (es_j != nullptr && !cJSON_IsNull(es_j)) {
+    if (!cJSON_IsString(es_j) || es_j->valuestring == nullptr) {
+      return status_error(422, "Invalid request", status);
+    }
+    ext_source = es_j->valuestring;
+    if (ext_source.empty() || ext_source.size() > 32) return status_error(422, "Invalid request", status);
+    for (char c : ext_source) {
+      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+        return status_error(422, "Invalid request", status);
+      }
+    }
+    has_ext_source = true;
+  }
+  const cJSON *er_j = field(body, "external_ref");
+  if (er_j != nullptr && !cJSON_IsNull(er_j)) {
+    if (!cJSON_IsString(er_j) || er_j->valuestring == nullptr) {
+      return status_error(422, "Invalid request", status);
+    }
+    ext_ref = er_j->valuestring;
+    if (ext_ref.empty() || ext_ref.size() > 255) return status_error(422, "Invalid request", status);
+    has_ext_ref = true;
+  }
+  if (has_ext_source != has_ext_ref) return status_error(422, "Invalid request", status);
+  if (project_present) return status_error(404, "Project not found", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  int src_status = 500;
+  std::string src_detail;
+  if (!batch_validate_source_locked(db, has_archive, archive_id, has_library, library_id, actor, &src_status,
+                                    &src_detail)) {
+    return status_error(src_status, src_detail.c_str(), status);
+  }
+  if (has_ext_source) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT id FROM print_batches WHERE external_source = ?1 AND external_ref = ?2 LIMIT 1;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, ext_source.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, 2, ext_ref.c_str(), -1, SQLITE_TRANSIENT);
+      const bool exists = sqlite3_step(st) == SQLITE_ROW;
+      sqlite3_finalize(st);
+      if (exists) {
+        return status_error(409, "A batch for this external_source and external_ref already exists", status);
+      }
+    }
+  }
+  uint64_t quantity = item_ids.empty() ? 1 : item_ids.size();
+  const int64_t created_by = actor_user_id(actor);
+  if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to create batch", status);
+  }
+  auto fail = [&](const char *detail) -> cJSON * {
+    sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return status_error(500, detail, status);
+  };
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "INSERT INTO print_batches (name, archive_id, library_file_id, quantity, status, project_id, "
+                         "due_date, notes, external_source, external_ref, created_by_id) "
+                         "VALUES (?1, ?2, ?3, ?4, 'active', NULL, ?5, ?6, ?7, ?8, ?9);",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return fail("Failed to create batch");
+  }
+  sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+  if (has_archive) sqlite3_bind_int64(st, 2, archive_id); else sqlite3_bind_null(st, 2);
+  if (has_library) sqlite3_bind_int64(st, 3, library_id); else sqlite3_bind_null(st, 3);
+  sqlite3_bind_int64(st, 4, static_cast<int64_t>(quantity));
+  if (has_due) sqlite3_bind_text(st, 5, due_date.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 5);
+  if (has_notes) sqlite3_bind_text(st, 6, notes.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 6);
+  if (has_ext_source) sqlite3_bind_text(st, 7, ext_source.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 7);
+  if (has_ext_ref) sqlite3_bind_text(st, 8, ext_ref.c_str(), -1, SQLITE_TRANSIENT); else sqlite3_bind_null(st, 8);
+  if (created_by > 0) sqlite3_bind_int64(st, 9, created_by); else sqlite3_bind_null(st, 9);
+  const bool ins_ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ins_ok) return fail("Failed to create batch");
+  const int64_t batch_id = sqlite3_last_insert_rowid(db);
+  if (plates_present) {
+    int64_t sum_qty = 0;
+    for (const auto &target : targets) {
+      sqlite3_stmt *ps = nullptr;
+      if (sqlite3_prepare_v2(db,
+                             "INSERT INTO print_batch_plates (batch_id, plate_id, plate_name, quantity_target, "
+                             "sort_order) VALUES (?1, ?2, ?3, ?4, ?5);",
+                             -1, &ps, nullptr) != SQLITE_OK) {
+        return fail("Failed to create batch");
+      }
+      sqlite3_bind_int64(ps, 1, batch_id);
+      if (target.has_plate) sqlite3_bind_int64(ps, 2, target.plate_id); else sqlite3_bind_null(ps, 2);
+      if (target.has_name) sqlite3_bind_text(ps, 3, target.plate_name.c_str(), -1, SQLITE_TRANSIENT);
+      else sqlite3_bind_null(ps, 3);
+      sqlite3_bind_int64(ps, 4, target.qty);
+      sqlite3_bind_int64(ps, 5, target.sort_order);
+      const bool p_ok = sqlite3_step(ps) == SQLITE_DONE;
+      sqlite3_finalize(ps);
+      if (!p_ok) return fail("Failed to create batch");
+      sum_qty += target.qty;
+    }
+    quantity = static_cast<uint64_t>(std::max<int64_t>(1, sum_qty));
+    sqlite3_stmt *us = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_batches SET quantity = ?1 WHERE id = ?2;", -1, &us, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(us, 1, static_cast<int64_t>(quantity));
+      sqlite3_bind_int64(us, 2, batch_id);
+      sqlite3_step(us);
+      sqlite3_finalize(us);
+    }
+  }
+  if (!item_ids.empty()) {
+    int64_t assigned = 0;
+    std::set<int64_t> seen_ids;
+    const bool auth = actor != nullptr && actor->auth_enabled;
+    const bool can_all = actor != nullptr && actor->can_queue_update_all;
+    const int64_t uid = actor_user_id(actor);
+    for (int64_t item_id : item_ids) {
+      if (!seen_ids.insert(item_id).second) continue;
+      sqlite3_stmt *qs = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT status, batch_id, created_by_id FROM print_queue WHERE id = ?1;", -1, &qs,
+                             nullptr) != SQLITE_OK) {
+        return fail("Failed to create batch");
+      }
+      sqlite3_bind_int64(qs, 1, item_id);
+      bool eligible = false;
+      if (sqlite3_step(qs) == SQLITE_ROW) {
+        const std::string stt = col_text_local(qs, 0);
+        const bool has_batch = col_has_local(qs, 1);
+        const bool has_creator = col_has_local(qs, 2);
+        const int64_t creator = sqlite3_column_int64(qs, 2);
+        eligible = stt == "pending" && !has_batch;
+        if (eligible && auth && !can_all && (!has_creator || creator != uid)) eligible = false;
+      }
+      sqlite3_finalize(qs);
+      if (!eligible) continue;
+      sqlite3_stmt *up = nullptr;
+      if (sqlite3_prepare_v2(db, "UPDATE print_queue SET batch_id = ?1 WHERE id = ?2;", -1, &up, nullptr) !=
+          SQLITE_OK) {
+        return fail("Failed to create batch");
+      }
+      sqlite3_bind_int64(up, 1, batch_id);
+      sqlite3_bind_int64(up, 2, item_id);
+      const bool up_ok = sqlite3_step(up) == SQLITE_DONE;
+      sqlite3_finalize(up);
+      if (!up_ok) return fail("Failed to create batch");
+      assigned++;
+    }
+    sqlite3_stmt *us = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_batches SET quantity = ?1 WHERE id = ?2;", -1, &us, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(us, 1, std::max<int64_t>(1, assigned));
+      sqlite3_bind_int64(us, 2, batch_id);
+      sqlite3_step(us);
+      sqlite3_finalize(us);
+    }
+  }
+  if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return status_error(500, "Failed to create batch", status);
+  }
+  BatchRow row;
+  if (!batch_load_row_locked(db, batch_id, &row)) return status_error(500, "Failed to create batch", status);
+  cJSON *resp = batch_build_response_locked(db, row);
+  if (resp != nullptr && status != nullptr) *status = 200;
+  return resp;
+}
+
+cJSON *bam_queue_batch_update_json(int64_t batch_id, const cJSON *body, const bam_queue_actor_t *actor,
+                                   int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  BatchRow row;
+  if (!batch_load_for_write_locked(db, batch_id, actor, &row)) return status_error(404, "Batch not found", status);
+  bool has_name = false, has_status = false, has_proj = false, proj_null = false, has_due = false, due_null = false;
+  bool has_notes = false, notes_null = false, plates_present = false;
+  std::string name, new_status, due, notes;
+  int64_t project_id = 0;
+  const cJSON *j = nullptr;
+  j = field(body, "name");
+  if (j != nullptr && !cJSON_IsNull(j)) {
+    if (!cJSON_IsString(j) || j->valuestring == nullptr) return status_error(422, "Invalid request", status);
+    name = trim_copy_local(j->valuestring);
+    if (name.empty()) return status_error(400, "Batch name is required", status);
+    if (name.size() > 255) name.resize(255);
+    has_name = true;
+  }
+  j = field(body, "status");
+  if (j != nullptr && !cJSON_IsNull(j)) {
+    if (!cJSON_IsString(j) || j->valuestring == nullptr) return status_error(422, "Invalid request", status);
+    new_status = j->valuestring;
+    if (new_status != "active" && new_status != "cancelled") {
+      return status_error(422, "Invalid request", status);
+    }
+    has_status = true;
+  }
+  j = field(body, "project_id");
+  if (j != nullptr) {
+    if (cJSON_IsNull(j)) {
+      has_proj = true;
+      proj_null = true;
+    } else {
+      if (!is_int_json(j)) return status_error(422, "Invalid request", status);
+      project_id = static_cast<int64_t>(j->valuedouble);
+      return status_error(404, "Project not found", status);
+    }
+  }
+  j = field(body, "due_date");
+  if (j != nullptr) {
+    if (cJSON_IsNull(j)) {
+      has_due = true;
+      due_null = true;
+    } else {
+      if (!cJSON_IsString(j) || j->valuestring == nullptr || !parse_scheduled_time(j->valuestring, &due)) {
+        return status_error(422, "Invalid request", status);
+      }
+      has_due = true;
+    }
+  }
+  j = field(body, "notes");
+  if (j != nullptr) {
+    if (cJSON_IsNull(j)) {
+      has_notes = true;
+      notes_null = true;
+    } else {
+      if (!cJSON_IsString(j) || j->valuestring == nullptr) return status_error(422, "Invalid request", status);
+      has_notes = true;
+      notes = j->valuestring;
+    }
+  }
+  std::vector<BatchTarget> targets;
+  j = field(body, "plates");
+  if (j != nullptr && !cJSON_IsNull(j)) {
+    int err_st = 422;
+    std::string err;
+    if (!batch_parse_plates(j, &targets, &err_st, &err)) return status_error(err_st, err.c_str(), status);
+    plates_present = true;
+  }
+  if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to update batch", status);
+  }
+  auto rollback = [&]() { sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr); };
+  auto run_one = [&](const char *sql, const std::string *text, int64_t num, bool null_num) -> bool {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    if (text != nullptr) sqlite3_bind_text(st, 1, text->c_str(), -1, SQLITE_TRANSIENT);
+    else if (null_num) sqlite3_bind_null(st, 1);
+    else sqlite3_bind_int64(st, 1, num);
+    sqlite3_bind_int64(st, 2, batch_id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+  };
+  if (has_name && !run_one("UPDATE print_batches SET name = ?1 WHERE id = ?2;", &name, 0, false)) {
+    rollback();
+    return status_error(500, "Failed to update batch", status);
+  }
+  if (has_status && !run_one("UPDATE print_batches SET status = ?1 WHERE id = ?2;", &new_status, 0, false)) {
+    rollback();
+    return status_error(500, "Failed to update batch", status);
+  }
+  if (has_proj && !run_one(proj_null ? "UPDATE print_batches SET project_id = NULL WHERE id = ?2;"
+                                     : "UPDATE print_batches SET project_id = ?1 WHERE id = ?2;",
+                           nullptr, project_id, true)) {
+    rollback();
+    return status_error(500, "Failed to update batch", status);
+  }
+  if (has_due && !run_one(due_null ? "UPDATE print_batches SET due_date = NULL WHERE id = ?2;"
+                                   : "UPDATE print_batches SET due_date = ?1 WHERE id = ?2;",
+                          due_null ? nullptr : &due, 0, true)) {
+    rollback();
+    return status_error(500, "Failed to update batch", status);
+  }
+  if (has_notes && !run_one(notes_null ? "UPDATE print_batches SET notes = NULL WHERE id = ?2;"
+                                       : "UPDATE print_batches SET notes = ?1 WHERE id = ?2;",
+                            notes_null ? nullptr : &notes, 0, true)) {
+    rollback();
+    return status_error(500, "Failed to update batch", status);
+  }
+  if (plates_present) {
+    struct Existing { bool has_plate = false; int64_t plate_id = 0; bool has_name = false; std::string plate_name; bool used = false; };
+    std::vector<Existing> existing;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT plate_id, plate_name FROM print_batch_plates WHERE batch_id = ?1;", -1, &st,
+                           nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, batch_id);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        Existing e;
+        e.has_plate = col_has_local(st, 0);
+        e.plate_id = sqlite3_column_int64(st, 0);
+        e.has_name = col_has_local(st, 1);
+        e.plate_name = e.has_name ? col_text_local(st, 1) : "";
+        existing.push_back(std::move(e));
+      }
+      sqlite3_finalize(st);
+    }
+    int64_t sum_qty = 0;
+    for (const auto &target : targets) {
+      sum_qty += target.qty;
+      int found = -1;
+      for (size_t i = 0; i < existing.size(); i++) {
+        if (!existing[i].used && existing[i].has_plate == target.has_plate &&
+            (!target.has_plate || existing[i].plate_id == target.plate_id)) {
+          found = static_cast<int>(i);
+          break;
+        }
+      }
+      if (found >= 0) {
+        Existing &e = existing[static_cast<size_t>(found)];
+        e.used = true;
+        const bool new_has_name = target.has_name || e.has_name;
+        const std::string new_name = target.has_name ? target.plate_name : e.plate_name;
+        sqlite3_stmt *up = nullptr;
+        if (sqlite3_prepare_v2(db,
+                               "UPDATE print_batch_plates SET plate_name = ?1, quantity_target = ?2, sort_order = ?3 "
+                               "WHERE batch_id = ?4 AND plate_id IS ?5;",
+                               -1, &up, nullptr) != SQLITE_OK) {
+          rollback();
+          return status_error(500, "Failed to update batch", status);
+        }
+        if (new_has_name) sqlite3_bind_text(up, 1, new_name.c_str(), -1, SQLITE_TRANSIENT);
+        else sqlite3_bind_null(up, 1);
+        sqlite3_bind_int64(up, 2, target.qty);
+        sqlite3_bind_int64(up, 3, target.sort_order);
+        sqlite3_bind_int64(up, 4, batch_id);
+        if (target.has_plate) sqlite3_bind_int64(up, 5, target.plate_id); else sqlite3_bind_null(up, 5);
+        const bool ok = sqlite3_step(up) == SQLITE_DONE;
+        sqlite3_finalize(up);
+        if (!ok) {
+          rollback();
+          return status_error(500, "Failed to update batch", status);
+        }
+      } else {
+        sqlite3_stmt *in = nullptr;
+        if (sqlite3_prepare_v2(db,
+                               "INSERT INTO print_batch_plates (batch_id, plate_id, plate_name, quantity_target, "
+                               "sort_order) VALUES (?1, ?2, ?3, ?4, ?5);",
+                               -1, &in, nullptr) != SQLITE_OK) {
+          rollback();
+          return status_error(500, "Failed to update batch", status);
+        }
+        sqlite3_bind_int64(in, 1, batch_id);
+        if (target.has_plate) sqlite3_bind_int64(in, 2, target.plate_id); else sqlite3_bind_null(in, 2);
+        if (target.has_name) sqlite3_bind_text(in, 3, target.plate_name.c_str(), -1, SQLITE_TRANSIENT);
+        else sqlite3_bind_null(in, 3);
+        sqlite3_bind_int64(in, 4, target.qty);
+        sqlite3_bind_int64(in, 5, target.sort_order);
+        const bool ok = sqlite3_step(in) == SQLITE_DONE;
+        sqlite3_finalize(in);
+        if (!ok) {
+          rollback();
+          return status_error(500, "Failed to update batch", status);
+        }
+      }
+    }
+    for (const auto &e : existing) {
+      if (e.used) continue;
+      sqlite3_stmt *del = nullptr;
+      if (sqlite3_prepare_v2(db, "DELETE FROM print_batch_plates WHERE batch_id = ?1 AND plate_id IS ?2;", -1, &del,
+                             nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(del, 1, batch_id);
+        if (e.has_plate) sqlite3_bind_int64(del, 2, e.plate_id); else sqlite3_bind_null(del, 2);
+        sqlite3_step(del);
+        sqlite3_finalize(del);
+      }
+    }
+    sqlite3_stmt *us = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_batches SET quantity = ?1 WHERE id = ?2;", -1, &us, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(us, 1, std::max<int64_t>(1, sum_qty));
+      sqlite3_bind_int64(us, 2, batch_id);
+      sqlite3_step(us);
+      sqlite3_finalize(us);
+    }
+  }
+  batch_refresh_status_locked(db, batch_id);
+  if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    rollback();
+    return status_error(500, "Failed to update batch", status);
+  }
+  BatchRow updated;
+  if (!batch_load_row_locked(db, batch_id, &updated)) return status_error(500, "Failed to update batch", status);
+  cJSON *resp = batch_build_response_locked(db, updated);
+  if (resp != nullptr && status != nullptr) *status = 200;
+  return resp;
+}
+
+cJSON *bam_queue_batch_delete_json(int64_t batch_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  BatchRow row;
+  if (!batch_load_row_locked(db, batch_id, &row)) return status_error(404, "Batch not found", status);
+  sqlite3_stmt *st = nullptr;
+  int cancelled = 0;
+  if (sqlite3_prepare_v2(db,
+                         "UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP "
+                         "WHERE batch_id = ?1 AND status = 'pending';",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to cancel batch", status);
+  }
+  sqlite3_bind_int64(st, 1, batch_id);
+  if (sqlite3_step(st) == SQLITE_DONE) cancelled = sqlite3_changes(db);
+  sqlite3_finalize(st);
+  if (sqlite3_prepare_v2(db, "UPDATE print_batches SET status = 'cancelled' WHERE id = ?1;", -1, &st, nullptr) ==
+      SQLITE_OK) {
+    sqlite3_bind_int64(st, 1, batch_id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  const std::string msg = "Batch cancelled, " + std::to_string(cancelled) + " pending items cancelled";
+  cJSON_AddStringToObject(o, "message", msg.c_str());
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_queue_batch_ungroup_json(int64_t batch_id, const bam_queue_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  BatchRow row;
+  if (!batch_load_row_locked(db, batch_id, &row)) return status_error(404, "Batch not found", status);
+  const bool auth = actor != nullptr && actor->auth_enabled;
+  const bool can_all = !auth || actor->can_queue_update_all;
+  const int64_t uid = actor_user_id(actor);
+  if (!can_all && (!row.has_created_by || row.created_by != uid)) {
+    return status_error(404, "Batch not found", status);
+  }
+  std::vector<std::pair<int64_t, bool>> items;
+  std::vector<int64_t> owners;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT id, created_by_id FROM print_queue WHERE batch_id = ?1;", -1, &st, nullptr) ==
+        SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, batch_id);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        items.emplace_back(sqlite3_column_int64(st, 0), col_has_local(st, 1));
+        owners.push_back(col_has_local(st, 1) ? sqlite3_column_int64(st, 1) : 0);
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  int ungrouped = 0;
+  int remaining = 0;
+  for (size_t i = 0; i < items.size(); i++) {
+    if (!can_all && (!items[i].second || owners[i] != uid)) {
+      remaining++;
+      continue;
+    }
+    sqlite3_stmt *up = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE print_queue SET batch_id = NULL WHERE id = ?1;", -1, &up, nullptr) ==
+        SQLITE_OK) {
+      sqlite3_bind_int64(up, 1, items[i].first);
+      sqlite3_step(up);
+      sqlite3_finalize(up);
+    }
+    ungrouped++;
+  }
+  if (remaining == 0) {
+    for (const char *sql : {"DELETE FROM print_batch_plates WHERE batch_id = ?1;",
+                            "DELETE FROM print_batches WHERE id = ?1;"}) {
+      sqlite3_stmt *del = nullptr;
+      if (sqlite3_prepare_v2(db, sql, -1, &del, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(del, 1, batch_id);
+        sqlite3_step(del);
+        sqlite3_finalize(del);
+      }
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "ungrouped_count", ungrouped);
+  const std::string msg = "Ungrouped " + std::to_string(ungrouped) + " item(s)";
+  cJSON_AddStringToObject(o, "message", msg.c_str());
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_queue_batch_dispatch_json(int64_t batch_id, const cJSON *body, const bam_queue_actor_t *actor,
+                                     int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  int64_t plate_filter = 0;
+  bool plate_filter_present = false;
+  bool only_plate = false;
+  int64_t limit = 0;
+  bool limit_present = false;
+  if (!read_int_field(body, "plate_id", &plate_filter, &plate_filter_present)) {
+    return status_error(422, "Invalid request", status);
+  }
+  if (!read_bool_field(body, "only_plate", &only_plate, nullptr, nullptr)) {
+    return status_error(422, "Invalid request", status);
+  }
+  if (!read_int_field(body, "limit", &limit, &limit_present)) {
+    return status_error(422, "Invalid request", status);
+  }
+  if (limit_present && (limit < 1 || limit > 999)) return status_error(422, "Invalid request", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  BatchRow row;
+  if (!batch_load_for_write_locked(db, batch_id, actor, &row)) return status_error(404, "Batch not found", status);
+  if (row.status == "cancelled") return status_error(400, "Cannot dispatch a cancelled batch", status);
+  {
+    std::vector<int64_t> archive_ids;
+    std::vector<int64_t> library_ids;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT DISTINCT archive_id FROM print_queue WHERE batch_id = ?1 AND archive_id IS NOT NULL;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, batch_id);
+      while (sqlite3_step(st) == SQLITE_ROW) archive_ids.push_back(sqlite3_column_int64(st, 0));
+      sqlite3_finalize(st);
+    }
+    if (sqlite3_prepare_v2(db, "SELECT DISTINCT library_file_id FROM print_queue WHERE batch_id = ?1 AND library_file_id IS NOT NULL;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, batch_id);
+      while (sqlite3_step(st) == SQLITE_ROW) library_ids.push_back(sqlite3_column_int64(st, 0));
+      sqlite3_finalize(st);
+    }
+    for (int64_t archive_id : archive_ids) {
+      bool exists_active = false;
+      sqlite3_stmt *as = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT deleted_at FROM print_archives WHERE id = ?1;", -1, &as, nullptr) ==
+          SQLITE_OK) {
+        sqlite3_bind_int64(as, 1, archive_id);
+        if (sqlite3_step(as) == SQLITE_ROW) exists_active = !col_has_local(as, 0);
+        sqlite3_finalize(as);
+      }
+      if (!exists_active) continue;
+      int err_st = 500;
+      std::string err_detail;
+      if (!batch_validate_source_locked(db, true, archive_id, false, 0, actor, &err_st, &err_detail)) {
+        return status_error(err_st, err_detail.c_str(), status);
+      }
+    }
+    for (int64_t library_id : library_ids) {
+      int err_st = 500;
+      std::string err_detail;
+      if (!batch_validate_source_locked(db, false, 0, true, library_id, actor, &err_st, &err_detail)) {
+        return status_error(err_st, err_detail.c_str(), status);
+      }
+    }
+  }
+  const BatchProgress progress = batch_progress_locked(db, batch_id);
+  if (progress.has_targets) {
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to dispatch batch", status);
+    }
+    std::vector<BatchPlateState> stranded;
+    int created = 0;
+    const bool review = review_required_for(actor);
+    const int64_t dispatcher_uid = actor_user_id(actor);
+    for (const auto &plate : progress.plates) {
+      const int64_t dispatched = plate.pending + plate.printing + plate.completed;
+      const int64_t remaining = std::max<int64_t>(0, plate.qty_target - dispatched);
+      if (remaining <= 0) continue;
+      if (only_plate) {
+        if (plate.has_plate != plate_filter_present ||
+            (plate.has_plate && plate.plate_id != plate_filter)) {
+          continue;
+        }
+      }
+      if (limit_present && created >= limit) break;
+      int64_t source_id = 0;
+      bool has_source_id = false;
+      {
+        sqlite3_stmt *st = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT id FROM print_queue WHERE batch_id = ?1 AND plate_id IS ?2 "
+                                   "ORDER BY id DESC LIMIT 1;",
+                               -1, &st, nullptr) == SQLITE_OK) {
+          sqlite3_bind_int64(st, 1, batch_id);
+          if (plate.has_plate) sqlite3_bind_int64(st, 2, plate.plate_id); else sqlite3_bind_null(st, 2);
+          if (sqlite3_step(st) == SQLITE_ROW) {
+            source_id = sqlite3_column_int64(st, 0);
+            has_source_id = true;
+          }
+          sqlite3_finalize(st);
+        }
+      }
+      if (!has_source_id) {
+        stranded.push_back(plate);
+        continue;
+      }
+      int64_t wanted = remaining;
+      if (limit_present) wanted = std::min(wanted, limit - created);
+      int64_t max_pos = 0;
+      {
+        sqlite3_stmt *st = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(position), 0) FROM print_queue WHERE status = 'pending';", -1,
+                               &st, nullptr) == SQLITE_OK) {
+          if (sqlite3_step(st) == SQLITE_ROW) max_pos = sqlite3_column_int64(st, 0);
+          sqlite3_finalize(st);
+        }
+      }
+      int64_t position = max_pos + 1;
+      for (int64_t k = 0; k < wanted; k++) {
+        sqlite3_stmt *ins = nullptr;
+        const char *sql =
+            "INSERT INTO print_queue (printer_id, target_model, target_location, required_filament_types, archive_id, "
+            "library_file_id, cost_center_id, estimated_cost, project_id, batch_id, position, manual_start, "
+            "require_previous_success, auto_off_after, skip_filament_check, ams_mapping, slicer_ams_mapping, "
+            "filament_overrides, plate_id, print_time_seconds, gcode_injection, bed_levelling, flow_cali, "
+            "vibration_cali, layer_inspect, timelapse, use_ams, nozzle_offset_cali, confirm_outcome, clears_plate, "
+            "preheat_override, preheat_chamber_target_override, label, status, created_by_id) "
+            "SELECT CASE WHEN printer_id IS NOT NULL AND target_model IS NOT NULL THEN NULL ELSE printer_id END, "
+            "target_model, target_location, required_filament_types, archive_id, library_file_id, cost_center_id, "
+            "estimated_cost, project_id, ?1, ?2, CASE WHEN ?3 = 1 THEN 1 ELSE manual_start END, "
+            "require_previous_success, auto_off_after, "
+            "CASE WHEN printer_id IS NOT NULL AND target_model IS NOT NULL THEN 0 ELSE skip_filament_check END, "
+            "CASE WHEN printer_id IS NOT NULL AND target_model IS NOT NULL THEN NULL ELSE ams_mapping END, "
+            "slicer_ams_mapping, filament_overrides, plate_id, print_time_seconds, gcode_injection, bed_levelling, "
+            "flow_cali, vibration_cali, layer_inspect, timelapse, use_ams, nozzle_offset_cali, confirm_outcome, "
+            "clears_plate, preheat_override, preheat_chamber_target_override, label, 'pending', "
+            "COALESCE(?4, created_by_id) FROM print_queue WHERE id = ?5;";
+        if (sqlite3_prepare_v2(db, sql, -1, &ins, nullptr) != SQLITE_OK) {
+          sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+          return status_error(500, "Failed to dispatch batch", status);
+        }
+        sqlite3_bind_int64(ins, 1, batch_id);
+        sqlite3_bind_int64(ins, 2, position);
+        sqlite3_bind_int(ins, 3, review ? 1 : 0);
+        if (dispatcher_uid > 0) sqlite3_bind_int64(ins, 4, dispatcher_uid); else sqlite3_bind_null(ins, 4);
+        sqlite3_bind_int64(ins, 5, source_id);
+        const bool ok = sqlite3_step(ins) == SQLITE_DONE;
+        sqlite3_finalize(ins);
+        if (!ok) {
+          sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+          return status_error(500, "Failed to dispatch batch", status);
+        }
+        created++;
+        position++;
+      }
+    }
+    if (created == 0 && !stranded.empty()) {
+      std::string names;
+      for (size_t i = 0; i < stranded.size(); i++) {
+        if (i > 0) names += ", ";
+        const auto &p = stranded[i];
+        if (p.has_name && !p.plate_name.empty()) names += p.plate_name;
+        else names += "Plate " + std::to_string(p.has_plate ? p.plate_id : 1);
+      }
+      const std::string verb = stranded.size() > 1 ? "have" : "has";
+      const std::string detail = names + " " + verb + " no queued or finished run to copy settings from. "
+                                 "Queue the plate once from the file, then dispatch the rest from here.";
+      sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+      return status_error(400, detail.c_str(), status);
+    }
+    if (created > 0) batch_refresh_status_locked(db, batch_id);
+    if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+      sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+      return status_error(500, "Failed to dispatch batch", status);
+    }
+  }
+  BatchRow updated;
+  if (!batch_load_row_locked(db, batch_id, &updated)) return status_error(500, "Failed to dispatch batch", status);
+  cJSON *resp = batch_build_response_locked(db, updated);
+  if (resp != nullptr && status != nullptr) *status = 200;
+  return resp;
 }
 
 }  // extern "C"

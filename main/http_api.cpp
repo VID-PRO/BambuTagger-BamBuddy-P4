@@ -4009,6 +4009,124 @@ bool queue_permission_allowed(httpd_req_t *req, const char *perm) {
                             detail, sizeof(detail));
 }
 
+esp_err_t queue_batches_list_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  if (!(segs.size() == 1 && segs[0] == "batches")) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:read_all", "queue:read_own", &access, &send_err)) return send_err;
+  std::string status, ext_source, ext_ref, v;
+  query_value(req, "status", status);
+  const bool has_es = query_value(req, "external_source", v);
+  if (has_es) ext_source = url_decode_path(v);
+  const bool has_er = query_value(req, "external_ref", v);
+  if (has_er) ext_ref = url_decode_path(v);
+  const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+  int status_code = 500;
+  cJSON *resp = bam_queue_batches_list_json(status.c_str(), has_es ? ext_source.c_str() : nullptr,
+                                            has_er ? ext_ref.c_str() : nullptr, owner, &status_code);
+  return send_api_result(req, resp, status_code, false);
+}
+
+esp_err_t queue_batch_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  int64_t batch_id = 0;
+  if (!(segs.size() == 2 && segs[0] == "batches" && parse_positive_id(segs[1], &batch_id))) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "queue:read_all", "queue:read_own", &access, &send_err)) return send_err;
+  const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+  int status = 500;
+  cJSON *resp = bam_queue_batch_get_json(batch_id, owner, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_batch_create_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  if (!(segs.size() == 1 && segs[0] == "batches")) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"queue:create"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_queue_actor_t actor = {};
+  queue_actor_from(get_header(req, "Authorization"), get_header(req, "X-API-Key"), caller, &actor);
+  int status = 500;
+  cJSON *resp = bam_queue_batch_create_json(doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_batch_update_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  int64_t batch_id = 0;
+  if (!(segs.size() == 2 && segs[0] == "batches" && parse_positive_id(segs[1], &batch_id))) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"queue:update_own"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_queue_actor_t actor = {};
+  queue_actor_from(get_header(req, "Authorization"), get_header(req, "X-API-Key"), caller, &actor);
+  int status = 500;
+  cJSON *resp = bam_queue_batch_update_json(batch_id, doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_batch_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  int64_t batch_id = 0;
+  if (!(segs.size() == 2 && segs[0] == "batches" && parse_positive_id(segs[1], &batch_id))) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  static const char *const perms[] = {"queue:delete_all"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_queue_batch_delete_json(batch_id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_batch_action_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  if (!(segs.size() == 3 && segs[0] == "batches") ||
+      !(segs[2] == "dispatch" || segs[2] == "ungroup")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  int64_t batch_id = 0;
+  if (!parse_positive_id(segs[1], &batch_id)) return send_error_json(req, 404, "Not Found");
+  if (segs[2] == "dispatch") {
+    static const char *const perms[] = {"queue:create"};
+    bam_auth_caller_t caller = {};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    bam_queue_actor_t actor = {};
+    queue_actor_from(get_header(req, "Authorization"), get_header(req, "X-API-Key"), caller, &actor);
+    int status = 500;
+    cJSON *resp = bam_queue_batch_dispatch_json(batch_id, doc, &actor, &status);
+    cJSON_Delete(doc);
+    return send_api_result(req, resp, status, false);
+  }
+  static const char *const perms[] = {"queue:update_own"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  bam_queue_actor_t actor = {};
+  queue_actor_from(get_header(req, "Authorization"), get_header(req, "X-API-Key"), caller, &actor);
+  int status = 500;
+  cJSON *resp = bam_queue_batch_ungroup_json(batch_id, &actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t queue_todo_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
   if (!(segs.size() == 1 && segs[0] == "todo")) return send_error_json(req, 404, "Not Found");
@@ -5534,6 +5652,14 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/queue/history/", HTTP_GET, queue_history_get_handler);
   register_uri(s_httpd, "/api/v1/queue/todo", HTTP_GET, queue_todo_handler);
   register_uri(s_httpd, "/api/v1/queue/todo/", HTTP_GET, queue_todo_handler);
+  register_uri(s_httpd, "/api/v1/queue/batches", HTTP_GET, queue_batches_list_handler);
+  register_uri(s_httpd, "/api/v1/queue/batches/", HTTP_GET, queue_batches_list_handler);
+  register_uri(s_httpd, "/api/v1/queue/batches", HTTP_POST, queue_batch_create_handler);
+  register_uri(s_httpd, "/api/v1/queue/batches/", HTTP_POST, queue_batch_create_handler);
+  register_uri(s_httpd, "/api/v1/queue/batches/*", HTTP_GET, queue_batch_get_handler);
+  register_uri(s_httpd, "/api/v1/queue/batches/*", HTTP_PATCH, queue_batch_update_handler);
+  register_uri(s_httpd, "/api/v1/queue/batches/*", HTTP_DELETE, queue_batch_delete_handler);
+  register_uri(s_httpd, "/api/v1/queue/batches/*", HTTP_POST, queue_batch_action_handler);
   register_uri(s_httpd, "/api/v1/queue/history/clear", HTTP_POST, queue_history_clear_handler);
   register_uri(s_httpd, "/api/v1/queue/history/clear/", HTTP_POST, queue_history_clear_handler);
   register_uri(s_httpd, "/api/v1/queue/*", HTTP_GET, queue_get_handler);

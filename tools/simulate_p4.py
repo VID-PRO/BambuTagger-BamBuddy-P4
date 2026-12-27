@@ -645,8 +645,36 @@ CREATE TABLE IF NOT EXISTS archive_aliases (
 );
 CREATE INDEX IF NOT EXISTS ix_archive_aliases_archive_id ON archive_aliases (archive_id);
 -- Phase 2c: archive outcome confirmation columns, schema_version -> '20'
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '20')
-  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 20 THEN '20' ELSE value END;
+-- Phase 2c: print batches, schema_version -> '21'
+CREATE TABLE IF NOT EXISTS print_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(255) NOT NULL,
+  archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  library_file_id INTEGER REFERENCES library_files (id) ON DELETE SET NULL,
+  quantity INTEGER DEFAULT 1,
+  status VARCHAR(20) DEFAULT 'active',
+  project_id INTEGER,
+  due_date DATETIME,
+  notes TEXT,
+  external_source VARCHAR(32),
+  external_ref VARCHAR(255),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  completed_at DATETIME,
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_print_batches_external ON print_batches (external_source, external_ref);
+CREATE TABLE IF NOT EXISTS print_batch_plates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INTEGER NOT NULL REFERENCES print_batches (id) ON DELETE CASCADE,
+  plate_id INTEGER,
+  plate_name VARCHAR(255),
+  quantity_target INTEGER DEFAULT 1 NOT NULL,
+  sort_order INTEGER DEFAULT 0 NOT NULL,
+  UNIQUE (batch_id, plate_id)
+);
+CREATE INDEX IF NOT EXISTS ix_print_batch_plates_batch_id ON print_batch_plates (batch_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '21')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 21 THEN '21' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -11565,10 +11593,11 @@ _QUEUE_SELECT = (
     "a.sliced_for_model AS a_sliced_for_model, a.bed_type AS a_bed_type, "
     "p.name AS p_name, u.username AS u_username, "
     "lf.id AS lf_id, lf.filename AS lf_filename, lf.thumbnail_path AS lf_thumbnail_path, "
-    "lf.file_metadata AS lf_metadata "
+    "lf.file_metadata AS lf_metadata, b.name AS batch_name "
     "FROM print_queue q LEFT JOIN print_archives a ON a.id = q.archive_id "
     "LEFT JOIN library_files lf ON lf.id = q.library_file_id "
-    "LEFT JOIN printers p ON p.id = q.printer_id LEFT JOIN users u ON u.id = q.created_by_id"
+    "LEFT JOIN printers p ON p.id = q.printer_id LEFT JOIN users u ON u.id = q.created_by_id "
+    "LEFT JOIN print_batches b ON b.id = q.batch_id"
 )
 
 
@@ -11799,8 +11828,8 @@ def _queue_row_json(row: sqlite3.Row) -> dict:
         "slicer_ams_mapping": None,
         "created_by_id": int(row["created_by_id"]) if row["created_by_id"] is not None else None,
         "created_by_username": nstr("u_username"),
-        "batch_id": None,
-        "batch_name": None,
+        "batch_id": int(row["batch_id"]) if row["batch_id"] is not None else None,
+        "batch_name": nstr("batch_name"),
         "variants": [],
         "been_jumped": bool(row["been_jumped"]),
         "gcode_injection": bool(row["gcode_injection"]),
@@ -12226,6 +12255,659 @@ def queue_todo(owner_user_id: int | None, auth_enabled: bool, can_update_all: bo
     return 200, {"count": count, "groups": out_groups}
 
 
+_BATCH_CONSUMING = ("pending", "printing", "completed")
+_BATCH_COUNTED = ("pending", "printing", "completed", "failed", "cancelled", "skipped")
+
+
+def _batch_progress(con: sqlite3.Connection, batch_id: int) -> dict:
+    plate_rows = con.execute(
+        "SELECT plate_id, plate_name, quantity_target, sort_order FROM print_batch_plates "
+        "WHERE batch_id = ? ORDER BY sort_order, COALESCE(plate_id, 0), id", (batch_id,)).fetchall()
+    has_targets = bool(plate_rows)
+    by_plate: dict[int | None, dict] = {}
+    for row in plate_rows:
+        by_plate[row["plate_id"]] = {
+            "plate_id": row["plate_id"], "plate_name": row["plate_name"],
+            "quantity_target": int(row["quantity_target"]), "sort_order": int(row["sort_order"]),
+            "pending": 0, "printing": 0, "completed": 0, "failed": 0, "cancelled": 0, "skipped": 0,
+            "actual_cost": None, "filament_used_grams": None, "print_time_seconds": 0, "has_source": False,
+        }
+    item_rows = con.execute(
+        "SELECT plate_id, status, COUNT(*) AS c, COALESCE(SUM(print_time_seconds), 0) AS t "
+        "FROM print_queue WHERE batch_id = ? GROUP BY plate_id, status", (batch_id,)).fetchall()
+    for row in item_rows:
+        pid = row["plate_id"]
+        status = row["status"]
+        count = int(row["c"])
+        plate = by_plate.get(pid)
+        if plate is None:
+            plate = by_plate[pid] = {
+                "plate_id": pid, "plate_name": None, "quantity_target": 0,
+                "sort_order": int(pid) if pid is not None else 0,
+                "pending": 0, "printing": 0, "completed": 0, "failed": 0, "cancelled": 0, "skipped": 0,
+                "actual_cost": None, "filament_used_grams": None, "print_time_seconds": 0, "has_source": False,
+            }
+            if status in _BATCH_CONSUMING:
+                plate["quantity_target"] += count
+        elif not has_targets and status in _BATCH_CONSUMING:
+            plate["quantity_target"] += count
+        plate["has_source"] = True
+        if status in _BATCH_COUNTED:
+            plate[status] += count
+        plate["print_time_seconds"] += int(row["t"] or 0)
+    cost_rows = con.execute(
+        "SELECT q.plate_id AS plate_id, "
+        "SUM(COALESCE(l.cost, 0.0) + COALESCE(l.energy_cost, 0.0) + COALESCE(l.wear_cost, 0.0)) AS c, "
+        "SUM(l.filament_used_grams) AS g "
+        "FROM print_log_entries l JOIN print_queue q ON q.id = l.queue_item_id "
+        "WHERE q.batch_id = ? GROUP BY q.plate_id", (batch_id,)).fetchall()
+    for row in cost_rows:
+        plate = by_plate.get(row["plate_id"])
+        if plate is None:
+            continue
+        plate["actual_cost"] = float(row["c"]) if row["c"] is not None else None
+        plate["filament_used_grams"] = float(row["g"]) if row["g"] else None
+    plates = sorted(by_plate.values(), key=lambda p: (p["sort_order"], p["plate_id"] or 0))
+    for plate in plates:
+        dispatched = plate["pending"] + plate["printing"] + plate["completed"]
+        plate["dispatched"] = dispatched
+        plate["remaining"] = max(0, plate["quantity_target"] - dispatched)
+        plate["can_dispatch"] = plate["remaining"] > 0 and plate["has_source"]
+        if plate["completed"] > 0 and plate["actual_cost"] is not None:
+            plate["estimated_remaining_cost"] = plate["actual_cost"] / plate["completed"] * plate["remaining"]
+        else:
+            plate["estimated_remaining_cost"] = None
+    return {"plates": plates, "has_targets": has_targets}
+
+
+def _batch_summary(progress: dict) -> dict:
+    plates = progress["plates"]
+
+    def total(key: str) -> int:
+        return sum(int(p[key]) for p in plates)
+
+    costs = [p["actual_cost"] for p in plates if p["actual_cost"] is not None]
+    estimates = [p["estimated_remaining_cost"] for p in plates if p["estimated_remaining_cost"] is not None]
+    grams = [p["filament_used_grams"] for p in plates if p["filament_used_grams"] is not None]
+    return {
+        "pending_count": total("pending"), "printing_count": total("printing"),
+        "completed_count": total("completed"), "failed_count": total("failed"),
+        "cancelled_count": total("cancelled"), "skipped_count": total("skipped"),
+        "has_targets": bool(progress["has_targets"]),
+        "target_count": sum(int(p["quantity_target"]) for p in plates),
+        "remaining_count": sum(int(p["remaining"]) for p in plates),
+        "dispatchable_count": sum(int(p["remaining"]) for p in plates if p["has_source"]),
+        "actual_cost": sum(costs) if costs else None,
+        "estimated_remaining_cost": sum(estimates) if estimates else None,
+        "filament_used_grams": sum(grams) if grams else None,
+        "print_time_seconds": total("print_time_seconds"),
+    }
+
+
+def _batch_is_fulfilled(progress: dict) -> bool:
+    summary = _batch_summary(progress)
+    return (summary["target_count"] > 0 and summary["remaining_count"] == 0
+            and summary["pending_count"] == 0 and summary["printing_count"] == 0)
+
+
+def _batch_row(con: sqlite3.Connection, batch_id: int) -> sqlite3.Row | None:
+    return con.execute("SELECT * FROM print_batches WHERE id = ?", (batch_id,)).fetchone()
+
+
+def _batch_response(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    progress = _batch_progress(con, int(row["id"]))
+    summary = _batch_summary(progress)
+    username = None
+    if row["created_by_id"] is not None:
+        user = con.execute("SELECT username FROM users WHERE id = ?", (row["created_by_id"],)).fetchone()
+        if user is not None:
+            username = user["username"]
+    out = {
+        "id": int(row["id"]), "name": row["name"],
+        "archive_id": int(row["archive_id"]) if row["archive_id"] is not None else None,
+        "library_file_id": int(row["library_file_id"]) if row["library_file_id"] is not None else None,
+        "quantity": int(row["quantity"]) if row["quantity"] is not None else 1,
+        "status": row["status"] or "active",
+        "created_at": _queue_iso_z(row["created_at"]),
+        "completed_at": _queue_iso_z(row["completed_at"]),
+        "created_by_id": int(row["created_by_id"]) if row["created_by_id"] is not None else None,
+        "created_by_username": username,
+        "project_id": int(row["project_id"]) if row["project_id"] is not None else None,
+        "due_date": _queue_iso_z(row["due_date"]),
+        "notes": row["notes"], "external_source": row["external_source"],
+        "external_ref": row["external_ref"],
+        **summary,
+        "plates": [{
+            "plate_id": p["plate_id"], "plate_name": p["plate_name"],
+            "quantity_target": p["quantity_target"], "dispatched": p["dispatched"],
+            "remaining": p["remaining"], "pending_count": p["pending"],
+            "printing_count": p["printing"], "completed_count": p["completed"],
+            "failed_count": p["failed"], "cancelled_count": p["cancelled"],
+            "skipped_count": p["skipped"], "actual_cost": p["actual_cost"],
+            "estimated_remaining_cost": p["estimated_remaining_cost"],
+            "filament_used_grams": p["filament_used_grams"],
+            "print_time_seconds": p["print_time_seconds"], "can_dispatch": p["can_dispatch"],
+        } for p in progress["plates"]],
+    }
+    return out
+
+
+def _batch_validate_targets(plates: object, present: bool) -> tuple[int | None, object]:
+    if not present or plates is None:
+        return None, None
+    if not isinstance(plates, list):
+        return 422, {"detail": "Invalid request"}
+    if not plates:
+        return 400, {"detail": "plates must contain at least one plate"}
+    targets: list[dict] = []
+    seen: set = set()
+    for raw in plates:
+        if not isinstance(raw, dict):
+            return 422, {"detail": "Invalid request"}
+        pid = raw.get("plate_id")
+        if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int)):
+            return 422, {"detail": "Invalid request"}
+        pname = raw.get("plate_name")
+        if pname is not None and not isinstance(pname, str):
+            return 422, {"detail": "Invalid request"}
+        qty = raw.get("quantity_target", 1)
+        if isinstance(qty, bool) or not isinstance(qty, int) or qty < 0 or qty > 999:
+            return 422, {"detail": "Invalid request"}
+        sort_order = raw.get("sort_order", 0)
+        if isinstance(sort_order, bool) or not isinstance(sort_order, int):
+            return 422, {"detail": "Invalid request"}
+        if pid in seen:
+            label = pid if pid is not None else "whole file"
+            return 400, {"detail": f"Duplicate plate in order: {label}"}
+        seen.add(pid)
+        targets.append({"plate_id": pid, "plate_name": pname, "quantity_target": qty,
+                        "sort_order": sort_order})
+    if all(t["quantity_target"] == 0 for t in targets):
+        return 400, {"detail": "Order must request at least one print"}
+    return None, targets
+
+
+def _batch_refresh_status(con: sqlite3.Connection, batch_id: int) -> bool:
+    row = _batch_row(con, batch_id)
+    if row is None:
+        return False
+    status = row["status"] or "active"
+    if status == "cancelled":
+        return False
+    progress = _batch_progress(con, batch_id)
+    summary = _batch_summary(progress)
+    if status == "active" and _batch_is_fulfilled(progress):
+        con.execute("UPDATE print_batches SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (batch_id,))
+        return True
+    if status == "active" and not progress["has_targets"] and summary["completed_count"] == 0:
+        settled = summary["pending_count"] == 0 and summary["printing_count"] == 0
+        if settled and summary["cancelled_count"] > 0 and summary["failed_count"] == 0 \
+                and summary["skipped_count"] == 0:
+            con.execute("UPDATE print_batches SET status = 'cancelled' WHERE id = ?", (batch_id,))
+            return True
+        if settled and summary["failed_count"] > 0 and summary["skipped_count"] == 0:
+            con.execute("UPDATE print_batches SET status = 'failed' WHERE id = ?", (batch_id,))
+            return True
+    if status == "failed" and (summary["pending_count"] > 0 or summary["printing_count"] > 0):
+        con.execute("UPDATE print_batches SET status = 'active' WHERE id = ?", (batch_id,))
+        return True
+    if status == "completed" and not _batch_is_fulfilled(progress):
+        con.execute("UPDATE print_batches SET status = 'active', completed_at = NULL WHERE id = ?", (batch_id,))
+        return True
+    return False
+
+
+def _batch_actor_uid(actor: dict | None) -> int:
+    return _queue_actor_user(actor)
+
+
+def _batch_validate_source(con: sqlite3.Connection, archive_id: int | None, library_file_id: int | None,
+                           actor: dict | None) -> tuple[int | None, object]:
+    auth = bool(actor and actor.get("auth_enabled"))
+    uid = _batch_actor_uid(actor)
+    if archive_id is not None:
+        ar = con.execute("SELECT id, created_by_id, deleted_at FROM print_archives WHERE id = ?",
+                         (archive_id,)).fetchone()
+        if ar is None or ar["deleted_at"] is not None:
+            return 404, {"detail": "Archive not found"}
+        if auth:
+            owns = uid > 0 and ar["created_by_id"] is not None and int(ar["created_by_id"]) == uid
+            if not actor.get("can_archive_read_all") and not owns:
+                return 404, {"detail": "Archive not found"}
+            if not (actor.get("can_archive_reprint_all")
+                    or (owns and actor.get("can_archive_reprint_own"))):
+                return 403, {"detail": "Permission archives:reprint_own or archives:reprint_all required"}
+    if library_file_id is not None:
+        lf = con.execute("SELECT id, created_by_id, deleted_at FROM library_files WHERE id = ?",
+                         (library_file_id,)).fetchone()
+        if lf is None or lf["deleted_at"] is not None:
+            return 404, {"detail": "Library file not found"}
+        if auth:
+            owns = uid > 0 and lf["created_by_id"] is not None and int(lf["created_by_id"]) == uid
+            if not actor.get("can_library_read_all") and not owns:
+                return 404, {"detail": "Library file not found"}
+    return None, None
+
+
+def _batch_load_for_write(con: sqlite3.Connection, batch_id: int, actor: dict | None) -> sqlite3.Row | None:
+    row = _batch_row(con, batch_id)
+    if row is None:
+        return None
+    auth = bool(actor and actor.get("auth_enabled"))
+    if auth and row["created_by_id"] is not None:
+        uid = _batch_actor_uid(actor)
+        if int(row["created_by_id"]) != uid and not actor.get("can_queue_update_all"):
+            return None
+    return row
+
+
+def batch_create(payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    name = payload.get("name")
+    if not isinstance(name, str):
+        return 422, {"detail": "Invalid request"}
+    name = name.strip()
+    if not name:
+        return 400, {"detail": "Batch name is required"}
+    name = name[:255]
+    archive_id = payload.get("archive_id")
+    library_file_id = payload.get("library_file_id")
+    for val in (archive_id, library_file_id):
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+            return 422, {"detail": "Invalid request"}
+    archive_id = archive_id or None
+    library_file_id = library_file_id or None
+    item_ids = payload.get("item_ids")
+    if item_ids is not None:
+        if not isinstance(item_ids, list) or any(isinstance(v, bool) or not isinstance(v, int) for v in item_ids):
+            return 422, {"detail": "Invalid request"}
+    project_id = payload.get("project_id")
+    if project_id is not None and (isinstance(project_id, bool) or not isinstance(project_id, int)):
+        return 422, {"detail": "Invalid request"}
+    plans_present = "plates" in payload
+    err_status, plate_targets = _batch_validate_targets(payload.get("plates"), plans_present)
+    if err_status is not None:
+        return err_status, plate_targets
+    notes = payload.get("notes")
+    if notes is not None and not isinstance(notes, str):
+        return 422, {"detail": "Invalid request"}
+    due_raw = payload.get("due_date")
+    due_date = None
+    if due_raw is not None:
+        due_date = _queue_parse_scheduled(due_raw)
+        if due_date is None:
+            return 422, {"detail": "Invalid request"}
+    ext_source = payload.get("external_source")
+    ext_ref = payload.get("external_ref")
+    if ext_source is not None:
+        if (not isinstance(ext_source, str) or not (1 <= len(ext_source) <= 32)
+                or not re.fullmatch(r"[a-z0-9_-]+", ext_source)):
+            return 422, {"detail": "Invalid request"}
+    if ext_ref is not None:
+        if not isinstance(ext_ref, str) or not (1 <= len(ext_ref) <= 255):
+            return 422, {"detail": "Invalid request"}
+    if (ext_source is None) != (ext_ref is None):
+        return 422, {"detail": "Invalid request"}
+    if project_id is not None:
+        return 404, {"detail": "Project not found"}
+    con = db_connect()
+    try:
+        src_status, src_body = _batch_validate_source(con, archive_id, library_file_id, actor)
+        if src_status is not None:
+            return src_status, src_body
+        if ext_source is not None:
+            existing = con.execute(
+                "SELECT id FROM print_batches WHERE external_source = ? AND external_ref = ?",
+                (ext_source, ext_ref)).fetchone()
+            if existing is not None:
+                return 409, {"detail": "A batch for this external_source and external_ref already exists"}
+        quantity = len(item_ids) if item_ids else 1
+        uid = _batch_actor_uid(actor) or None
+        cur = con.execute(
+            "INSERT INTO print_batches (name, archive_id, library_file_id, quantity, status, created_by_id, "
+            "project_id, due_date, notes, external_source, external_ref) "
+            "VALUES (?, ?, ?, ?, 'active', ?, NULL, ?, ?, ?, ?)",
+            (name, archive_id, library_file_id, quantity, uid, due_date, notes, ext_source, ext_ref))
+        batch_id = int(cur.lastrowid)
+        if plate_targets is not None:
+            for target in plate_targets:
+                con.execute(
+                    "INSERT INTO print_batch_plates (batch_id, plate_id, plate_name, quantity_target, sort_order) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (batch_id, target["plate_id"], target["plate_name"], target["quantity_target"],
+                     target["sort_order"]))
+            quantity = max(1, sum(t["quantity_target"] for t in plate_targets))
+            con.execute("UPDATE print_batches SET quantity = ? WHERE id = ?", (quantity, batch_id))
+        assigned = 0
+        if item_ids:
+            actor_uid = _batch_actor_uid(actor)
+            can_all = bool(actor and actor.get("can_queue_update_all"))
+            for item_id in dict.fromkeys(item_ids):
+                row = con.execute("SELECT id, status, batch_id, created_by_id FROM print_queue WHERE id = ?",
+                                  (item_id,)).fetchone()
+                if row is None or row["status"] != "pending" or row["batch_id"] is not None:
+                    continue
+                if actor is not None and actor.get("auth_enabled") and not can_all \
+                        and (row["created_by_id"] is None or int(row["created_by_id"]) != actor_uid):
+                    continue
+                con.execute("UPDATE print_queue SET batch_id = ? WHERE id = ?", (batch_id, item_id))
+                assigned += 1
+            con.execute("UPDATE print_batches SET quantity = ? WHERE id = ?", (max(assigned, 1), batch_id))
+        con.commit()
+        row = _batch_row(con, batch_id)
+        return 200, _batch_response(con, row)
+    finally:
+        con.close()
+
+
+def batch_get(batch_id: int, actor: dict | None, read_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _batch_row(con, batch_id)
+        if row is None:
+            return 404, {"detail": "Batch not found"}
+        if not read_all and actor is not None and actor.get("auth_enabled"):
+            uid = _batch_actor_uid(actor)
+            if row["created_by_id"] is None or int(row["created_by_id"]) != uid:
+                return 404, {"detail": "Batch not found"}
+        return 200, _batch_response(con, row)
+    finally:
+        con.close()
+
+
+def batch_list(status: str | None, ext_source: str | None, ext_ref: str | None,
+               actor: dict | None, read_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    sql = ("SELECT b.* FROM print_batches b WHERE "
+           "(EXISTS (SELECT 1 FROM print_queue q WHERE q.batch_id = b.id) OR "
+           "EXISTS (SELECT 1 FROM print_batch_plates p WHERE p.batch_id = b.id))")
+    args: list = []
+    if status:
+        sql += " AND b.status = ?"
+        args.append(status)
+    if ext_source is not None:
+        sql += " AND b.external_source = ?"
+        args.append(ext_source)
+    if ext_ref is not None:
+        sql += " AND b.external_ref = ?"
+        args.append(ext_ref)
+    if not read_all and actor is not None and actor.get("auth_enabled"):
+        uid = _batch_actor_uid(actor)
+        if uid <= 0:
+            return 200, []
+        sql += " AND b.created_by_id = ?"
+        args.append(uid)
+    sql += " ORDER BY b.created_at DESC, b.id DESC"
+    con = db_connect()
+    try:
+        rows = con.execute(sql, args).fetchall()
+        return 200, [_batch_response(con, r) for r in rows]
+    finally:
+        con.close()
+
+
+def batch_update(batch_id: int, payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        row = _batch_load_for_write(con, batch_id, actor)
+        if row is None:
+            return 404, {"detail": "Batch not found"}
+        sets: list[str] = []
+        args: list = []
+        if "name" in payload and payload["name"] is not None:
+            if not isinstance(payload["name"], str):
+                return 422, {"detail": "Invalid request"}
+            nm = payload["name"].strip()
+            if not nm:
+                return 400, {"detail": "Batch name is required"}
+            sets.append("name = ?")
+            args.append(nm[:255])
+        if "status" in payload and payload["status"] is not None:
+            if payload["status"] not in ("active", "cancelled"):
+                return 422, {"detail": "Invalid request"}
+            sets.append("status = ?")
+            args.append(payload["status"])
+        if "project_id" in payload:
+            pid = payload["project_id"]
+            if pid is not None:
+                if isinstance(pid, bool) or not isinstance(pid, int):
+                    return 422, {"detail": "Invalid request"}
+                return 404, {"detail": "Project not found"}
+            sets.append("project_id = NULL")
+        if "due_date" in payload:
+            due = payload["due_date"]
+            if due is None:
+                sets.append("due_date = NULL")
+            else:
+                parsed = _queue_parse_scheduled(due)
+                if parsed is None:
+                    return 422, {"detail": "Invalid request"}
+                sets.append("due_date = ?")
+                args.append(parsed)
+        if "notes" in payload:
+            notes = payload["notes"]
+            if notes is not None and not isinstance(notes, str):
+                return 422, {"detail": "Invalid request"}
+            sets.append("notes = ?")
+            args.append(notes)
+        plates_present = "plates" in payload
+        err_status, plate_targets = _batch_validate_targets(payload.get("plates"), plates_present)
+        if err_status is not None:
+            return err_status, plate_targets
+        if sets:
+            con.execute(f"UPDATE print_batches SET {', '.join(sets)} WHERE id = ?", [*args, batch_id])
+        if "status" in payload and payload["status"] == "cancelled":
+            con.execute("UPDATE print_batches SET status = 'cancelled' WHERE id = ?", (batch_id,))
+        if plate_targets is not None:
+            existing = {r["plate_id"]: r for r in con.execute(
+                "SELECT plate_id, plate_name, quantity_target, sort_order FROM print_batch_plates "
+                "WHERE batch_id = ?", (batch_id,)).fetchall()}
+            for target in plate_targets:
+                pid = target["plate_id"]
+                if pid in existing:
+                    old = existing.pop(pid)
+                    new_name = target["plate_name"] if target["plate_name"] is not None else old["plate_name"]
+                    con.execute(
+                        "UPDATE print_batch_plates SET plate_name = ?, quantity_target = ?, sort_order = ? "
+                        "WHERE batch_id = ? AND plate_id IS ?",
+                        (new_name, target["quantity_target"], target["sort_order"], batch_id, pid))
+                else:
+                    con.execute(
+                        "INSERT INTO print_batch_plates (batch_id, plate_id, plate_name, quantity_target, "
+                        "sort_order) VALUES (?, ?, ?, ?, ?)",
+                        (batch_id, pid, target["plate_name"], target["quantity_target"], target["sort_order"]))
+            for old in existing.values():
+                con.execute("DELETE FROM print_batch_plates WHERE batch_id = ? AND plate_id IS ?",
+                            (batch_id, old["plate_id"]))
+            con.execute("UPDATE print_batches SET quantity = ? WHERE id = ?",
+                        (max(1, sum(t["quantity_target"] for t in plate_targets)), batch_id))
+        _batch_refresh_status(con, batch_id)
+        con.commit()
+        row = _batch_row(con, batch_id)
+        return 200, _batch_response(con, row)
+    finally:
+        con.close()
+
+
+def batch_delete(batch_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": "STORAGE_NOT_READY"}
+    con = db_connect()
+    try:
+        row = _batch_row(con, batch_id)
+        if row is None:
+            return 404, {"detail": "Batch not found"}
+        cur = con.execute(
+            "UPDATE print_queue SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP "
+            "WHERE batch_id = ? AND status = 'pending'", (batch_id,))
+        cancelled = max(int(cur.rowcount), 0)
+        con.execute("UPDATE print_batches SET status = 'cancelled' WHERE id = ?", (batch_id,))
+        con.commit()
+        return 200, {"message": f"Batch cancelled, {cancelled} pending items cancelled"}
+    finally:
+        con.close()
+
+
+def batch_ungroup(batch_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": "STORAGE_NOT_READY"}
+    con = db_connect()
+    try:
+        row = _batch_row(con, batch_id)
+        if row is None:
+            return 404, {"detail": "Batch not found"}
+        auth = bool(actor and actor.get("auth_enabled"))
+        uid = _batch_actor_uid(actor)
+        can_all = not auth or bool(actor.get("can_queue_update_all"))
+        if not can_all and row["created_by_id"] != uid:
+            return 404, {"detail": "Batch not found"}
+        items = con.execute("SELECT id, created_by_id FROM print_queue WHERE batch_id = ?",
+                            (batch_id,)).fetchall()
+        ungrouped = 0
+        remaining = 0
+        for item in items:
+            if not can_all and item["created_by_id"] != uid:
+                remaining += 1
+                continue
+            con.execute("UPDATE print_queue SET batch_id = NULL WHERE id = ?", (item["id"],))
+            ungrouped += 1
+        if remaining == 0:
+            con.execute("DELETE FROM print_batch_plates WHERE batch_id = ?", (batch_id,))
+            con.execute("DELETE FROM print_batches WHERE id = ?", (batch_id,))
+        con.commit()
+        return 200, {"ungrouped_count": ungrouped, "message": f"Ungrouped {ungrouped} item(s)"}
+    finally:
+        con.close()
+
+
+def batch_dispatch(batch_id: int, payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    plate_filter = payload.get("plate_id")
+    if plate_filter is not None and (isinstance(plate_filter, bool) or not isinstance(plate_filter, int)):
+        return 422, {"detail": "Invalid request"}
+    only_plate = payload.get("only_plate", False)
+    if not isinstance(only_plate, bool):
+        return 422, {"detail": "Invalid request"}
+    limit = payload.get("limit")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int)
+                              or limit < 1 or limit > 999):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        row = _batch_load_for_write(con, batch_id, actor)
+        if row is None:
+            return 404, {"detail": "Batch not found"}
+        if row["status"] == "cancelled":
+            return 400, {"detail": "Cannot dispatch a cancelled batch"}
+        # Source-file gates for every distinct source among batch items.
+        for ar in con.execute("SELECT DISTINCT archive_id FROM print_queue WHERE batch_id = ? "
+                              "AND archive_id IS NOT NULL", (batch_id,)).fetchall():
+            ar_row = con.execute("SELECT id, deleted_at FROM print_archives WHERE id = ?",
+                                 (ar["archive_id"],)).fetchone()
+            if ar_row is not None and ar_row["deleted_at"] is None:
+                st, body = _batch_validate_source(con, int(ar["archive_id"]), None, actor)
+                if st is not None:
+                    return st, body
+        for lf in con.execute("SELECT DISTINCT library_file_id FROM print_queue WHERE batch_id = ? "
+                              "AND library_file_id IS NOT NULL", (batch_id,)).fetchall():
+            st, body = _batch_validate_source(con, None, int(lf["library_file_id"]), actor)
+            if st is not None:
+                return st, body
+        progress = _batch_progress(con, batch_id)
+        created_ids: list[int] = []
+        if progress["has_targets"]:
+            targets = [p for p in progress["plates"] if p["remaining"] > 0]
+            if only_plate:
+                targets = [p for p in targets if p["plate_id"] == plate_filter]
+            stranded: list[dict] = []
+            auth = bool(actor and actor.get("auth_enabled"))
+            review_required = bool(actor and actor.get("auth_enabled")
+                                   and not actor.get("can_start_unreviewed")
+                                   and not actor.get("can_queue_update_all"))
+            dispatcher_uid = _batch_actor_uid(actor) or None
+            for plate in targets:
+                if limit is not None and len(created_ids) >= limit:
+                    break
+                src = con.execute(
+                    "SELECT * FROM print_queue WHERE batch_id = ? AND plate_id IS ? ORDER BY id DESC LIMIT 1",
+                    (batch_id, plate["plate_id"])).fetchone()
+                if src is None:
+                    stranded.append(plate)
+                    continue
+                wanted = plate["remaining"]
+                if limit is not None:
+                    wanted = min(wanted, limit - len(created_ids))
+                max_pos = int(con.execute(
+                    "SELECT COALESCE(MAX(position), 0) FROM print_queue WHERE status = 'pending'"
+                ).fetchone()[0] or 0)
+                position = max_pos + 1
+                for _ in range(wanted):
+                    created_by = dispatcher_uid if dispatcher_uid is not None else src["created_by_id"]
+                    printer_id = src["printer_id"]
+                    target_model = src["target_model"]
+                    ams_mapping = src["ams_mapping"]
+                    skip_fc = src["skip_filament_check"]
+                    if printer_id is not None and target_model:
+                        printer_id = None
+                        ams_mapping = None
+                        skip_fc = 0
+                    manual = bool(src["manual_start"])
+                    if review_required:
+                        manual = True
+                    cur = con.execute(
+                        "INSERT INTO print_queue (printer_id, target_model, target_location, "
+                        "required_filament_types, archive_id, library_file_id, cost_center_id, estimated_cost, "
+                        "project_id, batch_id, position, manual_start, require_previous_success, auto_off_after, "
+                        "skip_filament_check, ams_mapping, slicer_ams_mapping, filament_overrides, plate_id, "
+                        "print_time_seconds, gcode_injection, bed_levelling, flow_cali, vibration_cali, "
+                        "layer_inspect, timelapse, use_ams, nozzle_offset_cali, confirm_outcome, clears_plate, "
+                        "preheat_override, preheat_chamber_target_override, label, status, created_by_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                        "?, ?, ?, ?, ?, ?, 'pending', ?)",
+                        (printer_id, target_model, src["target_location"], src["required_filament_types"],
+                         src["archive_id"], src["library_file_id"], src["cost_center_id"],
+                         src["estimated_cost"], src["project_id"], batch_id, position, 1 if manual else 0,
+                         src["require_previous_success"], src["auto_off_after"], skip_fc, ams_mapping,
+                         src["slicer_ams_mapping"], src["filament_overrides"], src["plate_id"],
+                         src["print_time_seconds"], src["gcode_injection"], src["bed_levelling"],
+                         src["flow_cali"], src["vibration_cali"], src["layer_inspect"], src["timelapse"],
+                         src["use_ams"], src["nozzle_offset_cali"], src["confirm_outcome"],
+                         src["clears_plate"], src["preheat_override"],
+                         src["preheat_chamber_target_override"], src["label"], created_by))
+                    created_ids.append(int(cur.lastrowid))
+                    position += 1
+            if not created_ids and stranded:
+                names = ", ".join((p["plate_name"] or f"Plate {p['plate_id'] if p['plate_id'] is not None else 1}")
+                                  for p in stranded)
+                verb = "have" if len(stranded) > 1 else "has"
+                con.rollback()
+                return 400, {"detail": f"{names} {verb} no queued or finished run to copy settings from. "
+                                       "Queue the plate once from the file, then dispatch the rest from here."}
+            if created_ids:
+                _batch_refresh_status(con, batch_id)
+            con.commit()
+        else:
+            con.commit()
+        row = _batch_row(con, batch_id)
+        return 200, _batch_response(con, row)
+    finally:
+        con.close()
+
+
 def queue_create(payload: object, actor: dict) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -12251,8 +12933,7 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
     use_library = library_file_id != 0
     if vals["project_id"] is not None:
         return 404, {"detail": "Project not found"}
-    if vals["batch_id"] is not None:
-        return 404, {"detail": "Batch not found"}
+    requested_batch_id = vals["batch_id"]
     plate_id = vals["plate_id"] or 0
     if plate_id <= 0:
         plate_id = 0
@@ -12427,19 +13108,55 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
                         (quantity, insert_pos))
             start_position = insert_pos
         created_by = _queue_actor_user(actor) or None
+        use_batch_id: int | None = None
+        if requested_batch_id is not None:
+            b_row = con.execute("SELECT id, status, created_by_id FROM print_batches WHERE id = ?",
+                                (requested_batch_id,)).fetchone()
+            if b_row is None:
+                return 404, {"detail": "Batch not found"}
+            if b_row["status"] not in ("active", "failed"):
+                return 400, {"detail": "Cannot add items to a non-active batch"}
+            if actor.get("auth_enabled") and b_row["created_by_id"] is not None \
+                    and int(b_row["created_by_id"]) != _queue_actor_user(actor) \
+                    and not actor.get("can_queue_update_all"):
+                return 404, {"detail": "Batch not found"}
+            if b_row["status"] == "failed":
+                con.execute("UPDATE print_batches SET status = 'active' WHERE id = ?", (requested_batch_id,))
+            use_batch_id = int(b_row["id"])
+        elif quantity > 1:
+            batch_base = "Batch"
+            if use_library:
+                lf_row = con.execute("SELECT filename, file_metadata FROM library_files WHERE id = ?",
+                                     (library_file_id,)).fetchone()
+                if lf_row is not None:
+                    lf_name = _todo_library_display(lf_row["file_metadata"], lf_row["filename"])
+                    if lf_name:
+                        batch_base = lf_name
+            else:
+                ar_row = con.execute("SELECT print_name, filename FROM print_archives WHERE id = ?",
+                                     (archive_id,)).fetchone()
+                if ar_row is not None:
+                    batch_base = ar_row["print_name"] or ar_row["filename"] or "Batch"
+            batch_base = str(batch_base).replace(".gcode.3mf", "").replace(".3mf", "")
+            cur_b = con.execute(
+                "INSERT INTO print_batches (name, archive_id, library_file_id, quantity, status, created_by_id) "
+                "VALUES (?, ?, ?, ?, 'active', ?)",
+                (f"{batch_base} \u00d7{quantity}", None if use_library else archive_id,
+                 library_file_id if use_library else None, quantity, created_by))
+            use_batch_id = int(cur_b.lastrowid)
         first_id = 0
         for i in range(quantity):
             cur = con.execute(
                 "INSERT INTO print_queue (printer_id, target_model, target_location, required_filament_types, "
-                "archive_id, library_file_id, position, scheduled_time, manual_start, require_previous_success, "
-                "auto_off_after, skip_filament_check, "
+                "archive_id, library_file_id, batch_id, position, scheduled_time, manual_start, "
+                "require_previous_success, auto_off_after, skip_filament_check, "
                 "ams_mapping, filament_overrides, plate_id, print_time_seconds, gcode_injection, bed_levelling, "
                 "flow_cali, vibration_cali, layer_inspect, timelapse, use_ams, nozzle_offset_cali, confirm_outcome, "
                 "clears_plate, preheat_override, preheat_chamber_target_override, label, status, created_by_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
                 (printer_id if has_printer else None, canonical or None, target_location, required_types,
                  None if use_library else archive_id, library_file_id if use_library else None,
-                 start_position + i, scheduled_time, 1 if manual_start else 0,
+                 use_batch_id, start_position + i, scheduled_time, 1 if manual_start else 0,
                  1 if bools["require_previous_success"] else 0, 1 if bools["auto_off_after"] else 0,
                  1 if bools["skip_filament_check"] else 0, ams_json,
                  overrides_json, plate_id if plate_id > 0 else None, cached_time,
@@ -17656,6 +18373,22 @@ class Handler(BaseHTTPRequestHandler):
             return uid if uid > 0 else -1
 
         if method == "GET":
+            if segs == ["batches"]:
+                access = ownership("queue:read_all", "queue:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                actor = build_actor(caller)
+                self._result(*batch_list(params.get("status"), params.get("external_source"),
+                                         params.get("external_ref"), actor, read_all))
+                return True
+            if len(segs) == 2 and segs[0] == "batches" and segs[1].isdigit() and int(segs[1]) > 0:
+                access = ownership("queue:read_all", "queue:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                self._result(*batch_get(int(segs[1]), build_actor(caller), read_all))
+                return True
             if segs == ["todo"]:
                 access = ownership("queue:read_all", "queue:read_own")
                 if access is None:
@@ -17745,6 +18478,17 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "Not Found")
             return True
         if method == "PATCH":
+            if len(segs) == 2 and segs[0] == "batches" and segs[1].isdigit() and int(segs[1]) > 0:
+                res = self._authorize(("queue:update_own",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                caller = res["caller"]
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*batch_update(int(segs[1]), payload, build_actor(caller)))
+                return True
             if segs == ["bulk"]:
                 access = ownership("queue:update_all", "queue:update_own")
                 if access is None:
@@ -17778,6 +18522,13 @@ class Handler(BaseHTTPRequestHandler):
             self._result(*queue_update(item_id, payload, actor, read_all))
             return True
         if method == "DELETE":
+            if len(segs) == 2 and segs[0] == "batches" and segs[1].isdigit() and int(segs[1]) > 0:
+                res = self._authorize(("queue:delete_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*batch_delete(int(segs[1])))
+                return True
             if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
                 self._error(404, "Not Found")
                 return True
@@ -17795,6 +18546,37 @@ class Handler(BaseHTTPRequestHandler):
             self._result(*queue_delete(item_id, actor, read_all))
             return True
         if method == "POST":
+            if segs == ["batches"]:
+                res = self._authorize(("queue:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                caller = res["caller"]
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*batch_create(payload, build_actor(caller)))
+                return True
+            if len(segs) == 3 and segs[0] == "batches" and segs[1].isdigit() and int(segs[1]) > 0:
+                batch_id = int(segs[1])
+                if segs[2] == "dispatch":
+                    res = self._authorize(("queue:create",))
+                    if not res["allowed"]:
+                        gate_failure(res)
+                        return True
+                    caller = res["caller"]
+                    payload = read_json_body()
+                    if payload is None:
+                        return True
+                    self._result(*batch_dispatch(batch_id, payload, build_actor(caller)))
+                    return True
+                if segs[2] == "ungroup":
+                    res = self._authorize(("queue:update_own",))
+                    if not res["allowed"]:
+                        gate_failure(res)
+                        return True
+                    self._result(*batch_ungroup(batch_id, build_actor(res["caller"])))
+                    return True
             if segs == ["history", "clear"]:
                 access = ownership("queue:delete_all", "queue:delete_own")
                 if access is None:
