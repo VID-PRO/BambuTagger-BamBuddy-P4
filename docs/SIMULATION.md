@@ -112,8 +112,15 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   members only + masked names, own-scoped `library:update_all|own` gates; file list
   `variant_group_id`/`variant_count` always plus `variant_group_name`/`variant_position`/
   `variant_group_editable`/`variant_elsewhere` and appended extras with
-  `?with_variant_members=true`. External folders/non-3MF types and a background
-  sweeper/auto-purge loop are deferred.
+  `?with_variant_members=true`.
+- **Library stats + bulk operations** (Phase 2c, details [LIBRARY.md](LIBRARY.md)): `GET
+  /api/v1/library/stats` (active files/folders/size/by-type/prints in caller scope + host
+  disk bytes), `POST /api/v1/library/files/move` (`file_ids`, `folder_id` null = root,
+  writable-folder checks, own-scope skips non-owned with `skipped_reasons`), `POST
+  /api/v1/library/bulk-delete` (files to trash, folders cascade-deleted with direct active
+  file counting and queue reference release); `library:update_all|own` /
+  `library:delete_all|own`. External folders/non-3MF types and a background sweeper/auto-purge
+  loop are deferred.
 - **WebSocket `/api/v1/ws?token=<ws-token>`** (Phase 2c-first-slice, details
   [REALTIME.md](REALTIME.md)): RFC 6455 upgrade; with auth enabled the handshake validates the
   ws token and `websocket:connect` (HTTP 403 on refusal, firmware closes before upgrade),
@@ -251,6 +258,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   reorder/rename, member add/remove + dissolve, delete group, soft/hard delete and folder
   cascade interactions, list `with_variant_members` extras/counts/editable, read_own masking
   and "another file" messages, ownership/API-key gates and SD-missing paths
+- `tests/test_simulator_library_bulk.py` - stats scoping/counts/size/by-type/prints/disk,
+  move validation + folder checks + skipped reasons + root moves, bulk-delete files to trash
+  and folder cascades with direct-active counting and queue cleanup, read_own folder
+  visibility/stats, ownership + API-key gates and SD-missing paths
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
@@ -264,7 +275,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*`, `/api/v1/queue/*`, `/api/v1/library/files*`, `/api/v1/library/folders*`, `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
+| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*`, `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`), `/api/v1/library/folders*`, `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
 | Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v15) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |

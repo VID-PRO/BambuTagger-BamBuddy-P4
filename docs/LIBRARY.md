@@ -3,8 +3,8 @@
 Subset of upstream `models/library.py` + `schemas/library.py` + `api/routes/library.py` +
 `api/routes/library_variants.py`: managed 3MF uploads with metadata/thumbnail extraction and
 sliced-output classification (`gcode.3mf`), list/get/update/soft-delete, download, thumbnail,
-managed folders (tree, CRUD, ownership/shared access), tags, variant groups, trash bin + admin
-purge and queue sources (`library_file_id`). Schema **v15** adds `library_files` (v12),
+managed folders (tree, CRUD, ownership/shared access), tags, variant groups, stats, bulk
+move/delete, trash bin + admin purge and queue sources (`library_file_id`). Schema **v15** adds `library_files` (v12),
 `library_folders` (v13), `library_tags` + `library_file_tags` (v14) and `file_variant_groups` +
 the `library_files.variant_*` columns (v15) (30 tables total). Firmware:
 `components/bam_library/bam_library.cpp` (reuses `bam_threemf.cpp` from
@@ -200,6 +200,19 @@ through the endpoint above, mirroring upstream). API-key scopes are the library 
 (`can_read_status` for reads, `can_manage_library` for writes); the ownership gate answers the
 generic `403 Missing permission: <own> or <all>` when a valid key lacks the mapped flag.
 
+## Stats and bulk operations
+
+| Method | Path | Permission | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/library/stats` (and `/`) | `library:read_all` / `library:read_own` | Active (`deleted_at IS NULL`) files in caller scope (read_own: own files). Returns `total_files`, `total_folders` (all folders for read_all/auth off; visible-folder count for read_own), `total_size_bytes` (sum `file_size`), `files_by_type` (map `file_type` -> count, e.g. `{"3mf": 1, "gcode.3mf": 2}`), `total_prints` (sum `print_count`), `disk_free_bytes`, `disk_total_bytes`, `disk_used_bytes` (`total - free`; FATFS `/sdcard` volume, zeros when unavailable) |
+| `POST` | `/api/v1/library/files/move` (and `/`) | `library:update_all` / `library:update_own` | Body `{"file_ids": [int, ...] (required), "folder_id": int|null (null/omitted = root)}`. `folder_id` non-null must be an existing writable folder for the caller (all-scope: exists else `404 Folder not found`; own-scope: visible+writable else `404 Folder not found` / `403 You can only add to your own folders and folders shared with everyone`). Active files only (missing/trashed ids ignored); non-owned files are skipped (`update_own`) with `{"file_id", "code": "not_owner", "reason": "not the file owner"}`; duplicates are processed per occurrence; managed-to-managed moves are DB-only (`folder_id` only). Returns `{"status": "success", "moved", "skipped", "skipped_reasons": [...]}` |
+| `POST` | `/api/v1/library/bulk-delete` (and `/`) | `library:delete_all` / `library:delete_own` | Body `{"file_ids": [int] = [], "folder_ids": [int] = []}` (fields optional; explicit null or invalid types -> `422`). Files: active rows in scope are soft-deleted to trash (non-owned skipped, missing/trashed ignored); `deleted_files` counts the files actually soft-deleted. Folders (processed after files): each existing folder in scope is deleted with the same cascade as `DELETE /folders/{id}` (files in its subtree incl. trashed are hard-deleted, bytes/thumbnails unlinked, queue references released, tag associations dropped, subfolders removed); own-only callers skip folders they cannot see and folders rejected by the folder delete blocker, and `deleted_files` additionally counts only **direct** active files in each deleted folder (descendant files removed by the cascade are not counted, matching upstream). Returns `{"deleted_files", "deleted_folders"}`. No external files/folders exist in this slice, so every file takes the trash path |
+
+Validation: `422 Invalid request`, malformed JSON `400 Invalid JSON body`, non-object JSON `422
+Invalid request`. API-key scopes are the library ones (`can_read_status` for stats,
+`can_manage_library` for move/bulk delete); ownership gates answer the generic `403 Missing
+permission: <own> or <all>` when a valid key lacks the mapped flag.
+
 ## Trash bin and admin purge (#1008)
 
 | Method | Path | Permission | Notes |
@@ -251,8 +264,8 @@ External folders + scanning (`/folders/external`, `/folders/{id}/scan`), folder 
 auto-purge loop (settings persist, no periodic task on the P4), variant-group consumption on
 the queue/File Manager print action (the group catalog exists; cross-model queue variants and
 auto-matching on dispatch are deferred), photos, non-3MF file types (`.gcode`, STL, images,
-PDF), `POST /files/extract-zip|combine|add-to-queue|move|bulk-delete`,
+PDF), `POST /files/extract-zip|combine|add-to-queue`,
 `GET /files/{id}/plates|plate-thumbnail|filament-requirements|gcode`, slicer download tokens
 (`/files/{id}/slicer-token`, `/dl/{token}/{filename}`), browser preview thumbnails, library
-file stdout printing, `/library/stats`. `project_id`, `project_name`, `source_*`, `photos`,
+file stdout printing. `project_id`, `project_name`, `source_*`, `photos`,
 `last_printed_at` stay `null`/`[]`/0 until those slices.

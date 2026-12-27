@@ -201,6 +201,14 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       and appended filtered-out members via `?with_variant_members=true`; simulator + preview
       `Varianten: N` + `tests/test_simulator_variants.py`; queue-side cross-model matching and
       photos deferred.
+- [x] **Phase 2c: library stats + bulk operations** (`GET /api/v1/library/stats`, `POST
+      /api/v1/library/files/move`, `POST /api/v1/library/bulk-delete`, `docs/LIBRARY.md`):
+      read-scoped stats (active files/folders/size/by-type/prints + disk bytes), move with
+      writable-folder checks, root moves and structured `skipped_reasons` for non-owned files
+      (duplicates processed per occurrence), bulk delete (active files soft-deleted to trash;
+      folders cascade-deleted with queue reference release and direct-active-file counting);
+      ownership `library:update_all|own` / `delete_all|own`, simulator +
+      `tests/test_simulator_library_bulk.py`; extract-zip/combine/add-to-queue/plates deferred.
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,

@@ -109,6 +109,15 @@ cJSON *bam_library_variant_group_remove_member_json(int64_t group_id, int64_t fi
                                                     const bam_library_actor_t *actor, int *status);
 cJSON *bam_library_variant_group_delete_json(int64_t group_id, const bam_library_actor_t *actor, int *status);
 
+// ---- bulk operations + stats ------------------------------------------------
+// Stats are scoped like the file list (read_all: every active file/folder;
+// read_own: own active files and visible folders). Move and bulk-delete are
+// gated by library:update_all|own / delete_all|own; non-owned files are
+// skipped (move reports structured reasons, bulk-delete only counts).
+cJSON *bam_library_stats_json(const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_files_move_json(const cJSON *body, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_bulk_delete_json(const cJSON *body, const bam_library_actor_t *actor, int *status);
+
 #ifdef __cplusplus
 }
 #endif

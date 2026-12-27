@@ -36,6 +36,7 @@ import json
 import math
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import struct
@@ -6669,6 +6670,42 @@ def library_folder_update(folder_id: int, payload: object, actor: dict | None) -
         con.close()
 
 
+def _delete_folder_tree_con(con: sqlite3.Connection, folder_id: int) -> None:
+    """Delete a folder subtree: files on disk + rows (incl. trashed), queue
+    references released, tag associations dropped, then folders themselves."""
+    rows = _all_folders(con)
+    children: dict[int, list[int]] = {}
+    for f in rows:
+        if f["parent_id"] is not None:
+            children.setdefault(int(f["parent_id"]), []).append(int(f["id"]))
+    folder_ids: list[int] = []
+    stack = [folder_id]
+    while stack:
+        cur = stack.pop()
+        if cur in folder_ids:
+            continue
+        folder_ids.append(cur)
+        stack.extend(children.get(cur, []))
+    doomed = []
+    for fid in folder_ids:
+        doomed.extend(con.execute(
+            "SELECT id, filename, file_path, thumbnail_path FROM library_files WHERE folder_id = ?",
+            (fid,)).fetchall())
+    for d in doomed:
+        for rel in (d["file_path"], d["thumbnail_path"]):
+            if rel:
+                try:
+                    (SIM_DATA / rel).unlink()
+                except OSError:
+                    pass
+        _release_file_queue_refs(con, int(d["id"]), d["filename"])
+        con.execute("DELETE FROM library_file_tags WHERE file_id = ?", (d["id"],))
+    for fid in folder_ids:
+        con.execute("DELETE FROM library_files WHERE folder_id = ?", (fid,))
+    for fid in folder_ids:
+        con.execute("DELETE FROM library_folders WHERE id = ?", (fid,))
+
+
 def library_folder_delete(folder_id: int, actor: dict | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -6684,37 +6721,7 @@ def library_folder_delete(folder_id: int, actor: dict | None) -> tuple[int, obje
             blocker = _folder_delete_blocker(con, folder, actor)
             if blocker:
                 return 403, {"detail": blocker}
-        rows = _all_folders(con)
-        children: dict[int, list[int]] = {}
-        for f in rows:
-            if f["parent_id"] is not None:
-                children.setdefault(int(f["parent_id"]), []).append(int(f["id"]))
-        folder_ids: list[int] = []
-        stack = [folder_id]
-        while stack:
-            cur = stack.pop()
-            if cur in folder_ids:
-                continue
-            folder_ids.append(cur)
-            stack.extend(children.get(cur, []))
-        doomed = []
-        for fid in folder_ids:
-            doomed.extend(con.execute(
-                "SELECT id, filename, file_path, thumbnail_path FROM library_files WHERE folder_id = ?",
-                (fid,)).fetchall())
-        for d in doomed:
-            for rel in (d["file_path"], d["thumbnail_path"]):
-                if rel:
-                    try:
-                        (SIM_DATA / rel).unlink()
-                    except OSError:
-                        pass
-            _release_file_queue_refs(con, int(d["id"]), d["filename"])
-            con.execute("DELETE FROM library_file_tags WHERE file_id = ?", (d["id"],))
-        for fid in folder_ids:
-            con.execute("DELETE FROM library_files WHERE folder_id = ?", (fid,))
-        for fid in folder_ids:
-            con.execute("DELETE FROM library_folders WHERE id = ?", (fid,))
+        _delete_folder_tree_con(con, folder_id)
         con.commit()
         return 200, {"status": "success", "message": "Folder deleted"}
     finally:
@@ -7693,6 +7700,147 @@ def library_variant_group_delete(group_id: int, actor: dict | None) -> tuple[int
         con.execute("DELETE FROM file_variant_groups WHERE id = ?", (group_id,))
         con.commit()
         return 204, None
+    finally:
+        con.close()
+
+
+# ---- Phase 2c: library stats + bulk operations (mirrors components/bam_library) --
+
+
+def library_stats(actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        own_only = not _lib_sees_all(actor)
+        uid = _lib_uid(actor)
+        where = "f.deleted_at IS NULL"
+        args: list[object] = []
+        if own_only:
+            if uid > 0:
+                where += " AND f.created_by_id = ?"
+                args.append(uid)
+            else:
+                where += " AND 1 = 0"
+        row = con.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(f.file_size), 0), COALESCE(SUM(f.print_count), 0) "
+            f"FROM library_files f WHERE {where}", args).fetchone()
+        total_files, total_size, total_prints = int(row[0]), int(row[1]), int(row[2])
+        files_by_type = {r[0]: int(r[1]) for r in con.execute(
+            f"SELECT f.file_type, COUNT(*) FROM library_files f WHERE {where} GROUP BY f.file_type", args).fetchall()}
+        if _lib_sees_all(actor):
+            total_folders = int(con.execute("SELECT COUNT(*) FROM library_folders").fetchone()[0])
+        else:
+            visible = _folder_visibility(con, actor)
+            total_folders = len(visible) if visible is not None else \
+                int(con.execute("SELECT COUNT(*) FROM library_folders").fetchone()[0])
+        lib_dir = SIM_DATA / "library"
+        try:
+            du = shutil.disk_usage(lib_dir if lib_dir.exists() else SIM_DATA)
+            disk_free, disk_total, disk_used = int(du.free), int(du.total), int(du.used)
+        except OSError:
+            disk_free = disk_total = disk_used = 0
+        return 200, {
+            "total_files": total_files,
+            "total_folders": total_folders,
+            "total_size_bytes": total_size,
+            "files_by_type": files_by_type,
+            "total_prints": total_prints,
+            "disk_free_bytes": disk_free,
+            "disk_total_bytes": disk_total,
+            "disk_used_bytes": disk_used,
+        }
+    finally:
+        con.close()
+
+
+def library_files_move(payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    file_ids_raw = payload.get("file_ids")
+    if not isinstance(file_ids_raw, list) or not all(_q_is_int(v) for v in file_ids_raw):
+        return 422, {"detail": "Invalid request"}
+    folder_id_raw = payload.get("folder_id")
+    if folder_id_raw is not None and not _q_is_int(folder_id_raw):
+        return 422, {"detail": "Invalid request"}
+    folder_id = int(folder_id_raw) if folder_id_raw is not None else None
+    con = db_connect()
+    try:
+        can_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("update_all"))
+        if folder_id is not None:
+            if can_all:
+                if _folder_row(con, folder_id) is None:
+                    return 404, {"detail": "Folder not found"}
+            else:
+                check = _writable_check(con, folder_id, actor)
+                if check is not None:
+                    return check
+        moved = 0
+        skipped = 0
+        reasons: list[dict] = []
+        for raw_id in file_ids_raw:
+            fid = int(raw_id)
+            row = _lib_row(con, fid)
+            if row is None:
+                continue
+            if not can_all and not _lib_actor_owns(actor, row["created_by_id"]):
+                skipped += 1
+                reasons.append({"file_id": fid, "code": "not_owner", "reason": "not the file owner"})
+                continue
+            con.execute("UPDATE library_files SET folder_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (folder_id, fid))
+            moved += 1
+        con.commit()
+        return 200, {"status": "success", "moved": moved, "skipped": skipped, "skipped_reasons": reasons}
+    finally:
+        con.close()
+
+
+def library_bulk_delete(payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    file_ids_raw = payload.get("file_ids", [])
+    folder_ids_raw = payload.get("folder_ids", [])
+    if not isinstance(file_ids_raw, list) or not all(_q_is_int(v) for v in file_ids_raw):
+        return 422, {"detail": "Invalid request"}
+    if not isinstance(folder_ids_raw, list) or not all(_q_is_int(v) for v in folder_ids_raw):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        can_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("delete_all"))
+        deleted_files = 0
+        for raw_id in file_ids_raw:
+            fid = int(raw_id)
+            row = _lib_row(con, fid)
+            if row is None:
+                continue
+            if not can_all and not _lib_actor_owns(actor, row["created_by_id"]):
+                continue
+            con.execute("UPDATE library_files SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?", (fid,))
+            deleted_files += 1
+        deleted_folders = 0
+        for raw_fid in folder_ids_raw:
+            fid = int(raw_fid)
+            folder = _folder_row(con, fid)
+            if folder is None:
+                continue
+            if not can_all:
+                if not _folder_is_visible(con, fid, actor):
+                    continue
+                if _folder_delete_blocker(con, folder, actor):
+                    continue
+            deleted_files += int(con.execute(
+                "SELECT COUNT(*) FROM library_files WHERE folder_id = ? AND deleted_at IS NULL",
+                (fid,)).fetchone()[0])
+            _delete_folder_tree_con(con, fid)
+            deleted_folders += 1
+        con.commit()
+        return 200, {"deleted_files": deleted_files, "deleted_folders": deleted_folders}
     finally:
         con.close()
 
@@ -10279,6 +10427,94 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _library_bulk_request(self, path: str, method: str, query: str = "") -> bool:
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def ownership(all_perm: str, own_perm: str):
+            first = self._authorize((all_perm,))
+            if first["allowed"]:
+                return first["caller"], True
+            if first["status"] != 403:
+                gate_failure(first)
+                return None
+            second = self._authorize((own_perm,))
+            if second["allowed"]:
+                return second["caller"], False
+            if second["status"] != 403:
+                gate_failure(second)
+                return None
+            self._error(403, f"Missing permission: {own_perm} or {all_perm}")
+            return None
+
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        def build_actor(caller: dict) -> dict:
+            return {
+                "auth_enabled": bool(caller.get("auth_enabled")),
+                "has_user": bool(caller.get("has_user")),
+                "user_id": int(caller.get("user_id") or 0),
+                "read_all": caller_can("library:read_all"),
+                "update_all": caller_can("library:update_all"),
+                "update_own": caller_can("library:update_own"),
+                "delete_all": caller_can("library:delete_all"),
+                "delete_own": caller_can("library:delete_own"),
+                "clear_plate": caller_can("printers:clear_plate"),
+            }
+
+        def read_json_body():
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return None
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return None
+            return payload
+
+        base = "/api/v1/library/stats"
+        if path == base or path.startswith(base + "/"):
+            if path.rstrip("/") != base or method != "GET":
+                self._error(404, "Not Found")
+                return True
+            access = ownership("library:read_all", "library:read_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            self._result(*library_stats(build_actor(caller)))
+            return True
+        base = "/api/v1/library/files/move"
+        if path == base or path.startswith(base + "/"):
+            if path.rstrip("/") != base or method != "POST":
+                self._error(404, "Not Found")
+                return True
+            access = ownership("library:update_all", "library:update_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            payload = read_json_body()
+            if payload is None:
+                return True
+            self._result(*library_files_move(payload, build_actor(caller)))
+            return True
+        base = "/api/v1/library/bulk-delete"
+        if path == base or path.startswith(base + "/"):
+            if path.rstrip("/") != base or method != "POST":
+                self._error(404, "Not Found")
+                return True
+            access = ownership("library:delete_all", "library:delete_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            payload = read_json_body()
+            if payload is None:
+                return True
+            self._result(*library_bulk_delete(payload, build_actor(caller)))
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def _library_variant_groups_request(self, path: str, method: str, query: str = "") -> bool:
         prefix = "/api/v1/library/variant-groups"
         segs: list[str] = [s for s in path.split("/") if s][4:] if path.startswith(prefix + "/") else []
@@ -10779,6 +11015,10 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _library_request(self, path: str, method: str, query: str = "") -> bool:
+        if (path == "/api/v1/library/stats" or path.startswith("/api/v1/library/stats/")
+                or path == "/api/v1/library/files/move" or path.startswith("/api/v1/library/files/move/")
+                or path == "/api/v1/library/bulk-delete" or path.startswith("/api/v1/library/bulk-delete/")):
+            return self._library_bulk_request(path, method, query)
         if path == "/api/v1/library/variant-groups" or path.startswith("/api/v1/library/variant-groups/"):
             return self._library_variant_groups_request(path, method, query)
         if path == "/api/v1/library/tags" or path.startswith("/api/v1/library/tags/"):

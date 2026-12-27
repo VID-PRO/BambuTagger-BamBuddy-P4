@@ -18,6 +18,7 @@
 
 #include "bam_auth_internal.h"
 #include "bam_threemf.h"
+#include "esp_vfs_fat.h"
 #include "mbedtls/sha256.h"
 
 using namespace bamauth;
@@ -3042,6 +3043,260 @@ cJSON *bam_library_variant_group_delete_json(int64_t group_id, const bam_library
   }
   if (status != nullptr) *status = 204;
   return nullptr;
+}
+
+
+
+// ---- bulk operations + stats ------------------------------------------------
+
+static bool library_parse_int_array_field(const cJSON *body, const char *key, bool required,
+                                          std::vector<int64_t> *out, bool *present) {
+  out->clear();
+  *present = false;
+  const cJSON *it = cJSON_GetObjectItemCaseSensitive(body, key);
+  if (it == nullptr) return !required;
+  if (!cJSON_IsArray(it)) return false;
+  const cJSON *el = nullptr;
+  cJSON_ArrayForEach(el, it) {
+    if (!is_int_json(el)) return false;
+    out->push_back(static_cast<int64_t>(el->valuedouble));
+  }
+  *present = true;
+  return true;
+}
+
+cJSON *bam_library_stats_json(const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const bool own_only = !sees_all(actor);
+  const int64_t uid = actor_uid(actor);
+  std::string where = " WHERE f.deleted_at IS NULL";
+  if (own_only) where += (uid > 0) ? " AND f.created_by_id = " + std::to_string(uid) : " AND 1 = 0";
+  int64_t total_files = 0, total_size = 0, total_prints = 0;
+  {
+    sqlite3_stmt *st = nullptr;
+    const std::string sql =
+        "SELECT COUNT(*), COALESCE(SUM(f.file_size), 0), COALESCE(SUM(f.print_count), 0) FROM library_files f" + where +
+        ";";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      if (sqlite3_step(st) == SQLITE_ROW) {
+        total_files = sqlite3_column_int64(st, 0);
+        total_size = sqlite3_column_int64(st, 1);
+        total_prints = sqlite3_column_int64(st, 2);
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *files_by_type = cJSON_CreateObject();
+  if (files_by_type == nullptr) return nullptr;
+  {
+    const std::string sql = "SELECT f.file_type, COUNT(*) FROM library_files f" + where + " GROUP BY f.file_type;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const std::string ft = col_text(st, 0);
+        cJSON_AddNumberToObject(files_by_type, ft.empty() ? "3mf" : ft.c_str(),
+                                static_cast<double>(sqlite3_column_int64(st, 1)));
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  int64_t total_folders = 0;
+  {
+    std::set<int64_t> visible;
+    if (folder_visibility_locked(db, actor, &visible)) {
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM library_folders;", -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) total_folders = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+      }
+    } else {
+      total_folders = static_cast<int64_t>(visible.size());
+    }
+  }
+  // Disk usage of the mounted microSD volume (FATFS); zero when unavailable.
+  uint64_t disk_total = 0, disk_free = 0;
+  {
+    uint64_t t = 0, f = 0;
+    if (esp_vfs_fat_info("/sdcard", &t, &f) == ESP_OK) {
+      disk_total = t;
+      disk_free = f;
+    }
+  }
+  const uint64_t disk_used = disk_total >= disk_free ? disk_total - disk_free : 0;
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) {
+    cJSON_Delete(files_by_type);
+    return nullptr;
+  }
+  cJSON_AddNumberToObject(o, "total_files", static_cast<double>(total_files));
+  cJSON_AddNumberToObject(o, "total_folders", static_cast<double>(total_folders));
+  cJSON_AddNumberToObject(o, "total_size_bytes", static_cast<double>(total_size));
+  cJSON_AddItemToObject(o, "files_by_type", files_by_type);
+  cJSON_AddNumberToObject(o, "total_prints", static_cast<double>(total_prints));
+  cJSON_AddNumberToObject(o, "disk_free_bytes", static_cast<double>(disk_free));
+  cJSON_AddNumberToObject(o, "disk_total_bytes", static_cast<double>(disk_total));
+  cJSON_AddNumberToObject(o, "disk_used_bytes", static_cast<double>(disk_used));
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_library_files_move_json(const cJSON *body, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  std::vector<int64_t> file_ids;
+  bool present = false;
+  if (!library_parse_int_array_field(body, "file_ids", true, &file_ids, &present)) {
+    return status_error(422, "Invalid request", status);
+  }
+  bool has_folder = false;
+  int64_t folder_id = 0;
+  {
+    const cJSON *fj = cJSON_GetObjectItemCaseSensitive(body, "folder_id");
+    if (fj != nullptr && !cJSON_IsNull(fj)) {
+      if (!is_int_json(fj)) return status_error(422, "Invalid request", status);
+      folder_id = static_cast<int64_t>(fj->valuedouble);
+      has_folder = true;
+    }
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const bool can_modify_all = actor == nullptr || !actor->auth_enabled || actor->update_all;
+  if (has_folder) {
+    if (can_modify_all) {
+      FolderRow target;
+      if (!fetch_folder_locked(db, folder_id, &target)) return status_error(404, "Folder not found", status);
+    } else {
+      const char *chk = folder_writable_check_locked(db, folder_id, actor);
+      if (chk[0] == '4') return status_error(404, "Folder not found", status);
+      if (chk[0] == '3') {
+        return status_error(403, "You can only add to your own folders and folders shared with everyone", status);
+      }
+    }
+  }
+  cJSON *reasons = cJSON_CreateArray();
+  if (reasons == nullptr) return nullptr;
+  int64_t moved = 0, skipped = 0;
+  if (!exec_sql_locked("BEGIN IMMEDIATE;")) {
+    cJSON_Delete(reasons);
+    return status_error(500, "Failed to move files", status);
+  }
+  bool failed = false;
+  for (int64_t fid : file_ids) {
+    LibRow f;
+    if (!fetch_lib_locked(db, fid, &f)) continue;
+    if (!can_modify_all && !actor_is_owner(actor, f.has_creator, f.created_by_id)) {
+      skipped++;
+      cJSON *r = cJSON_CreateObject();
+      cJSON_AddNumberToObject(r, "file_id", static_cast<double>(fid));
+      cJSON_AddStringToObject(r, "code", "not_owner");
+      cJSON_AddStringToObject(r, "reason", "not the file owner");
+      cJSON_AddItemToArray(reasons, r);
+      continue;
+    }
+    // Managed -> managed moves stay DB-only in this slice (no external folders).
+    const std::string sql =
+        has_folder ? "UPDATE library_files SET folder_id = " + std::to_string(folder_id) +
+                         ", updated_at = CURRENT_TIMESTAMP WHERE id = " + std::to_string(fid) + ";"
+                   : "UPDATE library_files SET folder_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = " +
+                         std::to_string(fid) + ";";
+    if (!exec_sql_locked(sql.c_str())) {
+      failed = true;
+      break;
+    }
+    moved++;
+  }
+  if (failed || !exec_sql_locked("COMMIT;")) {
+    exec_sql_locked("ROLLBACK;");
+    cJSON_Delete(reasons);
+    return status_error(500, "Failed to move files", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) {
+    cJSON_Delete(reasons);
+    return nullptr;
+  }
+  cJSON_AddStringToObject(o, "status", "success");
+  cJSON_AddNumberToObject(o, "moved", static_cast<double>(moved));
+  cJSON_AddNumberToObject(o, "skipped", static_cast<double>(skipped));
+  cJSON_AddItemToObject(o, "skipped_reasons", reasons);
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_library_bulk_delete_json(const cJSON *body, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  std::vector<int64_t> file_ids, folder_ids;
+  bool present = false;
+  if (!library_parse_int_array_field(body, "file_ids", false, &file_ids, &present)) {
+    return status_error(422, "Invalid request", status);
+  }
+  if (!library_parse_int_array_field(body, "folder_ids", false, &folder_ids, &present)) {
+    return status_error(422, "Invalid request", status);
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const bool can_modify_all = actor == nullptr || !actor->auth_enabled || actor->delete_all;
+  int64_t deleted_files = 0, deleted_folders = 0;
+  if (!exec_sql_locked("BEGIN IMMEDIATE;")) return status_error(500, "Failed to delete files", status);
+  bool failed = false;
+  for (int64_t fid : file_ids) {
+    LibRow f;
+    if (!fetch_lib_locked(db, fid, &f)) continue;
+    if (!can_modify_all && !actor_is_owner(actor, f.has_creator, f.created_by_id)) continue;
+    // Managed files go to the trash (upstream soft delete); external files do
+    // not exist in this slice.
+    const std::string sql =
+        "UPDATE library_files SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = " +
+        std::to_string(fid) + ";";
+    if (!exec_sql_locked(sql.c_str())) {
+      failed = true;
+      break;
+    }
+    deleted_files++;
+  }
+  for (size_t i = 0; !failed && i < folder_ids.size(); i++) {
+    const int64_t fid = folder_ids[i];
+    FolderRow folder;
+    if (!fetch_folder_locked(db, fid, &folder)) continue;
+    if (!can_modify_all) {
+      if (!folder_is_visible(db, fid, actor)) continue;
+      if (!folder_delete_blocker_locked(db, folder, actor).empty()) continue;
+    }
+    {
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM library_files WHERE folder_id = ?1 AND deleted_at IS NULL;", -1,
+                             &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, fid);
+        if (sqlite3_step(st) == SQLITE_ROW) deleted_files += sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+      }
+    }
+    int sub_status = 500;
+    if (!delete_folder_tree_locked(db, fid, &sub_status)) {
+      failed = true;
+      break;
+    }
+    deleted_folders++;
+  }
+  if (failed || !exec_sql_locked("COMMIT;")) {
+    exec_sql_locked("ROLLBACK;");
+    return status_error(500, "Failed to delete files", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "deleted_files", static_cast<double>(deleted_files));
+  cJSON_AddNumberToObject(o, "deleted_folders", static_cast<double>(deleted_folders));
+  if (status != nullptr) *status = 200;
+  return o;
 }
 
 

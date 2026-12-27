@@ -2867,6 +2867,53 @@ esp_err_t library_variant_groups_delete_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- /api/v1/library stats + bulk operations (Phase 2c) --------------------
+
+esp_err_t library_stats_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/stats");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_stats_json(&actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_files_move_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files/move");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_files_move_json(doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_bulk_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/bulk-delete");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_bulk_delete_json(doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -3026,6 +3073,14 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_GET, external_links_get_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_PATCH, external_links_patch_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_DELETE, external_links_delete_handler);
+
+  // Phase 2c: library stats + bulk file operations (move, bulk delete).
+  register_uri(s_httpd, "/api/v1/library/stats", HTTP_GET, library_stats_handler);
+  register_uri(s_httpd, "/api/v1/library/stats/", HTTP_GET, library_stats_handler);
+  register_uri(s_httpd, "/api/v1/library/files/move", HTTP_POST, library_files_move_handler);
+  register_uri(s_httpd, "/api/v1/library/files/move/", HTTP_POST, library_files_move_handler);
+  register_uri(s_httpd, "/api/v1/library/bulk-delete", HTTP_POST, library_bulk_delete_handler);
+  register_uri(s_httpd, "/api/v1/library/bulk-delete/", HTTP_POST, library_bulk_delete_handler);
 
   // Phase 2c: library variant groups (CRUD + member add/remove + by-file lookup).
   register_uri(s_httpd, "/api/v1/library/variant-groups", HTTP_POST, library_variant_groups_create_handler);

@@ -281,6 +281,15 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `variant_group_name`/`variant_position`/`variant_group_editable`/`variant_elsewhere` +
   extras appended with `?with_variant_members=true`; simulator + preview `Varianten: N` +
   `tests/test_simulator_variants.py` (queue cross-model variants/photos deferred)
+- [x] Library stats + bulk operations (`GET /api/v1/library/stats`, `POST
+  /api/v1/library/files/move`, `POST /api/v1/library/bulk-delete`; schema stays v15 / 30
+  tables): read-scoped stats (`total_files`, visible `total_folders`, `total_size_bytes`,
+  `files_by_type`, `total_prints`, SD `disk_*_bytes`), move (`file_ids`, `folder_id` null =
+  root, writable-folder gate, non-owned skipped with structured `skipped_reasons`,
+  duplicates processed per occurrence), bulk delete (active files soft-deleted to trash;
+  folder ids cascade-delete their subtree, release queue references and count direct active
+  files only); ownership `library:update_all|own` / `delete_all|own`; simulator +
+  `tests/test_simulator_library_bulk.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
@@ -371,7 +380,7 @@ components/
   bam_maintenance/         Phase-2c maintenance: types, per-printer tasks, history, audit log, summary
   bam_archives/            Phase-2c print archives: 3MF ZIP/XML/JSON metadata + thumbnail extraction, archive CRUD
   bam_queue/               Phase-2c print queue: create from archives/library files, PATCH/cancel/delete/reorder, ownership gates
-  bam_library/             Phase-2c library: folders tree/CRUD + access rules, tags + bulk-assign, variant groups, managed 3MF uploads (gcode.3mf), list/get/PUT, trash/restore/purge
+  bam_library/             Phase-2c library: folders tree/CRUD + access rules, tags + bulk-assign, variant groups, stats/bulk move+delete, managed 3MF uploads (gcode.3mf), list/get/PUT, trash/restore/purge
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
   main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP
@@ -387,7 +396,7 @@ docs/
   EXTERNAL_LINKS.md        Phase-2c contract: external sidebar links CRUD + reorder, deferred badge/icon
   ARCHIVES.md              Phase-2c contract: 3MF print archives upload/metadata/ownership, deferred routes
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
-  LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, folders tree/CRUD, tags, variant groups, queue sources
+  LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, folders tree/CRUD, tags, variant groups, stats/bulk ops, queue sources
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority
@@ -404,7 +413,7 @@ upstream/inventory.json    generated file/domain inventory
 upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
-tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives/queue/library contract, incl. folders/tags/variants)
+tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives/queue/library contract, incl. folders/tags/variants/bulk ops)
 scripts/export_readme_pdf.py  headless README -> BambuTagger-BamBuddy-P4.pdf export (run before pushing)
 .upstream/                 git-ignored blobless upstream git cache
 ```
