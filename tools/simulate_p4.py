@@ -12812,6 +12812,371 @@ def finance_cost_centers_member_remove(cc_id: int, uid: int) -> tuple[int, objec
     finally:
         con.close()
 
+
+# ---- finance F2: wallet transactions & ledger ---------------------------------
+
+def _finance_tx_json(row: sqlite3.Row, balance_after: object = ...) -> dict:
+    ba = row["balance_after"] if balance_after is ... else balance_after
+    return {
+        "id": int(row["id"]),
+        "user_id": int(row["user_id"]) if row["user_id"] is not None else None,
+        "cost_center_id": int(row["cost_center_id"]) if row["cost_center_id"] is not None else None,
+        "transaction_type": row["transaction_type"],
+        "amount": float(row["amount"]),
+        "balance_after": float(ba) if ba is not None else None,
+        "description": row["description"],
+        "created_by_user_id": int(row["created_by_user_id"]) if row["created_by_user_id"] is not None else None,
+        "print_run_id": row["print_run_id"],
+        "print_archive_id": int(row["print_archive_id"]) if row["print_archive_id"] is not None else None,
+        "print_queue_id": int(row["print_queue_id"]) if row["print_queue_id"] is not None else None,
+        "created_at": _iso(row["created_at"]),
+    }
+
+
+def _finance_personal_balance(con: sqlite3.Connection, user_id: int) -> float:
+    bal = con.execute(
+        "SELECT COALESCE(SUM(t.amount), 0) FROM wallet_transactions t "
+        "LEFT JOIN cost_centers c ON c.id = t.cost_center_id "
+        "WHERE t.user_id = ? AND t.is_voided = 0 AND (t.cost_center_id IS NULL OR "
+        "(c.is_private = 1 AND c.owner_user_id = ?))", (user_id, user_id)).fetchone()[0]
+    return round(float(bal or 0.0), 2)
+
+
+def _finance_sync_wallet(con: sqlite3.Connection, user_id: int) -> None:
+    con.execute("INSERT OR IGNORE INTO user_wallets (user_id, balance) VALUES (?, 0)", (user_id,))
+    bal = _finance_personal_balance(con, user_id)
+    con.execute("UPDATE user_wallets SET balance = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+                (bal, user_id))
+
+
+def _finance_is_personal(con: sqlite3.Connection, user_id: int, cost_center_id: int | None) -> bool:
+    if cost_center_id is None:
+        return True
+    row = con.execute("SELECT is_private, owner_user_id FROM cost_centers WHERE id = ?",
+                      (cost_center_id,)).fetchone()
+    if row is None:
+        return False
+    return bool(row["is_private"]) and row["owner_user_id"] == user_id
+
+
+def _finance_repair_ledger(con: sqlite3.Connection) -> int:
+    centers = {int(r["id"]): (bool(r["is_private"]), r["owner_user_id"])
+               for r in con.execute("SELECT id, is_private, owner_user_id FROM cost_centers").fetchall()}
+    cc_running: dict[int, float] = {}
+    user_personal: dict[int, float] = {}
+    updated = 0
+    rows = con.execute(
+        "SELECT id, user_id, cost_center_id, amount, balance_after FROM wallet_transactions "
+        "WHERE is_voided = 0 ORDER BY created_at ASC, id ASC").fetchall()
+    for r in rows:
+        tx_id = int(r["id"])
+        uid = int(r["user_id"]) if r["user_id"] is not None else None
+        cid = int(r["cost_center_id"]) if r["cost_center_id"] is not None else None
+        amount = float(r["amount"] or 0.0)
+        is_private, owner = centers.get(cid, (False, None)) if cid is not None else (False, None)
+        affects_personal = uid is not None and (cid is None or (is_private and owner == uid))
+        if cid is None:
+            if uid is None:
+                continue
+            new_balance = round(user_personal.get(uid, 0.0) + amount, 2)
+            user_personal[uid] = new_balance
+        else:
+            # Cost-center entries update the global center balance; personal updates only apply
+            # when the center is the user's own private center.
+            new_balance = round(cc_running.get(cid, 0.0) + amount, 2)
+            cc_running[cid] = new_balance
+            if affects_personal and uid is not None:
+                user_personal[uid] = round(user_personal.get(uid, 0.0) + amount, 2)
+        stored = r["balance_after"]
+        if stored is None or round(float(stored), 2) != new_balance:
+            con.execute("UPDATE wallet_transactions SET balance_after = ? WHERE id = ?", (new_balance, tx_id))
+            updated += 1
+    for w in con.execute("SELECT user_id, balance FROM user_wallets").fetchall():
+        uid = int(w["user_id"])
+        bal = round(user_personal.get(uid, 0.0), 2)
+        if round(float(w["balance"] or 0.0), 2) != bal:
+            con.execute("UPDATE user_wallets SET balance = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+                        (bal, uid))
+            updated += 1
+    return updated
+
+
+def _finance_tx_row(con: sqlite3.Connection, tx_id: int) -> sqlite3.Row | None:
+    return con.execute("SELECT * FROM wallet_transactions WHERE id = ? AND is_voided = 0", (tx_id,)).fetchone()
+
+
+def finance_my_transactions(uid: int, limit: int, offset: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        user = _load_user_by_id(con, uid)
+        if user is None:
+            return 404, {"detail": "User not found"}
+        _finance_ensure_defaults(con, uid, user["username"])
+        con.commit()
+        total = int(con.execute(
+            "SELECT COUNT(*) FROM wallet_transactions WHERE user_id = ? AND is_voided = 0",
+            (uid,)).fetchone()[0])
+        rows = con.execute(
+            "SELECT * FROM wallet_transactions WHERE user_id = ? AND is_voided = 0 "
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", (uid, limit, offset)).fetchall()
+        # Running personal balance map for every non-voided personal transaction of this user.
+        running = 0.0
+        balances: dict[int, float] = {}
+        for r in con.execute(
+                "SELECT t.id, t.amount FROM wallet_transactions t "
+                "LEFT JOIN cost_centers c ON c.id = t.cost_center_id "
+                "WHERE t.user_id = ? AND t.is_voided = 0 AND (t.cost_center_id IS NULL OR "
+                "(c.is_private = 1 AND c.owner_user_id = ?)) "
+                "ORDER BY t.created_at ASC, t.id ASC", (uid, uid)).fetchall():
+            running = round(running + float(r["amount"] or 0.0), 2)
+            balances[int(r["id"])] = running
+        items = []
+        for r in rows:
+            tx_id = int(r["id"])
+            items.append(_finance_tx_json(r, balances[tx_id] if tx_id in balances else r["balance_after"]))
+        return 200, {"items": items, "total": total, "limit": limit, "offset": offset}
+    finally:
+        con.close()
+
+
+def finance_all_transactions(limit: int, offset: int, has_user_id: bool, user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        conditions = ["is_voided = 0"]
+        args: list[object] = []
+        if has_user_id:
+            if _load_user_by_id(con, int(user_id or 0)) is None:
+                return 404, {"detail": "User not found"}
+            conditions.append("user_id = ?")
+            args.append(int(user_id or 0))
+        where = " AND ".join(conditions)
+        total = int(con.execute(f"SELECT COUNT(*) FROM wallet_transactions WHERE {where}", args).fetchone()[0])
+        rows = con.execute(
+            f"SELECT * FROM wallet_transactions WHERE {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            (*args, limit, offset)).fetchall()
+        return 200, {"items": [_finance_tx_json(r) for r in rows], "total": total,
+                     "limit": limit, "offset": offset}
+    finally:
+        con.close()
+
+
+def finance_user_transactions(user_id: int, limit: int, offset: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _load_user_by_id(con, user_id) is None:
+            return 404, {"detail": "User not found"}
+        rows = con.execute(
+            "SELECT * FROM wallet_transactions WHERE user_id = ? AND is_voided = 0 "
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", (user_id, limit, offset)).fetchall()
+        return 200, [_finance_tx_json(r) for r in rows]
+    finally:
+        con.close()
+
+
+def finance_delete_transaction(tx_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _finance_tx_row(con, tx_id)
+        if row is None:
+            return 404, {"detail": "Transaction not found"}
+        con.execute("UPDATE wallet_transactions SET is_voided = 1 WHERE id = ?", (tx_id,))
+        _finance_repair_ledger(con)
+        con.commit()
+        return 200, {"status": "success"}
+    finally:
+        con.close()
+
+
+def finance_update_transaction(tx_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    checks: dict[str, object] = {}
+    for key in ("user_id", "cost_center_id"):
+        if key in payload and payload[key] is not None:
+            if not _is_int(payload[key]):
+                return 422, {"detail": "Invalid request"}
+            checks[key] = int(payload[key])
+    if "amount" in payload and payload["amount"] is not None:
+        v = payload["amount"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return 422, {"detail": "Invalid request"}
+        checks["amount"] = float(v)
+    if "description" in payload and payload["description"] is not None:
+        if not isinstance(payload["description"], str):
+            return 422, {"detail": "Invalid request"}
+        checks["description"] = payload["description"]
+    con = db_connect()
+    try:
+        row = _finance_tx_row(con, tx_id)
+        if row is None:
+            return 404, {"detail": "Transaction not found"}
+        updates: dict[str, object] = {}
+        if "user_id" in checks:
+            if _load_user_by_id(con, int(checks["user_id"])) is None:
+                return 404, {"detail": "User not found"}
+            updates["user_id"] = int(checks["user_id"])
+        if "cost_center_id" in payload:
+            if payload["cost_center_id"] is None:
+                updates["cost_center_id"] = None
+            else:
+                cc_id = int(checks["cost_center_id"])
+                if con.execute("SELECT 1 FROM cost_centers WHERE id = ?", (cc_id,)).fetchone() is None:
+                    return 404, {"detail": "Cost center not found"}
+                updates["cost_center_id"] = cc_id
+        if "amount" in checks:
+            updates["amount"] = float(checks["amount"])
+        if "description" in checks:
+            desc = str(checks["description"])
+            if not desc.endswith("(Admin edit)"):
+                desc = f"{desc} (Admin edit)"
+            updates["description"] = desc
+        if updates:
+            sets = ", ".join(f"{k} = ?" for k in updates)
+            con.execute(f"UPDATE wallet_transactions SET {sets} WHERE id = ?", (*updates.values(), tx_id))
+        _finance_repair_ledger(con)
+        con.commit()
+        fresh = _finance_tx_row(con, tx_id)
+        return 200, _finance_tx_json(fresh)
+    finally:
+        con.close()
+
+
+def finance_manual_print(payload: object, actor_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    user_id = payload.get("user_id")
+    cc_id = payload.get("cost_center_id")
+    amount = payload.get("amount")
+    if not _is_int(user_id) or not _is_int(cc_id):
+        return 422, {"detail": "Invalid request"}
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)) or float(amount) <= 0:
+        return 422, {"detail": "Invalid request"}
+    description = None
+    if "description" in payload and payload["description"] is not None:
+        if not isinstance(payload["description"], str):
+            return 422, {"detail": "Invalid request"}
+        description = payload["description"]
+    created_at = None
+    if "created_at" in payload and payload["created_at"] is not None:
+        if not isinstance(payload["created_at"], str):
+            return 422, {"detail": "Invalid request"}
+        created_at = _parse_dt_input(payload["created_at"])
+        if created_at is None:
+            return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        _finance_sync_all_defaults(con)
+        if _load_user_by_id(con, int(user_id)) is None:
+            return 404, {"detail": "User not found"}
+        if con.execute("SELECT 1 FROM cost_centers WHERE id = ?", (int(cc_id),)).fetchone() is None:
+            return 404, {"detail": "Cost center not found"}
+        if created_at is None:
+            created_at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        cur = con.execute(
+            "INSERT INTO wallet_transactions (user_id, cost_center_id, transaction_type, amount, description, "
+            "created_by_user_id, created_at) VALUES (?, ?, 'manual_adjustment', ?, ?, ?, ?)",
+            (int(user_id), int(cc_id), -abs(float(amount)), description or "Manual print charge",
+             actor_user_id, created_at))
+        _finance_repair_ledger(con)
+        con.commit()
+        fresh = _finance_tx_row(con, int(cur.lastrowid))
+        return 200, _finance_tx_json(fresh)
+    finally:
+        con.close()
+
+
+def finance_adjust_balance(target_uid: int, actor_uid: int | None, payload: object,
+                           withdraw: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    amount = payload.get("amount")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)) or float(amount) <= 0:
+        return 422, {"detail": "Invalid request"}
+    description = None
+    if "description" in payload and payload["description"] is not None:
+        if not isinstance(payload["description"], str):
+            return 422, {"detail": "Invalid request"}
+        description = payload["description"]
+    cc_id = None
+    if "cost_center_id" in payload and payload["cost_center_id"] is not None:
+        if not _is_int(payload["cost_center_id"]):
+            return 422, {"detail": "Invalid request"}
+        cc_id = int(payload["cost_center_id"])
+    con = db_connect()
+    try:
+        _finance_sync_all_defaults(con)
+        if _load_user_by_id(con, target_uid) is None:
+            return 404, {"detail": "User not found"}
+        if cc_id is not None and con.execute("SELECT 1 FROM cost_centers WHERE id = ?", (cc_id,)).fetchone() is None:
+            return 404, {"detail": "Cost center not found"}
+        tx_amount = -float(amount) if withdraw else float(amount)
+        tx_type = "withdraw" if withdraw else "deposit"
+        wallet = con.execute("SELECT balance FROM user_wallets WHERE user_id = ?", (target_uid,)).fetchone()
+        wallet_balance = float(wallet["balance"] or 0.0) if wallet is not None else 0.0
+        affects_personal = _finance_is_personal(con, target_uid, cc_id)
+        if cc_id is None:
+            new_balance = wallet_balance + tx_amount
+            if tx_amount < 0 and new_balance < 0:
+                return 400, {"detail": "Insufficient balance for withdrawal"}
+            balance_after = new_balance
+        else:
+            current_cc_balance = float(con.execute(
+                "SELECT COALESCE(SUM(amount), 0) FROM wallet_transactions "
+                "WHERE cost_center_id = ? AND is_voided = 0", (cc_id,)).fetchone()[0] or 0.0)
+            new_balance = current_cc_balance + tx_amount
+            if tx_amount < 0 and new_balance < 0:
+                return 400, {"detail": "Insufficient cost center balance for withdrawal"}
+            balance_after = new_balance
+            if tx_amount < 0 and affects_personal and wallet_balance + tx_amount < 0:
+                return 400, {"detail": "Insufficient balance for withdrawal"}
+        cur = con.execute(
+            "INSERT INTO wallet_transactions (user_id, cost_center_id, transaction_type, amount, balance_after, "
+            "description, created_by_user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+            (target_uid, cc_id, tx_type, tx_amount, balance_after, description, actor_uid))
+        _finance_sync_wallet(con, target_uid)
+        con.commit()
+        tx_row = con.execute("SELECT * FROM wallet_transactions WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+        currency = _finance_currency(con)
+        if affects_personal:
+            wr = con.execute("SELECT balance, updated_at FROM user_wallets WHERE user_id = ?",
+                             (target_uid,)).fetchone()
+            bal_resp = {"user_id": target_uid, "balance": float(wr["balance"] or 0.0), "currency": currency,
+                        "updated_at": _iso(wr["updated_at"]) if wr["updated_at"] else None}
+        else:
+            bal_resp = {"user_id": target_uid, "balance": float(balance_after), "currency": currency,
+                        "updated_at": _iso(tx_row["created_at"])}
+        return 200, {"transaction": _finance_tx_json(tx_row), "balance": bal_resp}
+    finally:
+        con.close()
+
+
+def finance_rebuild_balance_ledger() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        _finance_sync_all_defaults(con)
+        rebuilt = _finance_repair_ledger(con)
+        con.commit()
+        return 200, {"status": "success", "transactions_rebuilt": rebuilt,
+                     "message": f"Rebuilt {rebuilt} wallet ledger values"}
+    finally:
+        con.close()
+
 def _lib_find_writable_folder(con: sqlite3.Connection, name: str, parent_id: int | None,
                                   actor: dict | None) -> int | None:
     if parent_id is None:
@@ -22432,7 +22797,59 @@ class Handler(BaseHTTPRequestHandler):
                 con.close()
             return None if user is None else str(user["username"])
 
+        def int_param(key: str, default: int, minimum: int, maximum: int | None):
+            if key not in params:
+                return default
+            raw = params[key]
+            if not re.match(r"^-?\d{1,18}$", raw or ""):
+                return None
+            value = int(raw)
+            if value < minimum or (maximum is not None and value > maximum):
+                return None
+            return value
+
         if method == "GET":
+            if segs == ["me", "transactions"]:
+                caller = auth_jwt("cost_centers:read_own")
+                if caller is None:
+                    return True
+                limit = int_param("limit", 50, 1, 500)
+                offset = int_param("offset", 0, 0, None)
+                if limit is None or offset is None:
+                    self._error(422, "Invalid request")
+                    return True
+                self._result(*finance_my_transactions(int(caller["user_id"]), limit, offset))
+                return True
+            if segs == ["transactions"]:
+                caller = auth_jwt("cost_centers:read_all")
+                if caller is None:
+                    return True
+                limit = int_param("limit", 50, 1, 500)
+                offset = int_param("offset", 0, 0, None)
+                if limit is None or offset is None:
+                    self._error(422, "Invalid request")
+                    return True
+                has_uid = "user_id" in params
+                uid_val = None
+                if has_uid:
+                    if not re.match(r"^-?\d{1,18}$", params["user_id"] or ""):
+                        self._error(422, "Invalid request")
+                        return True
+                    uid_val = int(params["user_id"])
+                self._result(*finance_all_transactions(limit, offset, has_uid, uid_val))
+                return True
+            if (len(segs) == 3 and segs[0] == "users" and numeric(segs[1]) is not None
+                    and segs[2] == "transactions"):
+                caller = auth_jwt("cost_centers:read_all")
+                if caller is None:
+                    return True
+                limit = int_param("limit", 50, 1, 500)
+                offset = int_param("offset", 0, 0, None)
+                if limit is None or offset is None:
+                    self._error(422, "Invalid request")
+                    return True
+                self._result(*finance_user_transactions(int(segs[1]), limit, offset))
+                return True
             if segs == ["me", "balance"]:
                 caller = auth_jwt("cost_centers:read_own")
                 if caller is None:
@@ -22489,6 +22906,32 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "Not Found")
             return True
         if method == "POST":
+            if segs == ["transactions", "manual"]:
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                payload = read_body_object()
+                if payload is None:
+                    return True
+                self._result(*finance_manual_print(payload, int(caller["user_id"])))
+                return True
+            if segs == ["rebuild-balance-ledger"]:
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                self._result(*finance_rebuild_balance_ledger())
+                return True
+            if (len(segs) == 3 and segs[0] == "users" and numeric(segs[1]) is not None
+                    and segs[2] in ("deposit", "withdraw")):
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                payload = read_body_object()
+                if payload is None:
+                    return True
+                self._result(*finance_adjust_balance(int(segs[1]), int(caller["user_id"]), payload,
+                                                     segs[2] == "withdraw"))
+                return True
             if segs == ["cost-centers"]:
                 caller = auth_jwt("cost_centers:create")
                 if caller is None:
@@ -22511,6 +22954,15 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "Not Found")
             return True
         if method == "PATCH":
+            if len(segs) == 2 and segs[0] == "transactions" and numeric(segs[1]) is not None:
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                payload = read_body_object()
+                if payload is None:
+                    return True
+                self._result(*finance_update_transaction(int(segs[1]), payload))
+                return True
             if (len(segs) == 2 and segs[0] == "cost-centers" and numeric(segs[1]) is not None):
                 caller = auth_jwt("cost_centers:modify")
                 if caller is None:
@@ -22533,6 +22985,12 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "Not Found")
             return True
         if method == "DELETE":
+            if len(segs) == 2 and segs[0] == "transactions" and numeric(segs[1]) is not None:
+                caller = auth_jwt("cost_centers:modify")
+                if caller is None:
+                    return True
+                self._result(*finance_delete_transaction(int(segs[1])))
+                return True
             if len(segs) == 2 and segs[0] == "cost-centers" and numeric(segs[1]) is not None:
                 caller = auth_jwt("cost_centers:modify")
                 if caller is None:

@@ -558,6 +558,8 @@ batches implemented; library-file sources since the library slice)
 - [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
   client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
   file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
+- [x] Finance wallet transactions & ledger: deposit/withdraw/manual charge, transaction
+  listings/edit/void, ledger rebuild; simulator + `tests/test_simulator_finance_transactions.py`
 - [x] Finance cost centers & wallets (schema v24 / 42 tables adds `cost_centers`,
   `cost_center_members`, `user_wallets`, `wallet_transactions`, `budget_reservations`):
   user defaults, balances/currency, cost-center CRUD/budgets/members, usage/reserved math,

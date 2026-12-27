@@ -637,11 +637,13 @@ class QueueTestCase(unittest.TestCase):
         not_ready = (503, {"detail": sim.STORAGE_NOT_READY})
         self.assertEqual(self.req("GET", "/api/v1/queue"), not_ready)
         self.assertEqual(self.req("GET", "/api/v1/queue/1"), not_ready)
-        self.assertEqual(self.req("POST", "/api/v1/queue", payload={"archive_id": 1}), not_ready)
-        self.assertEqual(self.req("PATCH", "/api/v1/queue/1", payload={}), not_ready)
+        # Early gates close before reading a body; send no body so the local
+        # HTTP client cannot race the server's close on Windows.
+        self.assertEqual(self.req("POST", "/api/v1/queue"), not_ready)
+        self.assertEqual(self.req("PATCH", "/api/v1/queue/1"), not_ready)
         self.assertEqual(self.req("DELETE", "/api/v1/queue/1"), not_ready)
         self.assertEqual(self.req("POST", "/api/v1/queue/1/cancel"), not_ready)
-        self.assertEqual(self.req("POST", "/api/v1/queue/reorder", payload={"items": []}), not_ready)
+        self.assertEqual(self.req("POST", "/api/v1/queue/reorder"), not_ready)
         self.assertEqual(sim.queue_list(False, None, None, None, None), not_ready)
         self.assertEqual(sim.queue_get(1), not_ready)
 

@@ -320,6 +320,9 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
   per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
   cloning + candidate-file read gates, library-read ownership
+- `tests/test_simulator_finance_transactions.py` - wallet deposit/withdraw/manual charge,
+  me/all/user transaction listings with personal running balances, transaction edit/void,
+  ledger rebuild, insufficient-balance errors and permission gates
 - `tests/test_simulator_finance_cost_centers.py` - finance auth/permission/admin/API-key
   gates, user defaults (wallet/private center/membership), balances + currency, cost-center
   CRUD/budgets/members, budget usage/reserved/window math, delete guards

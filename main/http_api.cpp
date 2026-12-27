@@ -5817,13 +5817,58 @@ bool finance_admin_gate(httpd_req_t *req, esp_err_t *send_err) {
   return true;
 }
 
+bool finance_query_limits(httpd_req_t *req, int64_t *limit, int64_t *offset, esp_err_t *send_err) {
+  *limit = 50;
+  *offset = 0;
+  std::string v;
+  if (query_value(req, "limit", v)) {
+    if (!parse_signed_int_str(v, limit) || *limit < 1 || *limit > 500) {
+      *send_err = send_error_json(req, 422, "Invalid request");
+      return false;
+    }
+  }
+  if (query_value(req, "offset", v)) {
+    if (!parse_signed_int_str(v, offset) || *offset < 0) {
+      *send_err = send_error_json(req, 422, "Invalid request");
+      return false;
+    }
+  }
+  return true;
+}
+
 esp_err_t finance_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/finance");
   esp_err_t send_err = ESP_OK;
   int64_t id = 0;
   int status = 500;
   cJSON *resp = nullptr;
-  if (segs.size() == 2 && segs[0] == "me" && segs[1] == "balance") {
+  if (segs.size() == 2 && segs[0] == "me" && segs[1] == "transactions") {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:read_own", &caller, &send_err)) return send_err;
+    int64_t limit = 50, offset = 0;
+    if (!finance_query_limits(req, &limit, &offset, &send_err)) return send_err;
+    resp = bam_finance_my_transactions_json(caller.user_id, limit, offset, &status);
+  } else if (segs.size() == 1 && segs[0] == "transactions") {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:read_all", &caller, &send_err)) return send_err;
+    int64_t limit = 50, offset = 0;
+    if (!finance_query_limits(req, &limit, &offset, &send_err)) return send_err;
+    bool has_uid = false;
+    int64_t uid = 0;
+    std::string uv;
+    if (query_value(req, "user_id", uv)) {
+      if (!parse_signed_int_str(uv, &uid)) return send_error_json(req, 422, "Invalid request");
+      has_uid = true;
+    }
+    resp = bam_finance_all_transactions_json(limit, offset, has_uid, uid, &status);
+  } else if (segs.size() == 3 && segs[0] == "users" && parse_positive_id(segs[1], &id) &&
+             segs[2] == "transactions") {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:read_all", &caller, &send_err)) return send_err;
+    int64_t limit = 50, offset = 0;
+    if (!finance_query_limits(req, &limit, &offset, &send_err)) return send_err;
+    resp = bam_finance_user_transactions_json(id, limit, offset, &status);
+  } else if (segs.size() == 2 && segs[0] == "me" && segs[1] == "balance") {
     bam_auth_caller_t caller = {};
     if (!finance_authenticated(req, "cost_centers:read_own", &caller, &send_err)) return send_err;
     resp = bam_finance_me_balance_json(caller.user_id, &status);
@@ -5872,7 +5917,26 @@ esp_err_t finance_post_handler(httpd_req_t *req) {
   int64_t id = 0;
   int status = 500;
   cJSON *resp = nullptr;
-  if (segs.size() == 1 && segs[0] == "cost-centers") {
+  if (segs.size() == 2 && segs[0] == "transactions" && segs[1] == "manual") {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:modify", &caller, &send_err)) return send_err;
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    resp = bam_finance_manual_print_json(doc, caller.user_id, &status);
+    cJSON_Delete(doc);
+  } else if (segs.size() == 1 && segs[0] == "rebuild-balance-ledger") {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:modify", &caller, &send_err)) return send_err;
+    resp = bam_finance_rebuild_ledger_json(&status);
+  } else if (segs.size() == 3 && segs[0] == "users" && parse_positive_id(segs[1], &id) &&
+             (segs[2] == "deposit" || segs[2] == "withdraw")) {
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:modify", &caller, &send_err)) return send_err;
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    resp = bam_finance_adjust_balance_json(id, caller.user_id, segs[2] == "withdraw", doc, &status);
+    cJSON_Delete(doc);
+  } else if (segs.size() == 1 && segs[0] == "cost-centers") {
     bam_auth_caller_t caller = {};
     if (!finance_authenticated(req, "cost_centers:create", &caller, &send_err)) return send_err;
     cJSON *doc = nullptr;
@@ -5896,6 +5960,17 @@ esp_err_t finance_post_handler(httpd_req_t *req) {
 esp_err_t finance_patch_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/finance");
   int64_t id = 0;
+  if (segs.size() == 2 && segs[0] == "transactions" && parse_positive_id(segs[1], &id)) {
+    esp_err_t send_err = ESP_OK;
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:modify", &caller, &send_err)) return send_err;
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_finance_update_transaction_json(id, doc, &status);
+    cJSON_Delete(doc);
+    return send_api_result(req, resp, status, false);
+  }
   if (!(segs.size() >= 2 && segs[0] == "cost-centers" && parse_positive_id(segs[1], &id))) {
     return send_error_json(req, 404, "Not Found");
   }
@@ -5917,6 +5992,14 @@ esp_err_t finance_delete_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/finance");
   int64_t id = 0, uid = 0;
   int mode = -1;
+  if (segs.size() == 2 && segs[0] == "transactions" && parse_positive_id(segs[1], &id)) {
+    esp_err_t send_err = ESP_OK;
+    bam_auth_caller_t caller = {};
+    if (!finance_authenticated(req, "cost_centers:modify", &caller, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_finance_delete_transaction_json(id, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && segs[0] == "cost-centers" && parse_positive_id(segs[1], &id)) {
     mode = 0;
   } else if (segs.size() == 4 && segs[0] == "cost-centers" && parse_positive_id(segs[1], &id) &&

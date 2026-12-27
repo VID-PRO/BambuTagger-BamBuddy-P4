@@ -74,12 +74,28 @@ budget_used, budget_available, can_print`.
 - `budget_available` = `max(0, limit - used - reserved)` when a limit exists,
   else null.
 
-## Deferred (next finance slice)
+## Wallet transactions and ledger
 
-Wallet transaction listing/adjustment endpoints (`/finance/me/transactions`,
-`/finance/transactions*`, `/finance/users/{id}/transactions|deposit|withdraw`,
-`/finance/transactions/manual`, `/finance/rebuild-balance-ledger`), the full
-`repair_wallet_ledger_internal` rebuild, and automatic print charging at
-dispatch/completion (hardware/live print runtime) are the next slice; the
-tables and schema columns (`wallet_transactions`, `budget_reservations`) are
-already live and used for balances/budget usage.
+| Method | Path | Permission | Contract |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/finance/me/transactions?limit=&offset=` | `cost_centers:read_own` + authenticated JWT | `limit` 1..500 default 50, `offset` >= 0 default 0 (invalid -> 422). Returns `{items, total, limit, offset}` over non-voided transactions of the caller ordered `created_at DESC, id DESC`. `balance_after` on personal transactions (unassigned or caller's own private center) is recomputed as the running personal balance up to that row; shared-center rows keep the stored cost-center running balance. |
+| `GET` | `/api/v1/finance/transactions?limit=&offset=&user_id=` | `cost_centers:read_all` + authenticated JWT | Same wrapper across all users' non-voided transactions; optional `user_id` must exist (`404 User not found`) and filters rows; stored `balance_after` used. |
+| `GET` | `/api/v1/finance/users/{user_id}/transactions?limit=&offset=` | `cost_centers:read_all` + authenticated JWT | `404 User not found`; plain array of the user's non-voided transactions ordered `created_at DESC, id DESC`, paged. |
+| `POST` | `/api/v1/finance/transactions/manual` | `cost_centers:modify` + authenticated JWT | Body `ManualPrintRequest`: required `user_id`, `cost_center_id`, `amount > 0`, optional nullable `description`, `created_at` ISO datetime. `404 User not found` / `404 Cost center not found`. Stores a `manual_adjustment` with negative amount `-abs(amount)`, default description `Manual print charge`, `created_by_user_id` actor, provided timestamp (or now UTC), then rebuilds the ledger; returns `WalletTransactionResponse`. |
+| `POST` | `/api/v1/finance/users/{user_id}/deposit` | `cost_centers:modify` + authenticated JWT | Body `WalletAdjustmentRequest`: `amount > 0`, optional nullable `description`, `cost_center_id`. `404 User not found` / `404 Cost center not found`. Positive transaction; personal target gets wallet balance validation/update; shared cost center validates/updates that center's global balance. Response `{transaction, balance}`; personal transactions return the updated wallet in `balance` (currency + updated_at), shared-center transactions return the new center balance with the transaction timestamp. |
+| `POST` | `/api/v1/finance/users/{user_id}/withdraw` | `cost_centers:modify` + authenticated JWT | Same body/response as deposit with negative amount: personal wallet `400 Insufficient balance for withdrawal`; shared center `400 Insufficient cost center balance for withdrawal`; own private center checks center balance first and then personal wallet balance. |
+| `PATCH` | `/api/v1/finance/transactions/{id}` | `cost_centers:modify` + authenticated JWT | `404 Transaction not found` for missing or voided rows. Optional `user_id` (non-null applied, must exist -> `404 User not found`), `cost_center_id` (present null clears; non-null must exist -> `404 Cost center not found`), `amount` (non-null applied), `description` (non-null applied, appending ` (Admin edit)` unless already ending with it). Validation 422; ledger rebuilt afterwards; returns updated transaction. |
+| `DELETE` | `/api/v1/finance/transactions/{id}` | `cost_centers:modify` + authenticated JWT | `404 Transaction not found` if missing/voided; marks `is_voided=1` (kept as run-scoped tombstone), rebuilds ledger, returns `{"status": "success"}`. Voided rows are excluded from all listings, balances and budget usage. |
+| `POST` | `/api/v1/finance/rebuild-balance-ledger` | `cost_centers:modify` + authenticated JWT | Recomputes `balance_after` on every non-voided transaction (running personal balances for unassigned/private-owned centers, global running balance per cost center) and syncs every wallet balance; returns `{status: "success", transactions_rebuilt: N, message: "Rebuilt N wallet ledger values"}` where N counts changed transactions + changed wallets. |
+
+Transaction response fields (`WalletTransactionResponse`): `id, user_id,
+cost_center_id, transaction_type (print_charge|deposit|withdraw|manual_adjustment),
+amount, balance_after, description, created_by_user_id, print_run_id,
+print_archive_id, print_queue_id, created_at`.
+
+## Deferred
+
+Automatic print charging at dispatch/completion (hardware/live print runtime)
+and billing reservation lifecycle hooks remain follow-up work; the tables and
+schema columns (`wallet_transactions`, `budget_reservations`) are already live
+and used for balances/budget usage.

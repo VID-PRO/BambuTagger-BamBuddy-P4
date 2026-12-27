@@ -28,6 +28,17 @@ cJSON *bam_finance_cost_center_member_upsert_json(int64_t cost_center_id, const 
 cJSON *bam_finance_cost_center_delete_json(int64_t cost_center_id, int *status);
 cJSON *bam_finance_cost_center_member_remove_json(int64_t cost_center_id, int64_t user_id, int *status);
 
+cJSON *bam_finance_my_transactions_json(int64_t user_id, int64_t limit, int64_t offset, int *status);
+cJSON *bam_finance_all_transactions_json(int64_t limit, int64_t offset, bool has_user_id, int64_t user_id,
+                                         int *status);
+cJSON *bam_finance_user_transactions_json(int64_t user_id, int64_t limit, int64_t offset, int *status);
+cJSON *bam_finance_update_transaction_json(int64_t transaction_id, const cJSON *body, int *status);
+cJSON *bam_finance_manual_print_json(const cJSON *body, int64_t actor_user_id, int *status);
+cJSON *bam_finance_adjust_balance_json(int64_t target_user_id, int64_t actor_user_id, bool withdraw,
+                                       const cJSON *body, int *status);
+cJSON *bam_finance_delete_transaction_json(int64_t transaction_id, int *status);
+cJSON *bam_finance_rebuild_ledger_json(int *status);
+
 #ifdef __cplusplus
 }
 #endif

@@ -224,6 +224,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: finance wallet transactions & ledger** (`docs/FINANCE.md`):
+  me/all/user transaction lists (running personal balances), deposits/withdrawals,
+  manual print charges, transaction edit/void, `repair_wallet_ledger_internal`-equivalent
+  rebuild, insufficient balance errors; simulator +
+  `tests/test_simulator_finance_transactions.py`.
 - [x] **Phase 2c: finance cost centers & wallets** (schema v24 / 42 tables adds
       `cost_centers`, `cost_center_members`, `user_wallets`, `wallet_transactions`,
       `budget_reservations`; `components/bam_finance/`, `docs/FINANCE.md`): per-user finance
