@@ -175,6 +175,12 @@ bool bam_auth_caller_has_permission(const bam_auth_caller_t *caller, const char 
 // for API-key tokens). Fail-closed for missing/inactive principals.
 bool bam_auth_printer_scope_ids_for_principal(const char *username, int64_t api_key_id, bool *unrestricted,
                                               std::vector<int64_t> *ids);
+// Filament scope (#3522): whether user `user_id` may print with a filament
+// named by material type and/or slicer filament id (acquires the storage
+// lock). `restricted` reports whether the user is subject to any restricted
+// group (a missing/inactive user counts as restricted).
+bool bam_auth_filament_scope_allows(int64_t user_id, const char *filament_type, const char *filament_id);
+bool bam_auth_filament_scope_restricted(int64_t user_id);
 // Removes deleted printer ids from every API key's printer_ids allowlist.
 void bam_auth_drop_printers_from_api_keys(const int64_t *printer_ids, size_t count);
 #endif

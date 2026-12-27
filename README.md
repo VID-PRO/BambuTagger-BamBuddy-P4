@@ -558,6 +558,9 @@ batches implemented; library-file sources since the library slice)
 - [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
   client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
   file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
+- [x] Filament scope policies (#3522): group allow/block rules in `/auth/me` and user/API-key
+  responses (`filament_policies`), `POST /queue` 3MF requirement judging with overrides (403
+  naming blocked filaments); simulator + `tests/test_simulator_filament_scope.py`
 - [x] Printer scope filtering for WebSocket broadcasts (#1727): per-printer events filtered by
   the token principal's live scope; simulator + `tests/test_simulator_printer_scope_ws.py`
 - [x] Printer scope on the print queue (#1727): non-strict list/history/todo/clear/reorder,

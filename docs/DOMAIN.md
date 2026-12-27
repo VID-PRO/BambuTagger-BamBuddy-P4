@@ -290,8 +290,8 @@ Styled printer-location groups (#2962): the location name itself stays the free-
   validation + persistence, `/printers`, `/printer-locations`, secret visibility, delete
   cleanup), print log, maintenance, inventory AMS assignments, the print queue (see
   `docs/QUEUE.md`) and WebSocket event delivery (see `docs/REALTIME.md`) are enforced.
-  Filament rules scopes (`restrict_filaments`, `filament_rules`, `/auth/me`
-  `filament_policies`) are stored but not enforced yet.
+  Filament rules scopes are enforced in `/auth/me` + user responses and `POST /queue`
+  (`docs/AUTH.md`).
 - Inventory color catalog/suppliers/SKU settings, filament presets, K-profiles, usage history,
   spool export/import, bulk operations.
 - Queue scheduler/dispatch (queue item CRUD exists, see [QUEUE.md](QUEUE.md); location renames

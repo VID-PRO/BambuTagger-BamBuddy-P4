@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -582,6 +583,7 @@ struct QueueVariantSpec {
 struct ResolvedQueueVariant {
   int position = 0;
   int64_t library_file_id = 0;
+  std::string file_path;
   std::string target_model;
   bool has_plate = false;
   int64_t plate_id = 0;
@@ -815,14 +817,14 @@ struct ArchiveRef {
   int64_t created_by = 0;
   bool has_time = false;
   int64_t print_time = 0;
-  std::string sliced_for_model, filament_type, filename;
+  std::string sliced_for_model, filament_type, filename, file_path;
 };
 
 bool archive_lookup_locked(sqlite3 *db, int64_t archive_id, ArchiveRef *out) {
   *out = ArchiveRef{};
   sqlite3_stmt *st = nullptr;
   const char *sql =
-      "SELECT created_by_id, deleted_at, sliced_for_model, filament_type, print_time_seconds, filename "
+      "SELECT created_by_id, deleted_at, sliced_for_model, filament_type, print_time_seconds, filename, file_path "
       "FROM print_archives WHERE id = ?1 LIMIT 1;";
   if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
   sqlite3_bind_int64(st, 1, archive_id);
@@ -845,6 +847,7 @@ bool archive_lookup_locked(sqlite3 *db, int64_t archive_id, ArchiveRef *out) {
       const unsigned char *t = sqlite3_column_text(st, 5);
       out->filename = t != nullptr ? reinterpret_cast<const char *>(t) : "";
     }
+    out->file_path = col_text_local(st, 6);
   }
   sqlite3_finalize(st);
   return true;
@@ -1134,6 +1137,73 @@ bool queue_read_file(const std::string &path, std::vector<uint8_t> *out) {
   const bool ok = std::ferror(f) == 0;
   std::fclose(f);
   return ok;
+}
+
+// Judge one queue source's 3MF filaments against the creator's filament scope
+// (#3522). Overrides follow upstream judged_requirements: a slot with an
+// override is judged as the override's type and (only for a forced colour
+// match) its tray_info_idx; an overridden slot naming no filament id is
+// skipped. Returns false and fills *blocked_message on a blocked filament.
+bool queue_check_filament_source_locked(int64_t user_id, const std::string &file_path, bool has_plate, int plate_id,
+                                        const std::string &overrides_json, std::string *blocked_message) {
+  if (file_path.empty()) return true;
+  std::vector<uint8_t> bytes;
+  if (!queue_read_file(queue_full_path(file_path), &bytes) || bytes.empty()) return true;
+  const bamthreemf::FilamentRequirementsResult reqs =
+      bamthreemf::extract_filament_requirements(bytes.data(), bytes.size(), plate_id, has_plate, false);
+  if (reqs.filaments.empty()) return true;
+  cJSON *overrides = nullptr;
+  if (!overrides_json.empty()) {
+    overrides = cJSON_ParseWithLength(overrides_json.data(), overrides_json.size());
+    if (overrides != nullptr && !cJSON_IsArray(overrides)) {
+      cJSON_Delete(overrides);
+      overrides = nullptr;
+    }
+  }
+  std::map<int64_t, const cJSON *> by_slot;
+  if (overrides != nullptr) {
+    const cJSON *ov = nullptr;
+    cJSON_ArrayForEach(ov, overrides) {
+      if (!cJSON_IsObject(ov)) continue;
+      const cJSON *slot = field(ov, "slot_id");
+      if (!is_int_json(slot)) continue;
+      by_slot[static_cast<int64_t>(slot->valuedouble)] = ov;
+    }
+  }
+  std::set<std::string> blocked_names;
+  for (const auto &req : reqs.filaments) {
+    std::string judged_type = req.type;
+    std::string judged_id = req.tray_info_idx;
+    const auto it = by_slot.find(static_cast<int64_t>(req.slot_id));
+    if (it != by_slot.end()) {
+      const cJSON *ov = it->second;
+      const cJSON *force = field(ov, "force_color_match");
+      const cJSON *tray = field(ov, "tray_info_idx");
+      std::string fid;
+      if (cJSON_IsTrue(force) && cJSON_IsString(tray) && tray->valuestring != nullptr) {
+        fid = trim_copy_local(tray->valuestring);
+      }
+      if (fid.empty()) continue;
+      const cJSON *type = field(ov, "type");
+      judged_type = (cJSON_IsString(type) && type->valuestring != nullptr) ? type->valuestring : "";
+      judged_id = fid;
+    }
+    if (filament_scope_allows_locked(user_id, judged_type.c_str(), judged_id.c_str())) continue;
+    const std::string kind = trim_copy_local(judged_type);
+    const std::string ident = trim_copy_local(judged_id);
+    if (!kind.empty() && !ident.empty()) blocked_names.insert(kind + " (" + ident + ")");
+    else if (!kind.empty()) blocked_names.insert(kind);
+    else if (!ident.empty()) blocked_names.insert(ident);
+  }
+  if (overrides != nullptr) cJSON_Delete(overrides);
+  if (blocked_names.empty()) return true;
+  std::string names;
+  for (const auto &name : blocked_names) {
+    if (!names.empty()) names += ", ";
+    names += name;
+  }
+  *blocked_message = "Your group can't print with: " + names;
+  return false;
 }
 
 bool queue_is_regular_file(const std::string &path) {
@@ -1676,6 +1746,7 @@ bool resolve_queue_variants_locked(sqlite3 *db, const std::vector<QueueVariantSp
     ResolvedQueueVariant rv;
     rv.position = position++;
     rv.library_file_id = spec.library_file_id;
+    rv.file_path = file_path;
     rv.target_model = model;
     rv.has_plate = spec.has_plate;
     rv.plate_id = spec.plate_id;
@@ -2648,6 +2719,31 @@ cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, 
     filament_csv = archive.filament_type;
     has_cached_time = archive.has_time;
     cached_time = archive.print_time;
+  }
+  // Filament scope (#3522): check the source file's filaments against the
+  // creator's restricted groups before any queue/batch row is written.
+  const int64_t filament_uid = actor_user_id(actor);
+  if (filament_uid > 0 && filament_scope_restricted_locked(filament_uid)) {
+    std::string blocked_message;
+    if (!is_variants) {
+      const std::string &source_path = use_library ? lib.file_path : archive.file_path;
+      const int src_plate = plate_id > 0 ? static_cast<int>(plate_id) : 0;
+      const bool src_has_plate = plate_id > 0;
+      std::string src_overrides;
+      if ((!target_model.empty() || has_printer) && has_overrides) src_overrides = overrides_json;
+      if (!queue_check_filament_source_locked(filament_uid, source_path, src_has_plate, src_plate, src_overrides,
+                                              &blocked_message)) {
+        return status_error(403, blocked_message.c_str(), status);
+      }
+    } else {
+      for (const auto &rv : resolved_variants) {
+        const std::string src_overrides = rv.has_overrides ? rv.overrides : std::string();
+        if (!queue_check_filament_source_locked(filament_uid, rv.file_path, rv.has_plate,
+                                                static_cast<int>(rv.plate_id), src_overrides, &blocked_message)) {
+          return status_error(403, blocked_message.c_str(), status);
+        }
+      }
+    }
   }
   if (!is_variants) {
     const std::string gate_model = !canonical_model.empty() ? canonical_model : printer_model;

@@ -1109,12 +1109,24 @@ def _load_user(con: sqlite3.Connection, column: str, needle: str) -> dict | None
         "password_changed_at": row["password_changed_at"],
     }
     groups = con.execute(
-        "SELECT g.id, g.name, g.permissions FROM groups g JOIN user_groups ug ON ug.group_id = g.id "
+        "SELECT g.id, g.name, g.permissions, g.restrict_filaments, g.filament_rule_mode, g.filament_rules "
+        "FROM groups g JOIN user_groups ug ON ug.group_id = g.id "
         "WHERE ug.user_id = ? ORDER BY g.name",
         (user["id"],),
     ).fetchall()
     permissions: set[str] = set()
+    filament_groups: list[dict] = []
     for group in groups:
+        try:
+            rules_parsed = json.loads(group["filament_rules"]) if group["filament_rules"] else []
+        except (TypeError, json.JSONDecodeError):
+            rules_parsed = []
+        filament_groups.append({
+            "name": group["name"],
+            "restrict_filaments": bool(group["restrict_filaments"]),
+            "mode": group["filament_rule_mode"] if group["filament_rule_mode"] in ("allow", "block") else "block",
+            "rules": [r for r in rules_parsed if isinstance(r, dict)] if isinstance(rules_parsed, list) else [],
+        })
         raw = group["permissions"]
         if not raw:
             continue
@@ -1125,9 +1137,112 @@ def _load_user(con: sqlite3.Connection, column: str, needle: str) -> dict | None
         if isinstance(parsed, list):
             permissions.update(item for item in parsed if isinstance(item, str))
     user["groups"] = [{"id": int(g["id"]), "name": g["name"]} for g in groups]
+    user["filament_groups"] = filament_groups
     user["permissions"] = sorted(permissions)
     user["is_admin"] = user["role"] == "admin" or any(g["name"] == "Administrators" for g in groups)
     return user
+
+
+def _canonical_filament_type(ftype: str | None) -> str:
+    upper = (ftype or "").upper()
+    if upper in ("PA-CF", "PA12-CF", "PAHT-CF"):
+        return "PA-CF"
+    return upper
+
+
+def _filament_policies_for_user(user: dict | None) -> list[dict] | None:
+    """UserResponse.filament_policies: None = unrestricted, else restricted groups."""
+    if user is None or user.get("is_admin"):
+        return None
+    policies: list[dict] = []
+    for group in user.get("filament_groups") or []:
+        if not group.get("restrict_filaments"):
+            continue
+        policies.append({
+            "group": group["name"],
+            "mode": group["mode"],
+            "rules": [{"match": r.get("match"), "value": r.get("value")} for r in (group.get("rules") or [])
+                      if r.get("match") in ("material", "filament_id") and isinstance(r.get("value"), str)
+                      and r.get("value").strip()],
+        })
+    return policies if policies else None
+
+
+def _filament_policy_allows(mode: str, rules: list[dict], ftype: str | None, fid: str | None) -> bool:
+    wanted_type = _canonical_filament_type((ftype or "").strip().upper())
+    wanted_id = (fid or "").strip().upper()
+    hit = False
+    for rule in rules:
+        value = str(rule.get("value") or "").strip()
+        if not value:
+            continue
+        if rule.get("match") == "material":
+            if wanted_type and wanted_type == _canonical_filament_type(value.upper()):
+                hit = True
+                break
+        else:
+            if wanted_id and wanted_id == value.upper():
+                hit = True
+                break
+    return hit if mode == "allow" else not hit
+
+
+def _filament_scope_allows(scope: list[dict] | None, ftype: str | None, fid: str | None) -> bool:
+    if scope is None:
+        return True
+    if not (ftype or "").strip() and not (fid or "").strip():
+        return True
+    return any(_filament_policy_allows(p.get("mode", "block"), p.get("rules") or [], ftype, fid) for p in scope)
+
+
+def _filament_scope_for_actor(con: sqlite3.Connection, actor: dict | None) -> list[dict] | None:
+    """resolve_user_id_filament_scope: None = unrestricted, [] = restricted none."""
+    if not actor or not actor.get("auth_enabled"):
+        return None
+    uid = _queue_actor_user(actor)
+    if uid <= 0:
+        return None
+    user = _load_user_by_id(con, uid)
+    if user is None or not user["is_active"]:
+        return []
+    return _filament_policies_for_user(user)
+
+
+def _filament_describe(entry: dict) -> str:
+    kind = str(entry.get("type") or "").strip()
+    ident = str(entry.get("tray_info_idx") or "").strip()
+    if kind and ident:
+        return f"{kind} ({ident})"
+    return kind or ident
+
+
+def _judged_filament_requirements(requirements: list[dict], overrides: object) -> list[dict]:
+    by_slot: dict[int, dict] = {}
+    if isinstance(overrides, list):
+        for ov in overrides:
+            if isinstance(ov, dict) and _is_int(ov.get("slot_id")):
+                by_slot[int(ov["slot_id"])] = ov
+    judged: list[dict] = []
+    for req in requirements:
+        sid = req.get("slot_id")
+        ov = by_slot.get(sid) if _is_int(sid) else None
+        if ov is None:
+            judged.append(req)
+            continue
+        fid = str(ov.get("tray_info_idx") or "").strip() if ov.get("force_color_match") else ""
+        if fid:
+            judged.append({**req, "type": ov.get("type", ""), "tray_info_idx": fid})
+    return judged
+
+
+def _check_filament_scope(scope: list[dict] | None, requirements: list[dict]) -> tuple[int, dict] | None:
+    if scope is None:
+        return None
+    blocked = [r for r in requirements if not _filament_scope_allows(scope, r.get("type"), r.get("tray_info_idx"))]
+    if not blocked:
+        return None
+    names = sorted({_filament_describe(r) for r in blocked})
+    return 403, {"detail": "Your group can't print with: " + ", ".join(names)}
 
 
 def _user_to_response(user: dict) -> dict:
@@ -1144,7 +1259,7 @@ def _user_to_response(user: dict) -> dict:
         "auth_source": user["auth_source"],
         "groups": user["groups"],
         "permissions": user["permissions"],
-        "filament_policies": None,
+        "filament_policies": _filament_policies_for_user(user),
         "created_at": created,
     }
 
@@ -1633,7 +1748,7 @@ def _api_key_me_response(key: dict, owner: dict | None) -> dict:
         "auth_source": owner["auth_source"] if owner is not None else "local",
         "groups": [],
         "permissions": _api_key_effective_permissions(key, owner),
-        "filament_policies": None,
+        "filament_policies": _filament_policies_for_user(owner) if owner is not None else None,
         "created_at": _iso(key["created_at"]),
     }
 
@@ -2227,11 +2342,14 @@ def _clean_filament_rules(rules: object) -> list[dict] | None:
         if match not in ("material", "filament_id") or not isinstance(value, str):
             return None
         value = value.strip()
+        if match == "material":
+            value = value.upper()
         if not value or len(value) > 64:
             return None
-        if (match, value) in seen:
+        key = (match, value.upper())
+        if key in seen:
             continue
-        seen.add((match, value))
+        seen.add(key)
         cleaned.append({"match": match, "value": value})
     return cleaned
 
@@ -16793,6 +16911,7 @@ def _resolve_queue_variants(con: sqlite3.Connection, specs: list[dict],
         resolved.append({
             "position": position,
             "library_file_id": int(lf["id"]),
+            "file_path": lf["file_path"],
             "target_model": model,
             "plate_id": spec["plate_id"],
             "ams_mapping": spec["ams_mapping"],
@@ -16967,9 +17086,10 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
         filament_csv = ""
         cached_time = None
         base_clears = False
+        queue_file_path: str | None = None
         if use_library:
             lf = con.execute(
-                "SELECT created_by_id, deleted_at, filename, thumbnail_path, file_metadata, clears_plate "
+                "SELECT created_by_id, deleted_at, filename, file_path, thumbnail_path, file_metadata, clears_plate "
                 "FROM library_files WHERE id = ?", (library_file_id,)).fetchone()
             if lf is None or lf["deleted_at"] is not None:
                 return 404, {"detail": "Library file not found"}
@@ -16978,6 +17098,7 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
                     and lf["created_by_id"] == _queue_actor_user(actor)
                 if not actor.get("can_library_read_all") and not owns:
                     return 404, {"detail": "Library file not found"}
+            queue_file_path = lf["file_path"]
             lf_meta = {}
             if lf["file_metadata"]:
                 try:
@@ -16995,7 +17116,7 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
         elif not is_variants:
             ar = con.execute(
                 "SELECT created_by_id, deleted_at, sliced_for_model, filament_type, print_time_seconds, filename, "
-                "printer_id FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+                "file_path, printer_id FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
             if ar is None or ar["deleted_at"] is not None \
                     or not _archive_allows_scope(con, archive_id, ar["printer_id"], scope):
                 return 404, {"detail": "Archive not found"}
@@ -17006,12 +17127,39 @@ def queue_create(payload: object, actor: dict) -> tuple[int, object]:
                     return 404, {"detail": "Archive not found"}
                 if not (actor.get("can_archive_reprint_all") or (owns and actor.get("can_archive_reprint_own"))):
                     return 403, {"detail": "Permission archives:reprint_own or archives:reprint_all required"}
+            queue_file_path = ar["file_path"]
             sliced_for = ar["sliced_for_model"] or ""
             filament_csv = ar["filament_type"] or ""
             cached_time = ar["print_time_seconds"]
         if is_variants:
             estimates = [v["print_time_seconds"] for v in variant_values if v["print_time_seconds"]]
             cached_time = min(estimates) if estimates else None
+        filament_scope = _filament_scope_for_actor(con, actor)
+        if filament_scope is not None:
+            sources: list[tuple[str | None, int | None, object]] = []
+            if not is_variants and queue_file_path:
+                kept_overrides = payload.get("filament_overrides") if (target_model or has_printer) else None
+                sources.append((queue_file_path, plate_id if plate_id > 0 else None, kept_overrides))
+            elif is_variants:
+                for v in variant_values:
+                    ov_raw = v.get("filament_overrides")
+                    try:
+                        ov_parsed = json.loads(ov_raw) if isinstance(ov_raw, str) and ov_raw else None
+                    except (TypeError, json.JSONDecodeError):
+                        ov_parsed = None
+                    sources.append((v.get("file_path"), v.get("plate_id"), ov_parsed))
+            for src_path, src_plate, src_overrides in sources:
+                if not src_path:
+                    continue
+                try:
+                    content = (SIM_DATA / src_path).read_bytes()
+                except OSError:
+                    continue
+                reqs = _filament_requirements_from_bytes(content, src_plate, False)["filaments"]
+                checked = _check_filament_scope(filament_scope,
+                                                _judged_filament_requirements(reqs, src_overrides))
+                if checked is not None:
+                    return checked
         gate_model = canonical or printer_model or ""
         mismatch = _queue_gcode_mismatch(sliced_for, gate_model)
         if mismatch and not is_variants:

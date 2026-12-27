@@ -224,6 +224,14 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: filament scope policies** (upstream #3522, `docs/AUTH.md` +
+      `docs/QUEUE.md`): group rule cleaning (material uppercase, case-insensitive dedupe),
+      `UserResponse.filament_policies` for JWT `/auth/me`, `/users` list/get/create/update and
+      API-key `/auth/me` (owner policies), admin/unrestricted -> null, allow/block/canonical
+      material (PA-CF family) + filament-id matching, inactive user fail-closed (only
+      unidentified filaments allowed); `POST /queue` requirement extraction from archive/library
+      3MF files + variants with scheduler-equivalent override judging and 403 `Your group can't
+      print with: ...`; simulator + `tests/test_simulator_filament_scope.py`.
 - [x] **Phase 2c: printer scope filtering for WebSocket broadcasts** (upstream #1727,
       `docs/REALTIME.md`): per-client principal scope (JWT user or API-key ws token, fail-closed)
       re-resolved from the DB on every broadcast; events with numeric `printer_id` (top-level
@@ -579,7 +587,7 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
       fingerprints, AMS labels); remaining printer-scope filtering on archives/library/
-      projects/remaining inventory/filament endpoints and filament rule policies.
+      projects/remaining inventory/filament endpoints.
 - [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library
       files/folders core (schema v13, `docs/ARCHIVES.md`, `docs/QUEUE.md`, `docs/LIBRARY.md`);
       remaining: slicer → server upload flow, library sweeper,

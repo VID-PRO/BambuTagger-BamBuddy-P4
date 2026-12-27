@@ -162,7 +162,9 @@ Protected routes so far:
   `400 Invalid printers: <sorted missing ids>`, stored in `group_printers` sorted/deduped;
   omitted/`null` keeps the existing list, `[]` clears it), `locations` (trimmed, unique,
   ≤100 chars), `restrict_filaments`, `filament_rule_mode` (`allow`/`block`),
-  `filament_rules` (`{match: material|filament_id, value}` trimmed/deduped, ≤64 chars).
+  `filament_rules` (`{match: material|filament_id, value}` trimmed/deduped case-insensitively,
+  ≤64 chars; `material` values are stored uppercase; empty rules with mode `block` block every
+  identifiable filament, with `allow` allow none).
 - System groups (Administrators, Operators, Viewers) cannot be renamed, deleted or have their
   permissions changed; Administrators cannot be restricted (`400 Administrators always see
   every printer` / `Administrators can always use every filament`).
@@ -448,8 +450,22 @@ not in the public `/api/v1/settings` subset.
   target/variant jobs are refused to restricted API keys) and WebSocket event delivery
   (per-printer events filtered by the token principal's scope, re-resolved per broadcast).
   Remaining route families (archives/library/projects/remaining inventory/filament endpoints)
-  and filament rules policies (`/auth/me` `filament_policies` stays `null`) are follow-up
-  slices.
+  are follow-up slices.
+- **Filament rules policies (#3522) are enforced**: `UserResponse.filament_policies` (JWT
+  `/auth/me`, `/users` list/get/create/update, and API-key `/auth/me` using its owner) reports
+  `null` when the user is admin or in no `restrict_filaments` group, else one
+  `{group, mode, rules}` entry per restricted group (mode invalid/missing -> `block`). A
+  filament is allowed when any policy allows it: `material` matches equality on the upper-cased
+  canonical type (PA-CF / PA12-CF / PAHT-CF are equivalent; PETG does not match PETG-CF),
+  `filament_id` matches case-insensitive exact id; a filament with neither type nor id is
+  always allowed; an inactive/deleted user allows only such unidentified filaments.
+  `POST /api/v1/queue` judges each file's 3MF filament requirements (and every variant file for
+  cross-model jobs) with `filament_overrides` applied like the scheduler (an override with
+  `force_color_match=true` and a `tray_info_idx` is judged as the override `type`/id, other
+  overrides remove that slot from judging); blocked requirements answer `403 Your group can't
+  print with: <TYPE (ID)|TYPE|ID, ...>` (unique, sorted). The actor's owner id is used for API
+  keys; auth-off and ownerless keys are unrestricted. Scheduler-side holds stay deferred (no
+  live scheduler on the P4).
 - `expires_at` inputs accept SQLite/ISO-8601 UTC datetimes (optionally with fractional
   seconds/`Z`/`+00:00`); non-UTC offsets are not converted. `PATCH` cannot clear an expiry
   (same as upstream's `if data.expires_at is not None`).

@@ -462,7 +462,8 @@ cJSON *group_to_json_locked(const GroupRow &g, bool include_users) {
 }
 
 // Cleans/validates filament rules (upstream clean_rules: trimmed non-empty
-// values, valid match kinds, duplicates removed).
+// values, material values upper-cased, valid match kinds, duplicates removed
+// by (match, upper(value))).
 bool clean_filament_rules(const cJSON *rules_in, std::string *out_json, bool *invalid) {
   *invalid = false;
   *out_json = "[]";
@@ -490,12 +491,13 @@ bool clean_filament_rules(const cJSON *rules_in, std::string *out_json, bool *in
       *invalid = true;
       break;
     }
-    const std::string value = trim_copy(value_j->valuestring);
+    std::string value = trim_copy(value_j->valuestring);
+    if (match == "material") value = to_upper_ascii(value);
     if (value.empty() || value.size() > 64) {
       *invalid = true;
       break;
     }
-    if (!seen.insert({match, value}).second) continue;
+    if (!seen.insert({match, to_upper_ascii(value)}).second) continue;
     cJSON *rule = cJSON_CreateObject();
     cJSON_AddStringToObject(rule, "match", match.c_str());
     cJSON_AddStringToObject(rule, "value", value.c_str());
@@ -1004,7 +1006,7 @@ cJSON *api_key_me_json(const ApiKeyRow &key, const UserRow *owner) {
   cJSON_AddArrayToObject(obj, "groups");
   cJSON *perms = cJSON_AddArrayToObject(obj, "permissions");
   for (const auto &p : effective) cJSON_AddItemToArray(perms, cJSON_CreateString(p.c_str()));
-  cJSON_AddNullToObject(obj, "filament_policies");
+  add_filament_policies_to_json(obj, owner);
   cJSON_AddStringToObject(obj, "created_at", to_iso_datetime(key.created_at).c_str());
   return obj;
 }
@@ -2659,6 +2661,30 @@ bool printer_scope_for_principal_impl(const char *username, int64_t api_key_id, 
   return true;
 }
 
+bool filament_scope_allows_locked(int64_t user_id, const char *filament_type, const char *filament_id) {
+  if (user_id <= 0 || !is_auth_enabled_locked()) return true;
+  const std::string ftype = filament_type != nullptr ? filament_type : "";
+  const std::string fid = filament_id != nullptr ? filament_id : "";
+  const bool identifiable = !trim_copy(ftype).empty() || !trim_copy(fid).empty();
+  UserRow user;
+  if (!load_user_by_id_locked(user_id, user) || !user.is_active) return !identifiable;
+  if (user.is_admin()) return true;
+  const std::vector<FilamentPolicyInfo> policies = user_filament_policies(user);
+  if (policies.empty()) return true;
+  if (!identifiable) return true;
+  for (const auto &policy : policies) {
+    if (filament_policy_allows(policy, ftype, fid)) return true;
+  }
+  return false;
+}
+
+bool filament_scope_restricted_locked(int64_t user_id) {
+  if (user_id <= 0 || !is_auth_enabled_locked()) return false;
+  UserRow user;
+  if (!load_user_by_id_locked(user_id, user) || !user.is_active) return true;
+  return user_has_filament_restrictions(user);
+}
+
 }  // namespace bamauth
 
 bool bam_auth_printer_scope_ids_locked(const bam_auth_caller_t *caller, bool *unrestricted,
@@ -2684,4 +2710,14 @@ bool bam_auth_printer_scope_ids_for_principal(const char *username, int64_t api_
                                               std::vector<int64_t> *ids) {
   bamauth::DbLock lock;
   return bamauth::printer_scope_for_principal_impl(username, api_key_id, unrestricted, ids);
+}
+
+bool bam_auth_filament_scope_allows(int64_t user_id, const char *filament_type, const char *filament_id) {
+  bamauth::DbLock lock;
+  return bamauth::filament_scope_allows_locked(user_id, filament_type, filament_id);
+}
+
+bool bam_auth_filament_scope_restricted(int64_t user_id) {
+  bamauth::DbLock lock;
+  return bamauth::filament_scope_restricted_locked(user_id);
 }

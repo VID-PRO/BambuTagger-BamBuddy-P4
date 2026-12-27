@@ -117,6 +117,11 @@ inline std::string to_lower_ascii(std::string s) {
   return s;
 }
 
+inline std::string to_upper_ascii(std::string s) {
+  for (char &c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  return s;
+}
+
 inline std::string bool_text(bool v) { return v ? "true" : "false"; }
 
 inline std::string trim_copy(const std::string &s) {
@@ -704,6 +709,9 @@ inline int session_max_minutes_locked() {
 struct GroupInfo {
   int64_t id = 0;
   std::string name;
+  bool restrict_filaments = false;
+  std::string filament_rule_mode;
+  std::string filament_rules_json;
 };
 
 struct UserRow {
@@ -736,6 +744,99 @@ struct UserRow {
   }
 };
 
+// ---- filament scope (#3522) ------------------------------------------------
+
+struct FilamentRuleInfo {
+  std::string match;
+  std::string value;
+};
+
+struct FilamentPolicyInfo {
+  std::string group;
+  std::string mode;
+  std::vector<FilamentRuleInfo> rules;
+};
+
+inline std::string canonical_filament_type(const std::string &raw) {
+  const std::string upper = to_upper_ascii(raw);
+  if (upper == "PA-CF" || upper == "PA12-CF" || upper == "PAHT-CF") return "PA-CF";
+  return upper;
+}
+
+inline std::string normalized_filament_rule_mode(const std::string &mode) {
+  return (mode == "allow" || mode == "block") ? mode : "block";
+}
+
+// Stored rules filtered to valid cleaned entries (match kind + non-empty value).
+inline std::vector<FilamentRuleInfo> parse_filament_rules_json(const std::string &raw) {
+  std::vector<FilamentRuleInfo> rules;
+  if (raw.empty()) return rules;
+  cJSON *arr = cJSON_ParseWithLength(raw.data(), raw.size());
+  if (arr == nullptr) return rules;
+  if (cJSON_IsArray(arr)) {
+    const cJSON *item = nullptr;
+    cJSON_ArrayForEach(item, arr) {
+      if (item == nullptr || !cJSON_IsObject(item)) continue;
+      const cJSON *match_j = cJSON_GetObjectItemCaseSensitive(item, "match");
+      const cJSON *value_j = cJSON_GetObjectItemCaseSensitive(item, "value");
+      if (!cJSON_IsString(match_j) || match_j->valuestring == nullptr) continue;
+      if (!cJSON_IsString(value_j) || value_j->valuestring == nullptr) continue;
+      const std::string match = match_j->valuestring;
+      if (match != "material" && match != "filament_id") continue;
+      if (trim_copy(value_j->valuestring).empty()) continue;
+      FilamentRuleInfo rule;
+      rule.match = match;
+      rule.value = value_j->valuestring;
+      rules.push_back(rule);
+    }
+  }
+  cJSON_Delete(arr);
+  return rules;
+}
+
+inline bool user_has_filament_restrictions(const UserRow &u) {
+  if (u.is_admin()) return false;
+  for (const auto &g : u.groups) {
+    if (g.restrict_filaments) return true;
+  }
+  return false;
+}
+
+inline std::vector<FilamentPolicyInfo> user_filament_policies(const UserRow &u) {
+  std::vector<FilamentPolicyInfo> policies;
+  if (u.is_admin()) return policies;
+  for (const auto &g : u.groups) {
+    if (!g.restrict_filaments) continue;
+    FilamentPolicyInfo policy;
+    policy.group = g.name;
+    policy.mode = normalized_filament_rule_mode(g.filament_rule_mode);
+    policy.rules = parse_filament_rules_json(g.filament_rules_json);
+    policies.push_back(policy);
+  }
+  return policies;
+}
+
+inline bool filament_policy_allows(const FilamentPolicyInfo &policy, const std::string &ftype,
+                                   const std::string &fid) {
+  const std::string wanted_type = canonical_filament_type(to_upper_ascii(trim_copy(ftype)));
+  const std::string wanted_id = to_upper_ascii(trim_copy(fid));
+  bool hit = false;
+  for (const auto &rule : policy.rules) {
+    const std::string value = trim_copy(rule.value);
+    if (value.empty()) continue;
+    if (rule.match == "material") {
+      if (!wanted_type.empty() && wanted_type == canonical_filament_type(to_upper_ascii(value))) {
+        hit = true;
+        break;
+      }
+    } else if (!wanted_id.empty() && wanted_id == to_upper_ascii(value)) {
+      hit = true;
+      break;
+    }
+  }
+  return policy.mode == "allow" ? hit : !hit;
+}
+
 inline void load_user_row_locked(sqlite3_stmt *st, UserRow &out) {
   out = UserRow{};
   out.id = sqlite3_column_int64(st, 0);
@@ -767,17 +868,24 @@ inline void load_user_row_locked(sqlite3_stmt *st, UserRow &out) {
   if (db == nullptr) return;
   sqlite3_stmt *gs = nullptr;
   const char *sql =
-      "SELECT g.id, g.name, g.permissions FROM groups g "
+      "SELECT g.id, g.name, g.permissions, g.restrict_filaments, g.filament_rule_mode, g.filament_rules FROM groups g "
       "JOIN user_groups ug ON ug.group_id = g.id WHERE ug.user_id = ?1 ORDER BY g.name;";
   if (sqlite3_prepare_v2(db, sql, -1, &gs, nullptr) != SQLITE_OK) return;
   sqlite3_bind_int64(gs, 1, out.id);
   std::vector<std::string> perms;
+  const auto group_text = [&](int idx) -> std::string {
+    const unsigned char *t = sqlite3_column_text(gs, idx);
+    return t != nullptr ? std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(gs, idx)))
+                        : std::string();
+  };
   while (sqlite3_step(gs) == SQLITE_ROW) {
     GroupInfo g;
     g.id = sqlite3_column_int64(gs, 0);
-    const unsigned char *name = sqlite3_column_text(gs, 1);
-    g.name.assign(name != nullptr ? reinterpret_cast<const char *>(name) : "",
-                  static_cast<size_t>(sqlite3_column_bytes(gs, 1)));
+    g.name = group_text(1);
+    g.restrict_filaments = sqlite3_column_int(gs, 3) != 0;
+    g.filament_rule_mode = group_text(4);
+    g.filament_rules_json = group_text(5);
+    if (g.filament_rules_json.empty()) g.filament_rules_json = "[]";
     out.groups.push_back(g);
     if (sqlite3_column_type(gs, 2) != SQLITE_NULL) {
       const unsigned char *ptext = sqlite3_column_text(gs, 2);
@@ -847,6 +955,39 @@ inline bool load_user_by_id_locked(int64_t id, UserRow &out) {
   return found;
 }
 
+// Adds UserResponse.filament_policies: null when unrestricted (null user,
+// admin, or no group with restrict_filaments), otherwise one policy per
+// restricted group in group order (mirrors upstream filament_policies_for).
+inline void add_filament_policies_to_json(cJSON *obj, const UserRow *u) {
+  cJSON *policies = nullptr;
+  if (u != nullptr && !u->is_admin()) {
+    for (const auto &g : u->groups) {
+      if (!g.restrict_filaments) continue;
+      if (policies == nullptr) policies = cJSON_CreateArray();
+      if (policies == nullptr) break;
+      cJSON *policy = cJSON_CreateObject();
+      if (policy == nullptr) continue;
+      cJSON_AddStringToObject(policy, "group", g.name.c_str());
+      const std::string mode = normalized_filament_rule_mode(g.filament_rule_mode);
+      cJSON_AddStringToObject(policy, "mode", mode.c_str());
+      cJSON *rules = cJSON_AddArrayToObject(policy, "rules");
+      for (const auto &r : parse_filament_rules_json(g.filament_rules_json)) {
+        cJSON *rule = cJSON_CreateObject();
+        if (rule == nullptr) continue;
+        cJSON_AddStringToObject(rule, "match", r.match.c_str());
+        cJSON_AddStringToObject(rule, "value", r.value.c_str());
+        cJSON_AddItemToArray(rules, rule);
+      }
+      cJSON_AddItemToArray(policies, policy);
+    }
+  }
+  if (policies != nullptr) {
+    cJSON_AddItemToObject(obj, "filament_policies", policies);
+  } else {
+    cJSON_AddNullToObject(obj, "filament_policies");
+  }
+}
+
 // Mirrors upstream _user_to_response / UserResponse field order.
 inline cJSON *user_to_json(const UserRow &u) {
   cJSON *obj = cJSON_CreateObject();
@@ -872,7 +1013,7 @@ inline cJSON *user_to_json(const UserRow &u) {
   }
   cJSON *perms = cJSON_AddArrayToObject(obj, "permissions");
   for (const auto &p : u.permissions) cJSON_AddItemToArray(perms, cJSON_CreateString(p.c_str()));
-  cJSON_AddNullToObject(obj, "filament_policies");
+  add_filament_policies_to_json(obj, &u);
   cJSON_AddStringToObject(obj, "created_at", to_iso_datetime(u.created_at).c_str());
   return obj;
 }
@@ -964,5 +1105,10 @@ void drop_api_key_tokens_locked(int64_t api_key_id);
 std::string api_key_usable_prefix_locked(int64_t api_key_id);
 // Whether the API key with this id still passes `perm` (key flags + owner).
 bool api_key_token_permission_ok_locked(int64_t api_key_id, const std::string &perm);
+
+// Filament-scope helpers implemented in bam_auth_admin.cpp; the `_locked`
+// variants expect the storage mutex to be held already.
+bool filament_scope_allows_locked(int64_t user_id, const char *filament_type, const char *filament_id);
+bool filament_scope_restricted_locked(int64_t user_id);
 
 }  // namespace bamauth

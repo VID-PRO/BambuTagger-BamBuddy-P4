@@ -160,7 +160,11 @@ to its queue rows via the `print_queue.archive_id` foreign key.
   printer of a model`); todo lists only in-scope printers and reports `can_start=false` for
   model jobs of restricted API keys; batch list/get/update/ungroup/delete/dispatch answer
   `404 Batch not found` when any member is pinned to an out-of-scope printer; created batch
-  dispatch clones are re-checked against the dispatcher's scope. Library-file
+  dispatch clones are re-checked against the dispatcher's scope. **Filament scope (#3522):**
+  `POST /queue` (including variants and archive/library sources) extracts the file's filament
+  requirements from the 3MF, applies the job's `filament_overrides` like the scheduler and
+  refuses filaments disallowed by the creator's restricted group policies with `403 Your group
+  can't print with: <filaments>` (see `docs/AUTH.md`). Library-file
   queue sources (`library_file_id`) exist since the library-files slice (`docs/LIBRARY.md`);
   `library_file_name`/`library_file_thumbnail` and metadata engine fields are filled for them.
   Bulk `POST /api/v1/library/files/add-to-queue` creates pending items from many library files
@@ -171,7 +175,7 @@ to its queue rows via the `print_queue.archive_id` foreign key.
 - **No print defaults from settings**: absent print options default to `auto`/`true`/`false`
   (upstream may take them from Settings -> Print Queue).
 - **No per-plate time re-extraction** on `plate_id` PATCH (cached archive time stays).
-- **Filament scope is not enforced yet**; printer scope is enforced as described above.
+- Printer and filament scopes are enforced as described above.
 - **Projects/cost centers/finance budgets** not implemented: `project_id` -> `404 Project not
   found`, `cost_center_id`/`estimated_cost` accepted but stored `null`; `batch_id` -> `404
   Batch not found`.
