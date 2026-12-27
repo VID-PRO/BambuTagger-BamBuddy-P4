@@ -41,7 +41,7 @@ and configuration). Only a small boot/recovery NVS partition stays in flash. Det
 
 ### Web-UI-Simulation (Host, ohne ESP32-P4)
 
-Der aktuelle Server (Phase 2b) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
+Der aktuelle Server (Phase 2, Software-Slices) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
 Health-API, SQLite-Status, Settings, Auth-Kern mit TOTP-2FA (inkl. QR-PNG), ws/media-Token,
 Admin-APIs (API-Keys, Benutzer, Gruppen, Permission-Gate) und Domain-APIs (Drucker, Lagerorte,
 Spulen-Inventar, Filament-Katalog, AMS-Slot-Zuweisungen und Drucker-Standorte):
@@ -75,7 +75,7 @@ Filament-Katalog/AMS-Zuweisungen, Drucker-Standorten, API-Antwort, SD-Layout und
 
 Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 
-## Current state — Phase 2b (storage, auth & domain foundation)
+## Current state — Phase 2 (2a/2b + 2c software slices; hardware verification & live printer connectivity open)
 
 ### Phase 0 (bootstrap) — done
 
@@ -322,8 +322,8 @@ batches implemented; library-file sources since the library slice)
   `default_*_cali`, `default_vibration_cali`, `default_layer_inspect`, `default_timelapse`),
   review gate `manual_start`, inherited `clears_plate`, max-position append across all queue
   rows; structured 400 when nothing was added; 3MF plate/filament helpers in `bam_threemf`;
-  simulator + `tests/test_simulator_library_add_to_queue.py` (notifications/WS job-added and
-  printer-scope restrictions deferred)
+  simulator + `tests/test_simulator_library_add_to_queue.py` (notifications/WS job-added
+  deferred; printer scope added in a later slice)
 - [x] Library folder lookups + markdown readme (`GET /api/v1/library/folders/by-project/{id}`,
   `/by-archive/{id}`, `/folders/{id}/readme`; schema stays v15 / 30 tables): project/archive
   folder lists as `FolderResponse` arrays filtered by read visibility (`by-archive` returns
@@ -636,13 +636,13 @@ batches implemented; library-file sources since the library slice)
   `tests/test_simulator_archive_plate_preview.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
-- [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
-  `get_status` replies, assignment auto-configure), archive merge/search/stats +
-  `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
-  runtime cross-model variant resolution (+ toasts), library variant-group queue matching,
-  external folders/sweeper/non-3MF files, remaining media/print routes, filament-requirements
-  slicer preview/geometry/additive-nozzle extras, printer/filament scope enforcement including
-  archives/projects and WS event filtering
+- [ ] Phase 2c remaining hardware/companion work: MQTT/FTPS printer connectivity and live
+  telemetry (`printer_status`/`get_status`, assignment auto-configure, live queue
+  dispatch/scheduler/start/stop against real printers), camera/WLED/drying/plate detection,
+  background library/archive sweepers, notifications/cloud/HA/Spoolman, server-side
+  slicing/geometry preview/STL/PDF thumbnails, remaining media routes for library/printer
+  images/icons and runtime variant dispatch (all host-feasible Phase 2c software slices are
+  implemented in firmware + simulator)
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 

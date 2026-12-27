@@ -231,7 +231,9 @@ class AddToQueueTestCase(unittest.TestCase):
                          (400, {"detail": "Invalid JSON body"}))
         self.assertEqual(self.req("POST", "/api/v1/library/files/add-to-queue", raw_body=b"[]")[:2],
                          (422, {"detail": "Invalid request"}))
-        self.assertEqual(self.req("POST", "/api/v1/library/files/add-to-queue/extra", payload={"file_ids": [1]})[:2],
+        # Unknown subpath: bodyless so the 404 (body not read) cannot race the
+        # local HTTP client on Windows.
+        self.assertEqual(self.req("POST", "/api/v1/library/files/add-to-queue/extra")[:2],
                          (404, {"detail": "Not Found"}))
         # Batch-level targeting errors.
         self.assertEqual(self.add({"file_ids": [x1c_file["id"]], "printer_id": x1c["id"],

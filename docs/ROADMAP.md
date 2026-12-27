@@ -79,7 +79,7 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
 **Exit criteria:** credentials/auth flow works; settings persist across reboot on SD; SPA
 loads from SD and talks to the ported API; core jobs survive network loss.
 
-## Phase 2 — Printers & core inventory (2a + 2b + WS + maintenance done, 2c rest open)
+## Phase 2 — Printers & core inventory (2a + 2b + 2c software slices done; hardware/live printer work open)
 
 - [x] **Phase 2a: domain foundation** (`components/bam_domain`, contract in `docs/DOMAIN.md`):
       - printers CRUD (`/api/v1/printers`, `/api/v1/printers/{id}`; subset of upstream fields,
@@ -113,7 +113,7 @@ loads from SD and talks to the ported API; core jobs survive network loss.
         `printer_locations_changed`, `printer_plates_changed`; filament catalog stays silent
       - simulator implements a real stdlib RFC 6455 server with per-broadcast token/permission
         re-validation; `tests/test_simulator_websocket.py`; no initial `printer_status` frames
-        and no printer-scope filtering yet
+        (printer-scope filtering added in a later slice)
 - [x] **Phase 2c second slice: maintenance tracking** (`components/bam_maintenance`, contract in
       `docs/MAINTENANCE.md`):
       - types CRUD with 9 seeded default types (`restore-defaults`, system name/description
@@ -169,8 +169,8 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `used_g`/slicer flags), settings-driven `default_*` print options + `confirm_outcome`,
       review-gated `manual_start`, inherited `clears_plate`, max-position append across all
       queue rows, structured 400 when nothing was added; `bam_threemf` plate/filament helpers;
-      simulator + `tests/test_simulator_library_add_to_queue.py`; job-added announcements and
-      printer-scope restrictions deferred.
+      simulator + `tests/test_simulator_library_add_to_queue.py`; job-added announcements
+      deferred and printer scope added in a later slice.
 - [x] **Phase 2c: library folder lookups + markdown readme**
       (`GET /api/v1/library/folders/by-project/{id}`, `/by-archive/{id}`,
       `/folders/{id}/readme`, `docs/LIBRARY.md`): visible `FolderResponse` arrays ordered by
@@ -289,7 +289,8 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer-delete cleanup of API-key ids; `/api/v1/printer-locations` scoped list counts,
       mixed-location `403`, delete intersection, scoped assign; printer `access_code` only for
       auth-off/admin/JWT with `printers:update`; simulator + `tests/test_simulator_printer_scope.py`.
-      Remaining route families + WebSocket scope filtering + filament policies follow.
+      Remaining route families, WebSocket scope filtering and filament policies were completed
+      in later slices.
 - [x] **Phase 2c: external library folders + scanning** (`POST
       /api/v1/library/folders/external`, `POST /api/v1/library/folders/{id}/scan`,
       `docs/LIBRARY.md`): allowlist/reserved-path validation + disabled default, shared
@@ -664,8 +665,10 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
    `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
    printer/spool inventory flow on the device.
-3. Phase 2c rest: MQTT/FTPS printer connectivity, status/telemetry endpoints, assignment
-   auto-configure, 3MF archive ingestion, queue, `/api/v1/ws` live printer status/scope
-   filtering + media routes using the Phase-1e token helpers; Phase 1e rest: email OTP,
-   password reset.
+3. Phase 2c remaining hardware/companion work: MQTT/FTPS printer connectivity,
+   status/telemetry endpoints, assignment auto-configure, live queue scheduler/dispatch/
+   start/stop against real printers, camera/WLED/drying/plate detection, background sweepers
+   and notifications, server-side slicing/geometry previews/STL/PDF thumbnails and remaining
+   library/printer media routes; Phase 1e rest: email OTP, password reset, SMTP/LDAP/OIDC,
+   `user_totp.secret` encryption.
 4. Add API conformance fixtures and CI artifact upload for the P4 firmware.

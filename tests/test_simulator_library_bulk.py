@@ -255,7 +255,9 @@ class LibraryBulkTestCase(unittest.TestCase):
         # Empty list is valid (moves nothing) and trailing slash alias works.
         self.assertEqual(self.req("POST", "/api/v1/library/files/move/", payload={"file_ids": []}),
                          (200, {"status": "success", "moved": 0, "skipped": 0, "skipped_reasons": []}))
-        self.assertEqual(self.req("POST", "/api/v1/library/files/move/extra", payload={"file_ids": []}),
+        # Unknown subpath: bodyless so the 404 (body not read) cannot race the
+        # local HTTP client on Windows.
+        self.assertEqual(self.req("POST", "/api/v1/library/files/move/extra"),
                          (404, {"detail": "Not Found"}))
         # Folder counts follow the move.
         status, tree = self.req("GET", "/api/v1/library/folders")
@@ -306,7 +308,9 @@ class LibraryBulkTestCase(unittest.TestCase):
             self.assertEqual(self.bulk(payload), (422, {"detail": "Invalid request"}), bad)
         self.assertEqual(self.req("POST", "/api/v1/library/bulk-delete", raw_body=b"{bad")[:2],
                          (400, {"detail": "Invalid JSON body"}))
-        self.assertEqual(self.req("POST", "/api/v1/library/bulk-delete/extra", payload={}),
+        # Unknown subpath: bodyless so the 404 (body not read) cannot race the
+        # local HTTP client on Windows.
+        self.assertEqual(self.req("POST", "/api/v1/library/bulk-delete/extra"),
                          (404, {"detail": "Not Found"}))
 
         # Files: unknown ignored, managed files soft-deleted to trash.

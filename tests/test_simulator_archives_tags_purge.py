@@ -222,9 +222,11 @@ class ArchiveTagsPurgeTestCase(unittest.TestCase):
                          (400, {"detail": "Invalid JSON body"}))
         self.assertEqual(self.req("PUT", "/api/v1/archives/tags/PLA", raw_body=b"[]")[:2],
                          (422, {"detail": "Invalid request"}))
-        self.assertEqual(self.req("PUT", "/api/v1/archives/tags/", payload={"new_name": "x"})[:2],
+        # Unknown tag paths: bodyless so the early 404 cannot race the local
+        # HTTP client on Windows.
+        self.assertEqual(self.req("PUT", "/api/v1/archives/tags/")[:2],
                          (404, {"detail": "Not Found"}))
-        self.assertEqual(self.req("PUT", "/api/v1/archives/tags/PLA/extra", payload={"new_name": "x"})[:2],
+        self.assertEqual(self.req("PUT", "/api/v1/archives/tags/PLA/extra")[:2],
                          (404, {"detail": "Not Found"}))
 
         # Rename trims the new name; same name and unknown tags are no-ops.
