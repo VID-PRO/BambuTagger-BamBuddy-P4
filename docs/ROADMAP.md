@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive search fallback** (`GET /archives/search`, `POST /archives/search/rebuild-index`):
+      LIKE search across print_name/filename/tags/notes/designer/filament_type with
+      printer/project/status/limit/offset and ownership gates, index rebuild count message;
+      simulator + `tests/test_simulator_archive_search.py`.
 - [x] **Phase 2c: archive QR code** (`GET /archives/{id}/qrcode`): media-token/ownership
       gate, archive download URL, ECC-M QR PNG (box 10, border 2; default natural size,
       resized otherwise), RFC 6266 filename, size validation; simulator +

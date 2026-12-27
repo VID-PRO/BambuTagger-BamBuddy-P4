@@ -2546,6 +2546,48 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
     return httpd_resp_send(req, reinterpret_cast<const char *>(png.data()), png.size());
   }
+  if (segs.size() == 1 && segs[0] == "search") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    std::string q_raw;
+    if (!query_value(req, "q", q_raw)) return send_error_json(req, 422, "Invalid request");
+    const std::string q = url_decode_path(q_raw);
+    size_t chars = 0;
+    for (unsigned char c : q) {
+      if ((c & 0xC0) != 0x80) chars++;
+    }
+    if (chars < 2) return send_error_json(req, 422, "Invalid request");
+    auto query_int = [&req](const char *name, bool *present, int64_t *out) -> bool {
+      std::string v;
+      if (!query_value(req, name, v)) {
+        *present = false;
+        return true;
+      }
+      *present = true;
+      v = bamauth::trim_copy(v);
+      if (!v.empty() && v[0] == '+') v.erase(0, 1);
+      return parse_signed_int_str(v, out);
+    };
+    bool has_printer = false, has_project = false, has_limit = false, has_offset = false;
+    int64_t printer_id = 0, project_id = 0, limit64 = 50, offset64 = 0;
+    if (!query_int("printer_id", &has_printer, &printer_id) ||
+        !query_int("project_id", &has_project, &project_id) ||
+        !query_int("limit", &has_limit, &limit64) || !query_int("offset", &has_offset, &offset64)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    int limit = limit64 < 0 ? -1 : (limit64 > 2147483647 ? 2147483647 : static_cast<int>(limit64));
+    int offset = offset64 < 0 ? 0 : (offset64 > 2147483647 ? 2147483647 : static_cast<int>(offset64));
+    std::string status_raw;
+    const bool has_status = query_value(req, "status", status_raw);
+    const std::string status = has_status ? url_decode_path(status_raw) : std::string();
+    const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+    int status_code = 500;
+    cJSON *resp = bam_archives_search_json(q.c_str(), has_printer, printer_id, has_project, project_id,
+                                           has_status ? status.c_str() : nullptr, owner, limit, offset,
+                                           &status_code);
+    return send_api_result(req, resp, status_code, false);
+  }
   if (segs.size() == 1 && segs[0] == "no-3mf-warning") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -2816,6 +2858,14 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
 esp_err_t archives_post_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   if (segs.size() == 1 && segs[0] == "upload") return archives_upload_handler(req);
+  if (segs.size() == 2 && segs[0] == "search" && segs[1] == "rebuild-index") {
+    static const char *const perms[] = {"archives:update_all"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_archives_rebuild_search_index_json(&status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 1 && segs[0] == "purge") {
     static const char *const perms[] = {"archives:purge"};
     esp_err_t send_err = ESP_OK;

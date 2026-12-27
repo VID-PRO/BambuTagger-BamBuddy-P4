@@ -5805,6 +5805,49 @@ def archives_get(archive_id: int) -> tuple[int, object]:
         con.close()
 
 
+def archives_search(q: str, has_printer: bool, printer_id: int | None, has_project: bool, project_id: int | None,
+                    status_filter: str | None, owner_user_id: int | None, limit: int,
+                    offset: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    fields = ("print_name", "filename", "tags", "notes", "designer", "filament_type")
+    pattern = f"%{q}%"
+    sql = (f"SELECT {_ARCHIVE_COLUMNS} FROM print_archives WHERE deleted_at IS NULL AND ("
+           + " OR ".join(f"LOWER(COALESCE({f}, '')) LIKE LOWER(?)" for f in fields) + ")")
+    args: list[object] = [pattern] * len(fields)
+    if has_printer:
+        sql += " AND printer_id = ?"
+        args.append(printer_id)
+    if has_project:
+        sql += " AND project_id = ?"
+        args.append(project_id)
+    if status_filter is not None:
+        sql += " AND status = ?"
+        args.append(status_filter)
+    if owner_user_id is not None:
+        sql += " AND created_by_id = ?"
+        args.append(owner_user_id)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    args.extend([limit, offset])
+    con = db_connect()
+    try:
+        rows = con.execute(sql, args).fetchall()
+        return 200, [_archive_to_json(r) for r in rows]
+    finally:
+        con.close()
+
+
+def archives_rebuild_search_index() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        count = int(con.execute("SELECT COUNT(*) FROM print_archives").fetchone()[0])
+    finally:
+        con.close()
+    return 200, {"message": f"Search index rebuilt with {count} entries"}
+
+
 def archives_create(content: bytes, filename: str, has_printer: bool, printer_id: int | None,
                     prefer_filename: bool, created_by_id: int | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
@@ -12241,6 +12284,32 @@ class Handler(BaseHTTPRequestHandler):
             return not (value.isdigit() and int(value) > 0)
 
         if method == "GET":
+            if segs == ["search"]:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if "q" not in params or len(params.get("q", "")) < 2:
+                    self._error(422, "Invalid request")
+                    return True
+                q = params["q"]
+                try:
+                    has_printer = "printer_id" in params
+                    printer_id = int(params["printer_id"]) if has_printer else None
+                    has_project = "project_id" in params
+                    project_id = int(params["project_id"]) if has_project else None
+                    limit = int(params.get("limit", "50"))
+                    offset = int(params.get("offset", "0"))
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                limit = -1 if limit < 0 else min(limit, 2147483647)
+                offset = 0 if offset < 0 else min(offset, 2147483647)
+                status_filter = params["status"] if "status" in params else None
+                owner = None if read_all else (archive_user(caller) or -1)
+                self._result(*archives_search(q, has_printer, printer_id, has_project, project_id, status_filter,
+                                              owner, limit, offset))
+                return True
             if segs == ["tags"]:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:
@@ -12929,6 +12998,13 @@ class Handler(BaseHTTPRequestHandler):
                 ws_broadcast_archive_updated(ws_pid)
             return True
         if method == "POST":
+            if segs == ["search", "rebuild-index"]:
+                res = self._authorize(("archives:update_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*archives_rebuild_search_index())
+                return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "reprint":
                 res = self._authorize(("queue:create",))
                 if not res["allowed"]:

@@ -462,6 +462,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   QR PNG over the archive download URL (ECC M, box 10, border 2; default natural size,
   resized for other `size` values), RFC 6266 filename, size validation; simulator +
   `tests/test_simulator_archive_qrcode.py`
+- [x] Archive search fallback (`GET /api/v1/archives/search`, `POST /api/v1/archives/search/rebuild-index`):
+  LIKE search across print_name/filename/tags/notes/designer/filament_type with
+  printer/project/status/paging filters and ownership gates; rebuild-index count message;
+  simulator + `tests/test_simulator_archive_search.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

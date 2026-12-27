@@ -19,6 +19,15 @@ esp_err_t bam_archives_init(const char *data_dir);
 cJSON *bam_archives_list_json(bool has_printer_filter, int64_t printer_id, int64_t owner_user_id, int limit,
                               int offset, int *status);
 cJSON *bam_archives_get_json(int64_t archive_id, int *status);
+// GET /archives/search: LIKE fallback across print_name/filename/tags/notes/designer/
+// filament_type (case-insensitive substring; schema has no FTS5 table on the P4).
+// owner_user_id 0 = all owners, -1 = own-only caller without a user (no rows).
+cJSON *bam_archives_search_json(const char *q, bool has_printer_filter, int64_t printer_id, bool has_project_filter,
+                                int64_t project_id, const char *status_filter, int64_t owner_user_id, int limit,
+                                int offset, int *status);
+// POST /archives/search/rebuild-index: no FTS table exists, returns the upstream
+// message with the print_archives row count.
+cJSON *bam_archives_rebuild_search_index_json(int *status);
 cJSON *bam_archives_update_json(int64_t archive_id, const cJSON *body, int *status);
 cJSON *bam_archives_delete_json(int64_t archive_id, bool purge_stats, int *status);
 cJSON *bam_archives_favorite_json(int64_t archive_id, int *status);

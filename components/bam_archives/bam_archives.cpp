@@ -460,6 +460,83 @@ cJSON *bam_archives_get_json(int64_t archive_id, int *status) {
   return o;
 }
 
+cJSON *bam_archives_search_json(const char *q, bool has_printer_filter, int64_t printer_id, bool has_project_filter,
+                                int64_t project_id, const char *status_filter, int64_t owner_user_id, int limit,
+                                int offset, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  const bool owner_filter = owner_user_id != 0;
+  const std::string pattern = std::string("%") + (q != nullptr ? q : "") + "%";
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    std::string sql = std::string("SELECT ") + kArchiveCols + " FROM print_archives WHERE deleted_at IS NULL AND ("
+                      "LOWER(COALESCE(print_name, '')) LIKE LOWER(?1) OR "
+                      "LOWER(COALESCE(filename, '')) LIKE LOWER(?1) OR "
+                      "LOWER(COALESCE(tags, '')) LIKE LOWER(?1) OR "
+                      "LOWER(COALESCE(notes, '')) LIKE LOWER(?1) OR "
+                      "LOWER(COALESCE(designer, '')) LIKE LOWER(?1) OR "
+                      "LOWER(COALESCE(filament_type, '')) LIKE LOWER(?1)) ";
+    int idx = 1;
+    const int printer_param = has_printer_filter ? ++idx : 0;
+    if (has_printer_filter) sql += "AND printer_id = ?" + std::to_string(printer_param) + " ";
+    const int project_param = has_project_filter ? ++idx : 0;
+    if (has_project_filter) sql += "AND project_id = ?" + std::to_string(project_param) + " ";
+    const int status_param = (status_filter != nullptr) ? ++idx : 0;
+    if (status_filter != nullptr) sql += "AND status = ?" + std::to_string(status_param) + " ";
+    const int owner_param = owner_filter ? ++idx : 0;
+    if (owner_filter) sql += "AND created_by_id = ?" + std::to_string(owner_param) + " ";
+    const int limit_param = ++idx;
+    const int offset_param = ++idx;
+    sql += "ORDER BY created_at DESC, id DESC LIMIT ?" + std::to_string(limit_param) + " OFFSET ?" +
+           std::to_string(offset_param) + ";";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, pattern.c_str(), static_cast<int>(pattern.size()), SQLITE_TRANSIENT);
+      if (has_printer_filter) sqlite3_bind_int64(st, printer_param, printer_id);
+      if (has_project_filter) sqlite3_bind_int64(st, project_param, project_id);
+      if (status_filter != nullptr) sqlite3_bind_text(st, status_param, status_filter, -1, SQLITE_TRANSIENT);
+      if (owner_filter) sqlite3_bind_int64(st, owner_param, owner_user_id);
+      sqlite3_bind_int(st, limit_param, limit);
+      sqlite3_bind_int(st, offset_param, offset);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        ArchiveRow a;
+        load_archive_row(st, a);
+        cJSON_AddItemToArray(arr, archive_to_json(a));
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
+}
+
+cJSON *bam_archives_rebuild_search_index_json(int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  int64_t count = 0;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM print_archives;", -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to rebuild index", status);
+    }
+    if (sqlite3_step(st) == SQLITE_ROW) count = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  const std::string msg = "Search index rebuilt with " + std::to_string(count) + " entries";
+  cJSON_AddStringToObject(o, "message", msg.c_str());
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
 cJSON *bam_archives_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename,
                                          bool has_printer_id, int64_t printer_id, bool prefer_filename_for_name,
                                          int64_t created_by_id, int *status) {
