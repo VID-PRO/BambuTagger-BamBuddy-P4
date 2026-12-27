@@ -322,6 +322,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   unknown ids, non-pending/ownership skips, printer rebind/mismatch/same-printer/null-printer
   resolution clearing, message composition, review-gate and clears_plate pre-check permissions,
   own-only/update-all/API-key gates and SD-missing paths
+- `tests/test_simulator_archive_source.py` - source 3MF upload validation/replacement/path
+  sanitizing, plain and named source downloads (bytes, content type, dispositions), source
+  delete/clear/missing disk, capabilities source precedence/fallback, update/delete/read
+  ownership and API-key scopes, SD-missing paths
 - `tests/test_simulator_archive_warning.py` - no-3mf fallback warning truthiness, reason
   priority chain, malformed/null extra_data, 30-day window, soft-deleted rows, own-only/read-all
   visibility, API-key scopes and SD-missing paths

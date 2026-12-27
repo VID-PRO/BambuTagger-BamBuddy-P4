@@ -12261,6 +12261,37 @@ class Handler(BaseHTTPRequestHandler):
                     "variable_layer_height": req["variable_layer_height"],
                 })
                 return True
+            if len(segs) in (2, 3) and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                con = db_connect()
+                try:
+                    srow = con.execute("SELECT source_3mf_path FROM print_archives WHERE id = ?",
+                                       (archive_id,)).fetchone()
+                finally:
+                    con.close()
+                rel = srow["source_3mf_path"] if srow is not None else None
+                if not rel:
+                    self._error(404, "No source 3MF attached to this archive")
+                    return True
+                spath = SIM_DATA / rel
+                if not spath.is_file():
+                    self._error(404, "Source 3MF file not found on disk")
+                    return True
+                disp = os.path.basename(rel)
+                if len(segs) == 3:
+                    disp = unquote(segs[2])
+                    if not disp.endswith(".3mf"):
+                        disp += ".3mf"
+                safe = "".join(ch for ch in disp if ord(ch) >= 0x20 and ord(ch) != 0x7F and ch not in '"\\')
+                send_binary(spath.read_bytes(), "application/vnd.ms-package.3dmanufacturing-3dmodel+xml", {
+                    "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
+                return True
             if len(segs) == 1 and segs[0] == "no-3mf-warning":
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:
@@ -12288,9 +12319,36 @@ class Handler(BaseHTTPRequestHandler):
                 if not caps["valid_zip"]:
                     self._error(400, "Invalid 3MF file")
                     return True
-                self._result(200, {"has_model": caps["has_model"], "has_gcode": caps["has_gcode"],
-                                   "has_source": False, "build_volume": caps["build_volume"],
-                                   "filament_colors": caps["filament_colors"]})
+                has_model, has_source = caps["has_model"], False
+                volume = {"x": 256, "y": 256, "z": 256}
+                colors: list[str] = []
+                con = db_connect()
+                try:
+                    srow = con.execute("SELECT source_3mf_path FROM print_archives WHERE id = ?",
+                                       (archive_id,)).fetchone()
+                finally:
+                    con.close()
+                srel = srow["source_3mf_path"] if srow is not None else None
+                if srel and (SIM_DATA / srel).is_file():
+                    has_source = True
+                    scaps = _archive_capabilities((SIM_DATA / srel).read_bytes())
+                    if scaps["has_model"]:
+                        has_model = True
+                    if scaps["filament_colors"]:
+                        colors = list(scaps["filament_colors"])
+                    sv = scaps["build_volume"]
+                    if sv["x"] != 256 or sv["y"] != 256 or sv["z"] != 256:
+                        volume = dict(sv)
+                if not has_model and caps["has_model"]:
+                    has_model = True
+                cv = caps["build_volume"]
+                if volume["x"] == 256 and volume["y"] == 256 and (cv["x"] != 256 or cv["y"] != 256 or cv["z"] != 256):
+                    volume = dict(cv)
+                if not colors:
+                    colors = list(caps["filament_colors"])
+                self._result(200, {"has_model": has_model, "has_gcode": caps["has_gcode"],
+                                   "has_source": has_source, "build_volume": volume,
+                                   "filament_colors": colors})
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] in ("duplicates", "similar"):
                 archive_id = int(segs[0])
@@ -12483,6 +12541,31 @@ class Handler(BaseHTTPRequestHandler):
             self._result(*archives_update(archive_id, payload))
             return True
         if method == "DELETE":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source":
+                archive_id = int(segs[0])
+                access = ownership("archives:delete_all", "archives:delete_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                con = db_connect()
+                try:
+                    srow = con.execute("SELECT source_3mf_path FROM print_archives WHERE id = ?",
+                                       (archive_id,)).fetchone()
+                    rel = srow["source_3mf_path"] if srow is not None else None
+                    if not rel:
+                        self._error(404, "No source 3MF attached to this archive")
+                        return True
+                    spath = SIM_DATA / rel
+                    if spath.is_file():
+                        spath.unlink()
+                    con.execute("UPDATE print_archives SET source_3mf_path = NULL WHERE id = ?", (archive_id,))
+                    con.commit()
+                finally:
+                    con.close()
+                self._result(200, {"status": "deleted"})
+                return True
             if len(segs) == 2 and segs[0] == "tags":
                 res = self._authorize(("archives:update_all",))
                 if not res["allowed"]:
@@ -12522,6 +12605,72 @@ class Handler(BaseHTTPRequestHandler):
                 if payload is None:
                     return True
                 self._result(*archive_purge_execute(payload))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source":
+                archive_id = int(segs[0])
+                access = ownership("archives:update_all", "archives:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                if length > _ARCHIVE_MAX_UPLOAD:
+                    self._error(413, "File too large")
+                    return True
+                raw = self.rfile.read(length)
+                upload = None
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " + self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                        b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                    if message.is_multipart():
+                        for part in message.get_payload():
+                            if part.get_param("name", header="content-disposition") == "file":
+                                upload = (part.get_filename(), part.get_payload(decode=True))
+                                break
+                except Exception:
+                    upload = None
+                if upload is None or upload[0] is None or upload[1] is None:
+                    self._error(400, "Invalid request body")
+                    return True
+                raw_name = str(upload[0]).replace("\\", "/")
+                safe = raw_name.rsplit("/", 1)[-1]
+                if not safe or not safe.endswith(".3mf"):
+                    self._error(400, "File must be a .3mf file")
+                    return True
+                if len(upload[1]) < 4 or upload[1][:4] != b"PK\x03\x04":
+                    self._error(400, _LIB_INVALID_ZIP)
+                    return True
+                con = db_connect()
+                try:
+                    arow = con.execute("SELECT file_path, source_3mf_path FROM print_archives WHERE id = ?",
+                                       (archive_id,)).fetchone()
+                    if arow is None:
+                        self._error(404, "Archive not found")
+                        return True
+                    base_dir = os.path.dirname(arow["file_path"] or "archives/x").replace("\\", "/")
+                    source_dir = (base_dir + "/source") if base_dir else "archive/no_source/" + str(archive_id)
+                    rel = source_dir + "/" + safe
+                    target = SIM_DATA / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    old_rel = arow["source_3mf_path"]
+                    if old_rel:
+                        old_path = SIM_DATA / old_rel
+                        if old_path.is_file():
+                            old_path.unlink()
+                    target.write_bytes(upload[1])
+                    con.execute("UPDATE print_archives SET source_3mf_path = ? WHERE id = ?", (rel, archive_id))
+                    con.commit()
+                finally:
+                    con.close()
+                self._result(200, {"status": "uploaded", "source_3mf_path": rel, "filename": safe})
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "slicer-token":
                 archive_id = int(segs[0])

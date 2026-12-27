@@ -423,6 +423,12 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   (`ftps_cooloff` > `ftp_transfer_failed` > `internal_storage` > `no_external_storage` >
   `internal_history`), malformed/old/deleted rows ignored, ownership/API-key read scopes;
   simulator + `tests/test_simulator_archive_warning.py`
+- [x] Archive source 3MF (`POST/GET/DELETE /api/v1/archives/{id}/source`,
+  `/source/{filename}`; schema stays v15 / 30 tables): multipart source upload with basename
+  `.3mf` + `PK\x03\x04` validation, storage under `<archive dir>/source/` replacing previous
+  files, stored-basename/URL-name downloads with 3MF content type, delete clearing
+  `source_3mf_path`, capabilities source preference/fallback; simulator +
+  `tests/test_simulator_archive_source.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

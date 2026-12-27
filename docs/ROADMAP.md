@@ -257,6 +257,12 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `docs/ARCHIVES.md`): 30-day active archive scan of `extra_data.no_3mf_available`
       with reason priority ranking and ownership/read scopes; simulator +
       `tests/test_simulator_archive_warning.py`.
+- [x] **Phase 2c: archive source 3MF upload/download/delete**
+      (`POST/GET/DELETE /api/v1/archives/{id}/source`, `/source/{filename}`,
+      `docs/ARCHIVES.md`): multipart source upload with `.3mf`/ZIP-header validation,
+      `source/` storage replacing old files, plain/named downloads with stored/URL filename
+      dispositions, delete/clear, capabilities source precedence/fallback; simulator +
+      `tests/test_simulator_archive_source.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

@@ -1447,3 +1447,150 @@ cJSON *bam_archives_no_3mf_warning_json(int64_t owner_user_id, int *status) {
   if (status != nullptr) *status = 200;
   return o;
 }
+
+namespace {
+const char *const kInvalid3mfZipDetail =
+    "This .3mf file isn't a valid ZIP container. 3MF files are ZIP archives - either the file is corrupted or "
+    "it's raw gcode renamed to .3mf. Re-export from your slicer using its 'Export Plate Sliced File' action.";
+std::string source_basename(const std::string &raw) {
+  std::string s = raw;
+  for (auto &c : s) if (c == '\\') c = '/';
+  const size_t p = s.rfind('/');
+  return p == std::string::npos ? s : s.substr(p + 1);
+}
+std::string dirname_of(const std::string &rel) {
+  const size_t p = rel.rfind('/');
+  return p == std::string::npos ? std::string("archives") : rel.substr(0, p);
+}
+std::string join_rel(const std::string &a, const std::string &b) { return a.empty() ? b : a + "/" + b; }
+bool sql_source_path(sqlite3 *db, int64_t archive_id, bool *found, std::string *out) {
+  *found = false;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT source_3mf_path FROM print_archives WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_bind_int64(st, 1, archive_id);
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    *found = true;
+    if (out != nullptr) {
+      const unsigned char *t = sqlite3_column_text(st, 0);
+      *out = t != nullptr ? reinterpret_cast<const char *>(t) : "";
+    }
+  }
+  sqlite3_finalize(st);
+  return true;
+}
+void mkdir_p_full(const std::string &rel_dir) {
+  std::string cur;
+  size_t start = 0;
+  while (start <= rel_dir.size()) {
+    const size_t slash = rel_dir.find('/', start);
+    const std::string part = slash == std::string::npos ? rel_dir.substr(start) : rel_dir.substr(start, slash - start);
+    if (!part.empty()) {
+      cur = cur.empty() ? part : cur + "/" + part;
+      mkdir(full_path(cur).c_str(), 0777);
+    }
+    if (slash == std::string::npos) break;
+    start = slash + 1;
+  }
+}
+}  // namespace
+
+bool bam_archives_read_source_file(int64_t archive_id, std::string *bytes, std::string *filename, int *status) {
+  if (status != nullptr) *status = 503;
+  if (!s_initialized) return false;
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return false;
+  bool found = false;
+  std::string rel;
+  if (!sql_source_path(db, archive_id, &found, &rel)) return false;
+  if (!found) {
+    if (status != nullptr) *status = 404;
+    return false;
+  }
+  if (rel.empty()) {
+    if (status != nullptr) *status = 404;
+    return false;
+  }
+  const std::string path = full_path(rel);
+  std::string data;
+  if (!read_file(path, &data)) {
+    if (status != nullptr) *status = 410;
+    return false;
+  }
+  if (bytes != nullptr) *bytes = data;
+  if (filename != nullptr) *filename = source_basename(rel);
+  if (status != nullptr) *status = 200;
+  return true;
+}
+
+cJSON *bam_archives_upload_source_json(int64_t archive_id, const uint8_t *data, size_t len, const char *filename,
+                                       int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, "Archive storage not ready", status);
+  const std::string safe = source_basename(filename != nullptr ? filename : "");
+  if (safe.empty() || safe.size() < 4 || safe.compare(safe.size() - 4, 4, ".3mf") != 0) {
+    return status_error(400, "File must be a .3mf file", status);
+  }
+  if (data == nullptr || len < 4 || memcmp(data, "PK\x03\x04", 4) != 0) {
+    return status_error(400, kInvalid3mfZipDetail, status);
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  ArchiveRow a;
+  if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+  const std::string source_dir = join_rel(dirname_of(a.file_path), "source");
+  mkdir_p_full(source_dir);
+  const std::string rel = join_rel(source_dir, safe);
+  bool found = false;
+  std::string old_rel;
+  sql_source_path(db, archive_id, &found, &old_rel);
+  if (!old_rel.empty()) unlink(full_path(old_rel).c_str());
+  if (!write_file(full_path(rel), data, len)) return status_error(500, "Failed to save source file", status);
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "UPDATE print_archives SET source_3mf_path = ?1 WHERE id = ?2;", -1, &st, nullptr) !=
+      SQLITE_OK) {
+    return status_error(500, "Failed to save source file", status);
+  }
+  sqlite3_bind_text(st, 1, rel.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(st, 2, archive_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) return status_error(500, "Failed to save source file", status);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "uploaded");
+  cJSON_AddStringToObject(o, "source_3mf_path", rel.c_str());
+  cJSON_AddStringToObject(o, "filename", safe.c_str());
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_delete_source_json(int64_t archive_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, "Archive storage not ready", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  bool found = false;
+  std::string rel;
+  if (!sql_source_path(db, archive_id, &found, &rel)) return status_error(500, "Failed to delete source file", status);
+  if (!found) return status_error(404, "Archive not found", status);
+  if (rel.empty()) return status_error(404, "No source 3MF attached to this archive", status);
+  unlink(full_path(rel).c_str());
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "UPDATE print_archives SET source_3mf_path = NULL WHERE id = ?1;", -1, &st, nullptr) !=
+      SQLITE_OK) {
+    return status_error(500, "Failed to delete source file", status);
+  }
+  sqlite3_bind_int64(st, 1, archive_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) return status_error(500, "Failed to delete source file", status);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddStringToObject(o, "status", "deleted");
+  if (status != nullptr) *status = 200;
+  return o;
+}

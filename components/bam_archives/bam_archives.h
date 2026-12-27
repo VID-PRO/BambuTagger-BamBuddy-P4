@@ -63,5 +63,12 @@ cJSON *bam_archives_similar_json(int64_t archive_id, int64_t owner_user_id, int6
 // GET /archives/no-3mf-warning: any active archive in the last 30 days (owner 0 = all) whose
 // extra_data JSON has a truthy no_3mf_available, with most-specific reason priority.
 cJSON *bam_archives_no_3mf_warning_json(int64_t owner_user_id, int *status);
+// Source 3MF: read stored source (200 ok / 503 storage / 404 Archive not found /
+// 404 no source attached / 410 file missing on disk), upload (multipart bytes,
+// validates .3mf suffix + PK header) and delete.
+bool bam_archives_read_source_file(int64_t archive_id, std::string *bytes, std::string *filename, int *status);
+cJSON *bam_archives_upload_source_json(int64_t archive_id, const uint8_t *data, size_t len, const char *filename,
+                                       int *status);
+cJSON *bam_archives_delete_source_json(int64_t archive_id, int *status);
 }
 #endif

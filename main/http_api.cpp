@@ -2362,6 +2362,36 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "image/png");
     return httpd_resp_send(req, thumb.empty() ? nullptr : reinterpret_cast<const char *>(thumb.data()), thumb.size());
   }
+  if ((segs.size() == 2 || segs.size() == 3) && parse_positive_id(segs[0], &id) && segs[1] == "source") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    std::string bytes, filename;
+    int st = 503;
+    if (!bam_archives_read_source_file(id, &bytes, &filename, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      if (st == 410) return send_error_json(req, 404, "Source 3MF file not found on disk");
+      return send_error_json(req, 404, "No source 3MF attached to this archive");
+    }
+    std::string disp_name = filename;
+    if (segs.size() == 3) {
+      disp_name = url_decode_path(segs[2]);
+      if (disp_name.size() < 4 || disp_name.compare(disp_name.size() - 4, 4, ".3mf") != 0) disp_name += ".3mf";
+    }
+    std::string safe_name;
+    for (unsigned char c : disp_name) {
+      if (c >= 0x20 && c != 0x7F && c != '"' && c != '\\') safe_name += static_cast<char>(c);
+    }
+    httpd_resp_set_type(req, "application/vnd.ms-package.3dmanufacturing-3dmodel+xml");
+    char disp[400];
+    snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", safe_name.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
   if (segs.size() == 1 && segs[0] == "no-3mf-warning") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -2386,18 +2416,39 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     const bamthreemf::ArchiveCapabilities caps =
         bamthreemf::extract_capabilities(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
     if (!caps.valid_zip) return send_error_json(req, 400, "Invalid 3MF file");
+    bool has_model = caps.has_model, has_source = false;
+    double bx = 256.0, by = 256.0, bz = 256.0;
+    std::vector<std::string> colors;
+    std::string src_bytes, src_name;
+    int src_st = 0;
+    if (bam_archives_read_source_file(id, &src_bytes, &src_name, &src_st)) {
+      has_source = true;
+      const bamthreemf::ArchiveCapabilities scaps =
+          bamthreemf::extract_capabilities(reinterpret_cast<const uint8_t *>(src_bytes.data()), src_bytes.size());
+      if (scaps.has_model) has_model = true;
+      if (!scaps.filament_colors.empty()) colors = scaps.filament_colors;
+      if (scaps.build_volume_x != 256.0 || scaps.build_volume_y != 256.0 || scaps.build_volume_z != 256.0) {
+        bx = scaps.build_volume_x; by = scaps.build_volume_y; bz = scaps.build_volume_z;
+      }
+    }
+    if (!has_model && caps.has_model) has_model = true;
+    if (bx == 256.0 && by == 256.0 &&
+        (caps.build_volume_x != 256.0 || caps.build_volume_y != 256.0 || caps.build_volume_z != 256.0)) {
+      bx = caps.build_volume_x; by = caps.build_volume_y; bz = caps.build_volume_z;
+    }
+    if (colors.empty()) colors = caps.filament_colors;
     cJSON *resp = cJSON_CreateObject();
-    cJSON_AddBoolToObject(resp, "has_model", caps.has_model);
+    cJSON_AddBoolToObject(resp, "has_model", has_model);
     cJSON_AddBoolToObject(resp, "has_gcode", caps.has_gcode);
-    cJSON_AddBoolToObject(resp, "has_source", false);
+    cJSON_AddBoolToObject(resp, "has_source", has_source);
     cJSON *bv = cJSON_CreateObject();
-    cJSON_AddNumberToObject(bv, "x", caps.build_volume_x);
-    cJSON_AddNumberToObject(bv, "y", caps.build_volume_y);
-    cJSON_AddNumberToObject(bv, "z", caps.build_volume_z);
+    cJSON_AddNumberToObject(bv, "x", bx);
+    cJSON_AddNumberToObject(bv, "y", by);
+    cJSON_AddNumberToObject(bv, "z", bz);
     cJSON_AddItemToObject(resp, "build_volume", bv);
-    cJSON *colors = cJSON_CreateArray();
-    for (const auto &c : caps.filament_colors) cJSON_AddItemToArray(colors, cJSON_CreateString(c.c_str()));
-    cJSON_AddItemToObject(resp, "filament_colors", colors);
+    cJSON *colors_arr = cJSON_CreateArray();
+    for (const auto &c : colors) cJSON_AddItemToArray(colors_arr, cJSON_CreateString(c.c_str()));
+    cJSON_AddItemToObject(resp, "filament_colors", colors_arr);
     return send_api_result(req, resp, 200, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "duplicates") {
@@ -2557,6 +2608,17 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "source") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    int status = 500;
+    cJSON *resp = bam_archives_delete_source_json(id, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
   OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
@@ -2594,6 +2656,28 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "source") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+    if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
+      return send_error_json(req, 413, "File too large");
+    }
+    std::string body;
+    if (!read_body_limit(req, kMaxArchiveUploadBytes, body)) return send_error_json(req, 400, "Invalid request body");
+    MultipartFile part;
+    if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part)) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    int status = 500;
+    cJSON *resp = bam_archives_upload_source_json(id, reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                                  part.filename.c_str(), &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "slicer-token") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
