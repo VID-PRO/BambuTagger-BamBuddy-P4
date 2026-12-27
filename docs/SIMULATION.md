@@ -334,6 +334,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   stop pending/status errors, printing cancellation offline error message + archive
   reconcile/archive_updated event, non-printing archive untouched, own-only/update-all/API-key
   gates and SD-missing paths
+- `tests/test_simulator_archive_alias_print_file.py` - merged-id alias resolution on
+  `GET /archives/{id}` only (ownership/deleted target), print-file 409 guard, gates
 - `tests/test_simulator_archive_confirm.py` - one-tap outcome prompt/already-answered
   HTML pages, tap/Unattended fetch gating, run/archive verdict recording + token retirement,
   non-latest run scope, HTML escaping, external_url link, storage 503

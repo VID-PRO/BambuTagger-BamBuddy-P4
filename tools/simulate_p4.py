@@ -5906,6 +5906,27 @@ def archives_get(archive_id: int) -> tuple[int, object]:
         con.close()
 
 
+def archives_get_with_alias(archive_id: int) -> tuple[int, object]:
+    """GET /archives/{id}: a missing or soft-deleted (merged) id resolves once
+    through archive_aliases to the archive it went into (upstream resolve_alias).
+    Other endpoints keep using the direct id lookup."""
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    status, body = archives_get(archive_id)
+    if status != 404:
+        return status, body
+    con = db_connect()
+    try:
+        row = con.execute("SELECT archive_id FROM archive_aliases WHERE merged_archive_id = ?",
+                          (archive_id,)).fetchone()
+        target = int(row["archive_id"]) if row is not None else None
+    finally:
+        con.close()
+    if target is None:
+        return 404, {"detail": "Archive not found"}
+    return archives_get(target)
+
+
 _EXPORT_LABELS = {
     "id": "ID", "run_id": "Print ID", "printer_name": "Printer", "plate_id": "Plate",
     "user_verdict": "Outcome", "duration_seconds": "Duration (s)", "energy_kwh": "Energy (kWh)",
@@ -15451,9 +15472,14 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                body = visible_archive(archive_id, caller, read_all)
-                if body is not None:
-                    self._result(200, body)
+                status, body = archives_get_with_alias(archive_id)
+                if status != 200:
+                    self._result(status, body)
+                    return True
+                if not read_all and not can_own(caller, body):
+                    self._error(404, "Archive not found")
+                    return True
+                self._result(200, body)
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "download":
                 archive_id = int(segs[0])
@@ -15883,6 +15909,18 @@ class Handler(BaseHTTPRequestHandler):
                 ws_broadcast_archive_updated(ws_pid)
             return True
         if method == "POST":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "print-file":
+                archive_id = int(segs[0])
+                access = ownership("archives:update_all", "archives:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                # P4 archives always carry their uploaded print file (file_path is
+                # NOT NULL and no fallback/no-3MF archive path exists).
+                self._error(409, "This archive already has its print file")
+                return True
             if segs == ["merge"]:
                 res = self._authorize(("archives:update_all", "archives:delete_all"))
                 if not res["allowed"]:

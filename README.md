@@ -531,6 +531,10 @@ library slice)
   catalogue/default rate pricing, half-up rounding, latest completed run mirror, Spoolman
   preserve mode, `archives:update_all` gate; simulator +
   `tests/test_simulator_archive_recalculate_costs.py`
+- [x] Archive alias resolution and print-file guard (`GET /api/v1/archives/{id}` resolves
+  merged ids via `archive_aliases`; `POST /api/v1/archives/{id}/print-file` returns the
+  409 conflict for existing print files with ownership/visibility gates); simulator +
+  `tests/test_simulator_archive_alias_print_file.py`
 - [x] Outcome confirmation links (`GET/POST /api/v1/archives/confirm/{token}/{verdict}`,
   schema v20 / 32 tables adds archive verdict/confirm columns): unauthenticated capability
   tokens, HTML prompt/already-answered pages, one-tap self-submit gating, single-use token

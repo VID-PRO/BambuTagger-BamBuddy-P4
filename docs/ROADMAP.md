@@ -292,6 +292,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive alias resolution + print-file guard**
+      (`GET /archives/{id}` resolves merged ids via `archive_aliases`; `POST
+      /archives/{id}/print-file` ownership/visible 409 guard since P4 archives always
+      have a print file): simulator + `tests/test_simulator_archive_alias_print_file.py`.
 - [x] **Phase 2c: outcome confirmation links** (`GET/POST /archives/confirm/{token}/{verdict}`,
       schema v20 / 32 tables adds archive `user_verdict_at`, `confirm_requested`, `confirm_token`,
       `confirm_token_used_at`): unauthenticated capability tokens on runs/archives, HTML prompt

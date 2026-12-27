@@ -5538,6 +5538,24 @@ BamConfirmResponse bam_archives_confirm_handle(const std::string &token, const s
   return res;
 }
 
+int64_t bam_archives_alias_target(int64_t merged_archive_id) {
+  if (!s_initialized) return 0;
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return 0;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT archive_id FROM archive_aliases WHERE merged_archive_id = ?1 LIMIT 1;", -1, &st,
+                         nullptr) != SQLITE_OK) {
+    return 0;
+  }
+  sqlite3_bind_int64(st, 1, merged_archive_id);
+  int64_t target = 0;
+  if (sqlite3_step(st) == SQLITE_ROW) target = sqlite3_column_int64(st, 0);
+  sqlite3_finalize(st);
+  return target;
+}
+
+
 
 bool bam_archives_read_file(int64_t archive_id, bool thumbnail, std::string *bytes, std::string *filename,
                             std::string *content_type, int64_t *mtime_out, int *status) {

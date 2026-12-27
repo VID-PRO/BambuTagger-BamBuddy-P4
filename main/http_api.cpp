@@ -3425,9 +3425,19 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
     int status = 500;
-    cJSON *resp = archive_get_visible(req, id, access, &status, &send_err);
-    if (resp == nullptr) return send_err;
-    return send_api_result(req, resp, status, false);
+    cJSON *resp = bam_archives_get_json(id, &status);
+    if (status == 404) {
+      cJSON_Delete(resp);
+      resp = nullptr;
+      const int64_t target = bam_archives_alias_target(id);
+      if (target > 0) resp = bam_archives_get_json(target, &status);
+    }
+    if (status != 200) return send_api_result(req, resp, status, false);
+    if (!archive_owned(resp, access)) {
+      cJSON_Delete(resp);
+      return send_error_json(req, 404, "Archive not found");
+    }
+    return send_api_result(req, resp, 200, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "download") {
     OwnershipAccess access = {};
@@ -3610,6 +3620,18 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     const BamConfirmResponse result = bam_archives_confirm_handle(segs[1], segs[2], true, false, true);
     return send_confirm_result(req, result);
   }
+  int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "print-file") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    // P4 archives always carry their uploaded file (file_path NOT NULL; no
+    // no-3MF fallback archive path exists), so attachment is always a conflict.
+    return send_error_json(req, 409, "This archive already has its print file");
+  }
   if (segs.size() == 1 && segs[0] == "upload") return archives_upload_handler(req);
   if (segs.size() == 1 && segs[0] == "upload-bulk") return archives_upload_bulk_handler(req);
   if (segs.size() == 1 && segs[0] == "recalculate-costs") {
@@ -3666,7 +3688,6 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     cJSON_Delete(doc);
     return send_api_result(req, resp, status, false);
   }
-  int64_t id = 0;
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "reprint") {
     static const char *const perms[] = {"queue:create"};
     esp_err_t send_err = ESP_OK;

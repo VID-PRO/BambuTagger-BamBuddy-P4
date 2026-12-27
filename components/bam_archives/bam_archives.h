@@ -212,4 +212,7 @@ struct BamConfirmResponse {
 // archive for the latest finished run while retiring the spent token.
 BamConfirmResponse bam_archives_confirm_handle(const std::string &token, const std::string &verdict, bool is_post,
                                                bool tap, bool unattended);
+// Resolves a merged archive id through archive_aliases to its survivor id, or
+// returns 0 when the id has no alias row.
+int64_t bam_archives_alias_target(int64_t merged_archive_id);
 #endif
