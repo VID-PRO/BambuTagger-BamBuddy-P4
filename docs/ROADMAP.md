@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: recalculate archive costs** (`POST /archives/recalculate-costs`):
+      filament catalogue/default-rate pricing with half-up rounding, latest completed run
+      cost mirror, Spoolman preserve mode, `archives:update_all` gate; simulator +
+      `tests/test_simulator_archive_recalculate_costs.py`.
 - [x] **Phase 2c: archive quick stats** (`GET /archives/stats`): counts, time/filament/cost/
       wear sums, filament/printer breakdowns + historic printer names, time accuracy with
       band filter, per-print vs total energy mode, date/user filters and stats gates;

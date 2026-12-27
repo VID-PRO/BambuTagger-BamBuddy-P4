@@ -139,6 +139,11 @@ cJSON *bam_archives_stats_export_csv_json(const char *format, int64_t days, bool
 // energy mode; total mode has no smart plugs on the P4 -> 0 kWh/cost).
 cJSON *bam_archives_stats_json(bool has_from, const char *date_from, bool has_to, const char *date_to,
                                bool has_created_by, int64_t created_by_id, int *status);
+// POST /archives/recalculate-costs: reprices every archive from filament_used_grams
+// and the primary filament type's filaments.cost_per_kg (else default_filament_cost
+// setting or 25.0); mirrors newest completed run cost; spoolman_enabled preserves
+// already-priced archives.
+cJSON *bam_archives_recalculate_costs_json(int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

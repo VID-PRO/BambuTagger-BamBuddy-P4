@@ -526,6 +526,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   cost/wear totals, filament/printer breakdowns + historic printer names, time accuracy,
   per-print vs total energy mode, date/created_by filters and stats gates; simulator +
   `tests/test_simulator_archive_stats.py`
+- [x] Recalculate archive costs (`POST /api/v1/archives/recalculate-costs`): filament
+  catalogue/default rate pricing, half-up rounding, latest completed run mirror, Spoolman
+  preserve mode, `archives:update_all` gate; simulator +
+  `tests/test_simulator_archive_recalculate_costs.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

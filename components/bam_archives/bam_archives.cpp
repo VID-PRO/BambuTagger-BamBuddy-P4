@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -2979,6 +2980,144 @@ cJSON *bam_archives_stats_json(bool has_from, const char *date_from, bool has_to
   }
   if (status != nullptr) *status = 200;
   return root;
+}
+
+cJSON *bam_archives_recalculate_costs_json(int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  double default_rate = 25.0;
+  {
+    std::string raw;
+    if (setting_get_locked("default_filament_cost", raw) && !raw.empty()) {
+      char *end = nullptr;
+      const double v = strtod(raw.c_str(), &end);
+      if (end != raw.c_str() && *end == '\0' && std::isfinite(v)) default_rate = v;
+    }
+  }
+  std::string spoolman_raw;
+  bool spoolman_owns = false;
+  if (setting_get_locked("spoolman_enabled", spoolman_raw)) {
+    spoolman_owns = to_lower_ascii(trim_copy(spoolman_raw)) == "true";
+  }
+  std::map<std::string, double> rates;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT type, cost_per_kg FROM filaments ORDER BY rowid;", -1, &st, nullptr) ==
+        SQLITE_OK) {
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *t = sqlite3_column_text(st, 0);
+        if (t == nullptr) continue;
+        const std::string type(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 0)));
+        const double rate = sqlite3_column_type(st, 1) == SQLITE_NULL ? 25.0 : sqlite3_column_double(st, 1);
+        rates[type] = rate;
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  struct ArchiveCostRow {
+    int64_t id;
+    bool has_grams;
+    double grams;
+    bool has_type;
+    std::string type;
+    bool has_cost;
+    double cost;
+  };
+  std::vector<ArchiveCostRow> rows;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT id, filament_used_grams, filament_type, cost FROM print_archives;", -1, &st,
+                           nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to recalculate costs", status);
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      ArchiveCostRow r;
+      r.id = sqlite3_column_int64(st, 0);
+      r.has_grams = sqlite3_column_type(st, 1) != SQLITE_NULL;
+      r.grams = sqlite3_column_double(st, 1);
+      r.has_type = sqlite3_column_type(st, 2) != SQLITE_NULL;
+      if (r.has_type) {
+        const unsigned char *t = sqlite3_column_text(st, 2);
+        r.type.assign(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 2)));
+      }
+      r.has_cost = sqlite3_column_type(st, 3) != SQLITE_NULL;
+      r.cost = sqlite3_column_double(st, 3);
+      rows.push_back(std::move(r));
+    }
+    sqlite3_finalize(st);
+  }
+  int updated = 0;
+  int preserved = 0;
+  for (const auto &a : rows) {
+    if (spoolman_owns && a.has_cost) {
+      preserved++;
+      continue;
+    }
+    bool has_new = false;
+    double new_cost = 0.0;
+    if (a.has_grams && a.grams != 0.0 && a.has_type && !a.type.empty()) {
+      const size_t comma = a.type.find(',');
+      const std::string primary = trim_copy(a.type.substr(0, comma == std::string::npos ? std::string::npos : comma));
+      double rate = default_rate;
+      const auto it = rates.find(primary);
+      if (it != rates.end()) rate = it->second;
+      const double raw_cost = a.grams / 1000.0 * rate;
+      new_cost = std::floor(raw_cost * 100.0 + 0.5) / 100.0;
+      has_new = true;
+    }
+    if (has_new && (!a.has_cost || std::fabs(a.cost - new_cost) > 1e-9)) {
+      sqlite3_stmt *up = nullptr;
+      if (sqlite3_prepare_v2(db, "UPDATE print_archives SET cost = ?1 WHERE id = ?2;", -1, &up, nullptr) != SQLITE_OK) {
+        return status_error(500, "Failed to recalculate costs", status);
+      }
+      sqlite3_bind_double(up, 1, new_cost);
+      sqlite3_bind_int64(up, 2, a.id);
+      const bool ok = sqlite3_step(up) == SQLITE_DONE;
+      sqlite3_finalize(up);
+      if (!ok) return status_error(500, "Failed to recalculate costs", status);
+      sqlite3_stmt *rs = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT id, status, cost FROM print_log_entries WHERE archive_id = ?1 AND "
+                                 "status != 'running' ORDER BY id DESC LIMIT 1;", -1, &rs, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(rs, 1, a.id);
+        if (sqlite3_step(rs) == SQLITE_ROW) {
+          const int64_t run_id = sqlite3_column_int64(rs, 0);
+          const unsigned char *stt = sqlite3_column_text(rs, 1);
+          const std::string st_status = stt != nullptr ? std::string(reinterpret_cast<const char *>(stt),
+                                                                     static_cast<size_t>(sqlite3_column_bytes(rs, 1)))
+                                                       : std::string();
+          const bool run_has_cost = sqlite3_column_type(rs, 2) != SQLITE_NULL;
+          const double run_cost = sqlite3_column_double(rs, 2);
+          if (st_status == "completed" &&
+              (!run_has_cost || (a.has_cost && std::fabs(run_cost - a.cost) <= 1e-9))) {
+            sqlite3_stmt *ru = nullptr;
+            if (sqlite3_prepare_v2(db, "UPDATE print_log_entries SET cost = ?1 WHERE id = ?2;", -1, &ru, nullptr) ==
+                SQLITE_OK) {
+              sqlite3_bind_double(ru, 1, new_cost);
+              sqlite3_bind_int64(ru, 2, run_id);
+              sqlite3_step(ru);
+              sqlite3_finalize(ru);
+            }
+          }
+        }
+        sqlite3_finalize(rs);
+      }
+      updated++;
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  std::string message = "Recalculated costs for " + std::to_string(updated) + " archives";
+  if (preserved > 0) message += "; kept " + std::to_string(preserved) + " priced from Spoolman";
+  cJSON_AddStringToObject(o, "message", message.c_str());
+  cJSON_AddNumberToObject(o, "updated", updated);
+  cJSON_AddNumberToObject(o, "preserved", preserved);
+  cJSON_AddNumberToObject(o, "usage_repriced", 0);
+  cJSON_AddNumberToObject(o, "spoolman_unreachable", 0);
+  if (status != nullptr) *status = 200;
+  return o;
 }
 
 cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,

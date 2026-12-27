@@ -6228,6 +6228,66 @@ def archives_search(q: str, has_printer: bool, printer_id: int | None, has_proje
         con.close()
 
 
+def archives_recalculate_costs() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+
+    def default_cost_per_kg() -> float:
+        con = db_connect()
+        try:
+            raw = _setting_get(con, "default_filament_cost")
+        finally:
+            con.close()
+        try:
+            return float(raw) if raw else 25.0
+        except (TypeError, ValueError):
+            return 25.0
+
+    def price_one(grams: float, fallback_per_kg: float) -> float:
+        from decimal import Decimal, ROUND_HALF_UP
+        cost = Decimal(str(grams / 1000.0 * fallback_per_kg))
+        return float(cost.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    default_rate = default_cost_per_kg()
+    con = db_connect()
+    try:
+        mode = _setting_get(con, "spoolman_enabled")
+        spoolman_owns = bool(mode) and mode.lower() == "true"
+        filaments: dict[str, float] = {}
+        for row in con.execute("SELECT type, cost_per_kg FROM filaments").fetchall():
+            filaments[str(row["type"])] = float(row["cost_per_kg"] if row["cost_per_kg"] is not None else 25.0)
+        archives = con.execute(
+            "SELECT id, filament_used_grams, filament_type, cost FROM print_archives").fetchall()
+        updated = 0
+        preserved = 0
+        for a in archives:
+            new_cost: float | None = None
+            if spoolman_owns and a["cost"] is not None:
+                preserved += 1
+            elif a["filament_used_grams"] and a["filament_type"]:
+                primary = str(a["filament_type"]).split(",")[0].strip()
+                rate = filaments.get(primary, default_rate)
+                new_cost = price_one(float(a["filament_used_grams"]), rate)
+            old_cost = a["cost"]
+            if new_cost is not None and (old_cost is None or float(old_cost) != new_cost):
+                con.execute("UPDATE print_archives SET cost = ? WHERE id = ?", (new_cost, a["id"]))
+                run = con.execute(
+                    "SELECT id, status, cost FROM print_log_entries WHERE archive_id = ? AND status != 'running' "
+                    "ORDER BY id DESC LIMIT 1", (a["id"],)).fetchone()
+                if run is not None and run["status"] == "completed" and (
+                        run["cost"] is None or (old_cost is not None and float(run["cost"]) == float(old_cost))):
+                    con.execute("UPDATE print_log_entries SET cost = ? WHERE id = ?", (new_cost, run["id"]))
+                updated += 1
+        con.commit()
+    finally:
+        con.close()
+    message = f"Recalculated costs for {updated} archives"
+    if preserved:
+        message += f"; kept {preserved} priced from Spoolman"
+    return 200, {"message": message, "updated": updated, "preserved": preserved,
+                 "usage_repriced": 0, "spoolman_unreachable": 0}
+
+
 def archives_backfill_hashes() -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -15041,6 +15101,13 @@ class Handler(BaseHTTPRequestHandler):
                 ws_broadcast_archive_updated(ws_pid)
             return True
         if method == "POST":
+            if segs == ["recalculate-costs"]:
+                res = self._authorize(("archives:update_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*archives_recalculate_costs())
+                return True
             if segs == ["backfill-hashes"]:
                 res = self._authorize(("archives:update_all",))
                 if not res["allowed"]:

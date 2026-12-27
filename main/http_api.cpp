@@ -3532,6 +3532,14 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   if (segs.size() == 1 && segs[0] == "upload") return archives_upload_handler(req);
   if (segs.size() == 1 && segs[0] == "upload-bulk") return archives_upload_bulk_handler(req);
+  if (segs.size() == 1 && segs[0] == "recalculate-costs") {
+    static const char *const perms[] = {"archives:update_all"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_archives_recalculate_costs_json(&status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 1 && segs[0] == "backfill-hashes") {
     static const char *const perms[] = {"archives:update_all"};
     esp_err_t send_err = ESP_OK;
