@@ -27,6 +27,7 @@ struct Metadata {
   bool has_layer = false;
   bool has_nozzle = false;
   bool has_slice_info = false;
+  bool has_gcode = false;  // any *.gcode member in the zip -> file_type "gcode.3mf"
   std::vector<uint8_t> thumbnail_png;
 };
 

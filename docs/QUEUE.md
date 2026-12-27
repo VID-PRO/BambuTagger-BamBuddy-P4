@@ -3,7 +3,7 @@
 Subset of upstream `models/print_queue.py` + `schemas/print_queue.py` +
 `api/routes/print_queue.py`: queue items created from print archives, filtered listing,
 PATCH for pending items, cancel, delete, favorite-free reordering. Schema **v11** adds
-`print_queue` (29 tables total with `library_files`/`library_folders`/`library_tags` added in v12/v13/v14). Firmware: `components/bam_queue/bam_queue.cpp` + routes in
+`print_queue` (30 tables total with `library_files`/`library_folders`/`library_tags`/`file_variant_groups` added in v12/v13/v14/v15). Firmware: `components/bam_queue/bam_queue.cpp` + routes in
 `main/http_api.cpp`; simulator mirror + `tests/test_simulator_queue.py`.
 
 ## Endpoints

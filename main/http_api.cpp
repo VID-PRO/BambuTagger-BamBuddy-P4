@@ -2364,6 +2364,10 @@ esp_err_t library_files_list_handler(httpd_req_t *req) {
   if (query_value(req, "external_only", v) && !parse_bool_query_value(v, &external_only)) {
     return send_error_json(req, 422, "Invalid request");
   }
+  bool with_variant_members = false;
+  if (query_value(req, "with_variant_members", v) && !parse_bool_query_value(v, &with_variant_members)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
   std::vector<std::string> tag_raw;
   query_values_all(req, "tag_ids", tag_raw);
   std::vector<int64_t> tag_ids;
@@ -2376,8 +2380,8 @@ esp_err_t library_files_list_handler(httpd_req_t *req) {
   library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
   cJSON *resp = bam_library_files_list_json(has_folder, folder_id, include_root, internal_only, external_only,
-                                            tag_ids.empty() ? nullptr : tag_ids.data(), tag_ids.size(), &actor,
-                                            &status);
+                                            tag_ids.empty() ? nullptr : tag_ids.data(), tag_ids.size(),
+                                            with_variant_members, &actor, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2766,6 +2770,103 @@ esp_err_t library_tags_bulk_assign_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- /api/v1/library/variant-groups (Phase 2c: cross-model variants, #671) --
+
+esp_err_t library_variant_groups_create_handler(httpd_req_t *req) {
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_variant_group_create_json(doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_variant_groups_get_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/variant-groups");
+  int64_t group_id = 0, file_id = 0;
+  bool by_file = false;
+  if (segs.size() == 1 && parse_positive_id(segs[0], &group_id)) {
+    by_file = false;
+  } else if (segs.size() == 2 && segs[0] == "by-file" && parse_positive_id(segs[1], &file_id)) {
+    by_file = true;
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = by_file ? bam_library_variant_group_by_file_json(file_id, &actor, &status)
+                        : bam_library_variant_group_get_json(group_id, &actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_variant_groups_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/variant-groups");
+  int64_t group_id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &group_id))) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_variant_group_update_json(group_id, doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_variant_groups_add_member_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/variant-groups");
+  int64_t group_id = 0;
+  if (!(segs.size() == 2 && parse_positive_id(segs[0], &group_id) && segs[1] == "members")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_variant_group_add_member_json(group_id, doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_variant_groups_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/variant-groups");
+  int64_t group_id = 0, file_id = 0;
+  bool remove_member = false;
+  if (segs.size() == 1 && parse_positive_id(segs[0], &group_id)) {
+    remove_member = false;
+  } else if (segs.size() == 3 && parse_positive_id(segs[0], &group_id) && segs[1] == "members" &&
+             parse_positive_id(segs[2], &file_id)) {
+    remove_member = true;
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = remove_member ? bam_library_variant_group_remove_member_json(group_id, file_id, &actor, &status)
+                              : bam_library_variant_group_delete_json(group_id, &actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -2925,6 +3026,14 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_GET, external_links_get_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_PATCH, external_links_patch_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_DELETE, external_links_delete_handler);
+
+  // Phase 2c: library variant groups (CRUD + member add/remove + by-file lookup).
+  register_uri(s_httpd, "/api/v1/library/variant-groups", HTTP_POST, library_variant_groups_create_handler);
+  register_uri(s_httpd, "/api/v1/library/variant-groups/", HTTP_POST, library_variant_groups_create_handler);
+  register_uri(s_httpd, "/api/v1/library/variant-groups/*", HTTP_POST, library_variant_groups_add_member_handler);
+  register_uri(s_httpd, "/api/v1/library/variant-groups/*", HTTP_GET, library_variant_groups_get_handler);
+  register_uri(s_httpd, "/api/v1/library/variant-groups/*", HTTP_PATCH, library_variant_groups_patch_handler);
+  register_uri(s_httpd, "/api/v1/library/variant-groups/*", HTTP_DELETE, library_variant_groups_delete_handler);
 
   // Phase 2c: library tags (catalog CRUD + bulk file assignment).
   register_uri(s_httpd, "/api/v1/library/tags", HTTP_GET, library_tags_list_handler);

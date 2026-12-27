@@ -39,9 +39,13 @@ esp_err_t bam_library_init(const char *data_dir);
 // `tag_ids`/`tag_ids_count`: when non-null count > 0 the listing is restricted
 // to active files carrying ALL listed tags (AND) and bypasses folder/root and
 // internal/external scoping (upstream tag_ids semantics).
+// `with_variant_members`: append visible members of groups represented in the
+// result that the filters left out (flagged `variant_elsewhere`) and fill the
+// `variant_group_name` / `variant_position` / `variant_group_editable` fields.
 cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bool include_root,
                                    bool internal_only, bool external_only, const int64_t *tag_ids,
-                                   size_t tag_ids_count, const bam_library_actor_t *actor, int *status);
+                                   size_t tag_ids_count, bool with_variant_members,
+                                   const bam_library_actor_t *actor, int *status);
 cJSON *bam_library_file_get_json(int64_t file_id, int *status);
 cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename, bool clears_plate,
                                              int64_t folder_id, const bam_library_actor_t *actor, int *status);
@@ -85,6 +89,25 @@ cJSON *bam_library_tag_update_json(int64_t tag_id, const cJSON *body, int *statu
 // On success sets *status = 204 and returns nullptr (empty body).
 cJSON *bam_library_tag_delete_json(int64_t tag_id, int *status);
 cJSON *bam_library_tags_bulk_assign_json(const cJSON *body, const bam_library_actor_t *actor, int *status);
+
+// ---- variant groups (#671 / #2570) -----------------------------------------
+// One job sliced for several printer models. Reads need library:read_all /
+// read_own (own-only callers only see their own members; group names are
+// masked when they would leak another user's file name); mutations need
+// library:update_all / update_own (own-only callers may only change groups
+// whose live members are all theirs). Creating returns 201; remove member and
+// delete group return 204 (empty body, nullptr). A group that drops below two
+// live members is dissolved on member removal.
+cJSON *bam_library_variant_group_create_json(const cJSON *body, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_variant_group_by_file_json(int64_t file_id, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_variant_group_get_json(int64_t group_id, const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_variant_group_update_json(int64_t group_id, const cJSON *body, const bam_library_actor_t *actor,
+                                             int *status);
+cJSON *bam_library_variant_group_add_member_json(int64_t group_id, const cJSON *body,
+                                                 const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_variant_group_remove_member_json(int64_t group_id, int64_t file_id,
+                                                    const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_variant_group_delete_json(int64_t group_id, const bam_library_actor_t *actor, int *status);
 
 #ifdef __cplusplus
 }

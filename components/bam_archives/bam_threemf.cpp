@@ -295,6 +295,15 @@ bool parse(const uint8_t *data, size_t len, Metadata *out) {
   *out = Metadata{};
   ZipIndex index;
   if (!parse_zip(data, len, index)) return false;
+  // Upstream names_carry_gcode: any *.gcode member (Bambu Studio writes
+  // Metadata/plate_N.gcode) means the zip is sliced output ("gcode.3mf").
+  for (const auto &e : index.entries) {
+    const std::string lower = lower_ascii(e.first);
+    if (lower.size() >= 6 && lower.compare(lower.size() - 6, 6, ".gcode") == 0) {
+      out->has_gcode = true;
+      break;
+    }
+  }
   std::vector<uint8_t> bytes;
   if (const ZipEntry *e = index.find("Metadata/slice_info.config")) {
     if (extract_entry(index, *e, kMaxEntrySize, bytes)) parse_slice_info(text_of(bytes), *out);

@@ -561,8 +561,17 @@ CREATE TABLE IF NOT EXISTS library_file_tags (
   PRIMARY KEY (file_id, tag_id)
 );
 CREATE INDEX IF NOT EXISTS ix_library_file_tags_tag_id ON library_file_tags (tag_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '14')
-  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 14 THEN '14' ELSE value END;
+-- Phase 2c: library variant groups (#671 / #2570), schema_version -> '15'
+CREATE TABLE IF NOT EXISTS file_variant_groups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(255) NOT NULL,
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_library_files_variant_group_id ON library_files (variant_group_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '15')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 15 THEN '15' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -5573,7 +5582,7 @@ def _archive_parse_3mf(content: bytes) -> dict | None:
     meta = {"print_name": "", "sliced_for_model": "", "filament_type": "", "filament_color": "",
             "bed_type": "", "print_time_seconds": 0, "filament_used_grams": 0.0, "layer_height": 0.0,
             "nozzle_diameter": 0.0, "has_time": False, "has_grams": False, "has_layer": False,
-            "has_nozzle": False, "thumbnail_png": None}
+            "has_nozzle": False, "has_gcode": False, "thumbnail_png": None}
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))
         names = zf.namelist()
@@ -5581,6 +5590,7 @@ def _archive_parse_3mf(content: bytes) -> dict | None:
         return None
     if not names:
         return None
+    meta["has_gcode"] = any(n.endswith(".gcode") for n in names)
 
     def read_entry(name: str, max_size: int) -> bytes | None:
         try:
@@ -5972,7 +5982,8 @@ def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, o
 _LIB_COLUMNS = (
     "f.id, f.folder_id, f.project_id, f.is_external, f.filename, f.file_path, f.file_type, f.file_size, "
     "f.file_hash, f.thumbnail_path, f.file_metadata, f.print_count, f.last_printed_at, f.notes, f.clears_plate, "
-    "f.external_url, f.source_url, f.created_by_id, f.deleted_at, f.created_at, f.updated_at"
+    "f.external_url, f.source_url, f.created_by_id, f.deleted_at, f.created_at, f.updated_at, "
+    "f.variant_group_id, f.variant_position, f.variant_target_model"
 )
 _LIB_INVALID_ZIP = (
     "This .3mf file isn't a valid ZIP container. 3MF files are ZIP archives - either the file is corrupted or "
@@ -6119,7 +6130,9 @@ def _lib_to_json_full(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
     return out
 
 
-def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
+def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row, *, with_members: bool = False,
+                      variant_count: int = 0, variant_name: str | None = None,
+                      variant_editable: bool = False, variant_elsewhere: bool = False) -> dict:
     meta = _lib_parse_meta(row)
     dup_count = 0
     if row["file_hash"]:
@@ -6142,12 +6155,18 @@ def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
         "fs_modified_at": None,
     }
     out.update(_lib_meta_summary(meta))
+    gid = row["variant_group_id"]
+    in_group = gid is not None
     out.update({
         "tags": [{"id": int(t["id"]), "name": t["name"]} for t in con.execute(
             "SELECT t.id, t.name FROM library_file_tags ft JOIN library_tags t ON t.id = ft.tag_id "
             "WHERE ft.file_id = ? ORDER BY t.id", (row["id"],)).fetchall()],
-        "variant_group_id": None, "variant_count": 0, "variant_group_name": None,
-        "variant_position": None, "variant_group_editable": None, "variant_elsewhere": False,
+        "variant_group_id": int(gid) if in_group else None,
+        "variant_count": int(variant_count) if in_group else 0,
+        "variant_group_name": variant_name if (with_members and in_group) else None,
+        "variant_position": int(row["variant_position"] or 0) if (with_members and in_group) else None,
+        "variant_group_editable": bool(variant_editable) if (with_members and in_group) else None,
+        "variant_elsewhere": bool(variant_elsewhere),
         "folder_name": row["folder_name"] if row["folder_id"] is not None else None,
         "external_url": row["external_url"], "clears_plate": bool(row["clears_plate"]),
         "has_notes": bool(row["notes"]), "photo_count": 0,
@@ -6157,7 +6176,8 @@ def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
 
 def library_files_list(has_folder: bool, folder_id: int | None, include_root: bool, internal_only: bool,
                        external_only: bool, owner_user_id: int | None,
-                       tag_ids: list[int] | None = None) -> tuple[int, object]:
+                       tag_ids: list[int] | None = None, with_variant_members: bool = False,
+                       actor: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if internal_only and external_only:
@@ -6189,8 +6209,75 @@ def library_files_list(has_folder: bool, folder_id: int | None, include_root: bo
     sql += " ORDER BY f.created_at DESC, f.id DESC"
     con = db_connect()
     try:
-        rows = con.execute(sql, args).fetchall()
-        return 200, [_lib_to_json_list(con, r) for r in rows]
+        rows = list(con.execute(sql, args).fetchall())
+        see_all = _lib_sees_all(actor)
+        group_ids = {int(r["variant_group_id"]) for r in rows if r["variant_group_id"] is not None}
+        elsewhere_ids: set[int] = set()
+        base = (f"SELECT {_LIB_COLUMNS}, u.username AS u_username, fo.name AS folder_name FROM library_files f "
+                "LEFT JOIN users u ON u.id = f.created_by_id LEFT JOIN library_folders fo ON fo.id = f.folder_id ")
+        # Variant members the filters left out (#3628): appended after the
+        # listing in group/position order, flagged variant_elsewhere.
+        if with_variant_members and group_ids:
+            marks = ",".join("?" * len(group_ids))
+            extra_sql = (base + f"WHERE f.deleted_at IS NULL AND f.variant_group_id IN ({marks})")
+            extra_args: list[object] = sorted(group_ids)
+            if owner_user_id:
+                extra_sql += " AND f.created_by_id = ?"
+                extra_args.append(owner_user_id)
+            if internal_only:
+                extra_sql += " AND f.is_external = 0"
+            elif external_only:
+                extra_sql += " AND f.is_external = 1"
+            extra_sql += " ORDER BY f.variant_group_id, f.variant_position, f.id"
+            shown_ids = {int(r["id"]) for r in rows}
+            for r in con.execute(extra_sql, extra_args).fetchall():
+                if int(r["id"]) not in shown_ids:
+                    rows.append(r)
+                    elsewhere_ids.add(int(r["id"]))
+                    group_ids.add(int(r["variant_group_id"]))
+        variant_counts: dict[int, int] = {}
+        masked_names: dict[int, str | None] = {}
+        editable_groups: set[int] = set()
+        if group_ids:
+            marks = ",".join("?" * len(group_ids))
+            ordered = sorted(group_ids)
+            # Sizes across the whole group, restricted to members the caller may see.
+            count_sql = (f"SELECT variant_group_id, COUNT(*) FROM library_files WHERE deleted_at IS NULL "
+                         f"AND variant_group_id IN ({marks})")
+            count_args: list[object] = list(ordered)
+            if owner_user_id:
+                count_sql += " AND created_by_id = ?"
+                count_args.append(owner_user_id)
+            count_sql += " GROUP BY variant_group_id"
+            variant_counts = {int(r[0]): int(r[1]) for r in con.execute(count_sql, count_args).fetchall()}
+            if with_variant_members:
+                for g in con.execute(
+                        f"SELECT id, name, created_by_id FROM file_variant_groups WHERE id IN ({marks}) "
+                        "ORDER BY id", ordered).fetchall():
+                    gid = int(g["id"])
+                    masked_names[gid] = _variant_name_visible(con, g, actor, see_all)
+                auth_on = actor is not None and bool(actor.get("auth_enabled"))
+                update_all = (not auth_on) or bool(actor.get("update_all"))
+                uid = _lib_uid(actor)
+                if update_all:
+                    editable_groups = set(group_ids)
+                elif uid > 0 and actor.get("update_own"):
+                    for r in con.execute(
+                            "SELECT variant_group_id, COUNT(*), SUM(CASE WHEN created_by_id = ? THEN 1 ELSE 0 END) "
+                            f"FROM library_files WHERE deleted_at IS NULL AND variant_group_id IN ({marks}) "
+                            "GROUP BY variant_group_id", [uid, *ordered]).fetchall():
+                        if int(r[2] or 0) > 0 and int(r[2] or 0) == int(r[1]):
+                            editable_groups.add(int(r[0]))
+        out = []
+        for r in rows:
+            gid = int(r["variant_group_id"]) if r["variant_group_id"] is not None else None
+            out.append(_lib_to_json_list(
+                con, r, with_members=with_variant_members,
+                variant_count=variant_counts.get(gid, 0) if gid is not None else 0,
+                variant_name=masked_names.get(gid) if gid is not None else None,
+                variant_editable=(gid in editable_groups) if gid is not None else False,
+                variant_elsewhere=int(r["id"]) in elsewhere_ids))
+        return 200, out
     finally:
         con.close()
 
@@ -6653,6 +6740,8 @@ def library_file_create(content: bytes, filename: str, clears_plate: bool, folde
         return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
     metadata = _lib_metadata(meta)
     meta_text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) if metadata else None
+    # Upstream classify_file_type: plate G-code in the zip -> sliced output.
+    file_type = "gcode.3mf" if meta.get("has_gcode") else "3mf"
     suffix = secrets.token_hex(8)
     rel_file = f"library/library_{suffix}.3mf"
     thumb = meta.get("thumbnail_png")
@@ -6677,14 +6766,14 @@ def library_file_create(content: bytes, filename: str, clears_plate: bool, folde
         cur = con.execute(
             "INSERT INTO library_files (folder_id, filename, file_path, file_type, file_size, file_hash, "
             "thumbnail_path, file_metadata, print_count, notes, clears_plate, created_by_id) "
-            "VALUES (?, ?, ?, '3mf', ?, ?, ?, ?, 0, NULL, ?, ?)",
-            (folder_id or None, base, rel_file, len(content), file_hash, rel_thumb, meta_text,
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
+            (folder_id or None, base, rel_file, file_type, len(content), file_hash, rel_thumb, meta_text,
              1 if clears_plate else 0, _lib_uid(actor) or None))
         con.commit()
         new_id = int(cur.lastrowid)
         row = _lib_row(con, new_id)
         return 200, {
-            "id": new_id, "filename": row["filename"], "file_type": "3mf", "file_size": int(row["file_size"]),
+            "id": new_id, "filename": row["filename"], "file_type": file_type, "file_size": int(row["file_size"]),
             "thumbnail_path": row["thumbnail_path"], "duplicate_of": duplicate_of,
             "metadata": _lib_parse_meta(row),
         }
@@ -7233,6 +7322,377 @@ def library_tags_bulk_assign(payload: object, actor: dict | None) -> tuple[int, 
         con.commit()
         return 200, {"files_updated": files_updated, "associations_added": added,
                      "associations_removed": removed}
+    finally:
+        con.close()
+
+
+# ---- Phase 2c: library variant groups (mirrors components/bam_library) -----
+
+
+def _variant_is_sliced(row: sqlite3.Row) -> bool:
+    return (row["file_type"] or "3mf") in ("gcode.3mf", "gcode")
+
+
+def _variant_resolve_model(row: sqlite3.Row, explicit: str | None = None) -> str:
+    if explicit:
+        raw: object = explicit
+    elif row["variant_target_model"]:
+        raw = row["variant_target_model"]
+    else:
+        meta = _lib_parse_meta(row)
+        raw = (meta or {}).get("sliced_for_model")
+    return _queue_normalize_model(raw)
+
+
+def _variant_shown(row: sqlite3.Row, actor: dict | None, see_all: bool) -> str:
+    if see_all or actor is None or not actor.get("auth_enabled"):
+        return row["filename"]
+    uid = _lib_uid(actor)
+    if uid > 0 and row["created_by_id"] is not None and int(row["created_by_id"]) == uid:
+        return row["filename"]
+    return "another file"
+
+
+def _variant_load_file(con: sqlite3.Connection, file_id: int, actor: dict | None, can_all: bool):
+    row = _lib_row(con, file_id)
+    if row is None:
+        return None
+    if actor is not None and actor.get("auth_enabled") and not can_all:
+        uid = _lib_uid(actor)
+        if uid <= 0 or row["created_by_id"] is None or int(row["created_by_id"]) != uid:
+            return None
+    return row
+
+
+def _variant_fetch_group(con: sqlite3.Connection, group_id: int) -> sqlite3.Row | None:
+    return con.execute("SELECT id, name, created_by_id FROM file_variant_groups WHERE id = ?", (group_id,)).fetchone()
+
+
+def _variant_load_members(con: sqlite3.Connection, group_id: int, actor: dict | None,
+                          see_all: bool) -> list[sqlite3.Row]:
+    own_only = actor is not None and actor.get("auth_enabled") and not see_all
+    uid = _lib_uid(actor)
+    if own_only and uid <= 0:
+        return []
+    sql = (f"SELECT {_LIB_COLUMNS}, u.username AS u_username, fo.name AS folder_name FROM library_files f "
+           "LEFT JOIN users u ON u.id = f.created_by_id LEFT JOIN library_folders fo ON fo.id = f.folder_id "
+           "WHERE f.deleted_at IS NULL AND f.variant_group_id = ?")
+    args: list[object] = [group_id]
+    if own_only:
+        sql += " AND f.created_by_id = ?"
+        args.append(uid)
+    sql += " ORDER BY f.variant_position, f.id"
+    return con.execute(sql, args).fetchall()
+
+
+def _variant_name_visible(con: sqlite3.Connection, group: sqlite3.Row, actor: dict | None,
+                          see_all: bool) -> str | None:
+    if see_all or actor is None or not actor.get("auth_enabled"):
+        return group["name"]
+    uid = _lib_uid(actor)
+    if uid <= 0:
+        return None
+    if group["created_by_id"] is not None and int(group["created_by_id"]) == uid:
+        return group["name"]
+    hit = con.execute(
+        "SELECT 1 FROM library_files WHERE variant_group_id = ? AND deleted_at IS NULL AND created_by_id = ? "
+        "AND filename = ? LIMIT 1", (group["id"], uid, group["name"])).fetchone()
+    return group["name"] if hit is not None else None
+
+
+def _variant_group_response(con: sqlite3.Connection, group_id: int, actor: dict | None,
+                            require_members: bool = True) -> tuple[int, object]:
+    group = _variant_fetch_group(con, group_id)
+    if group is None:
+        return 404, {"detail": "Variant group not found"}
+    see_all = _lib_sees_all(actor)
+    members = _variant_load_members(con, group_id, actor, see_all)
+    if require_members and not members:
+        return 404, {"detail": "Variant group not found"}
+    name = _variant_name_visible(con, group, actor, see_all)
+    if name is None:
+        name = members[0]["filename"] if members else ""
+    return 200, {
+        "id": int(group["id"]),
+        "name": name,
+        "members": [{
+            "library_file_id": int(f["id"]),
+            "filename": f["filename"],
+            "target_model": _variant_resolve_model(f),
+            "position": int(f["variant_position"] or 0),
+            "clears_plate": bool(f["clears_plate"]),
+        } for f in members],
+    }
+
+
+def _variant_authorize_change(con: sqlite3.Connection, group_id: int,
+                              actor: dict | None) -> tuple[int, object] | None:
+    group = _variant_fetch_group(con, group_id)
+    if group is None:
+        return 404, {"detail": "Variant group not found"}
+    can_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("update_all"))
+    if can_all:
+        return None
+    visible = _variant_load_members(con, group_id, actor, bool(actor.get("read_all")))
+    if not visible:
+        return 404, {"detail": "Variant group not found"}
+    uid = _lib_uid(actor)
+    foreign = con.execute(
+        "SELECT 1 FROM library_files WHERE variant_group_id = ? AND deleted_at IS NULL "
+        "AND (created_by_id IS NULL OR created_by_id <> ?) LIMIT 1", (group_id, uid)).fetchone()
+    if foreign is not None:
+        return 403, {"detail": "You may not change this variant group"}
+    return None
+
+
+def _variant_parse_name(payload: dict) -> tuple[bool, str | None]:
+    if "name" not in payload or payload["name"] is None:
+        return True, None
+    value = payload["name"]
+    if not isinstance(value, str) or len(value) > 255:
+        return False, None
+    return True, value
+
+
+def _variant_parse_member_spec(payload: object) -> tuple[bool, int, str | None]:
+    if not isinstance(payload, dict):
+        return False, 0, None
+    fid = payload.get("library_file_id")
+    if not _q_is_int(fid):
+        return False, 0, None
+    target_model = payload.get("target_model")
+    if target_model is not None and (not isinstance(target_model, str) or len(target_model) > 50):
+        return False, 0, None
+    return True, int(fid), target_model
+
+
+def library_variant_group_create(payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    members = payload.get("members")
+    if not isinstance(members, list) or len(members) < 2:
+        return 422, {"detail": "Invalid request"}
+    specs: list[tuple[int, str | None]] = []
+    for m in members:
+        ok, fid, target_model = _variant_parse_member_spec(m)
+        if not ok:
+            return 422, {"detail": "Invalid request"}
+        specs.append((fid, target_model))
+    ok, name_val = _variant_parse_name(payload)
+    if not ok:
+        return 422, {"detail": "Invalid request"}
+    file_ids = [s[0] for s in specs]
+    if len(set(file_ids)) != len(file_ids):
+        return 400, {"detail": "The same file cannot appear twice in a variant group"}
+    con = db_connect()
+    try:
+        can_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("update_all"))
+        see_all = _lib_sees_all(actor)
+        files: list[sqlite3.Row] = []
+        for fid, _target_model in specs:
+            row = _variant_load_file(con, fid, actor, can_all)
+            if row is None:
+                return 404, {"detail": f"Library file not found: {fid}"}
+            files.append(row)
+        for f in files:
+            if f["variant_group_id"] is not None:
+                return 409, {"detail": f"{_variant_shown(f, actor, see_all)} already belongs to a variant group"}
+        models: dict[str, str] = {}
+        persist: list[tuple[int, str]] = []
+        for f, (_fid, target_model) in zip(files, specs):
+            shown = _variant_shown(f, actor, see_all)
+            if not _variant_is_sliced(f):
+                return 400, {"detail": f"{shown} is not a sliced file \u2014 only sliced output can be a print variant"}
+            explicit = bool(target_model)
+            model = _variant_resolve_model(f, target_model if explicit else None)
+            if not model:
+                return 400, {"detail": f"{shown} does not say which printer it was sliced for \u2014 set its "
+                                      "target model explicitly"}
+            if model in models:
+                return 400, {"detail": f"{shown} and {models[model]} are both sliced for {model} \u2014 "
+                                      "variants must target different printers"}
+            models[model] = shown
+            if explicit:
+                persist.append((int(f["id"]), model))
+        if not name_val:
+            name = "Variant group"
+            for f in files:
+                if _variant_shown(f, actor, see_all) == f["filename"]:
+                    name = f["filename"]
+                    break
+        else:
+            name = name_val
+        cur = con.execute("INSERT INTO file_variant_groups (name, created_by_id) VALUES (?, ?)",
+                          (name, _lib_uid(actor) or None))
+        gid = int(cur.lastrowid)
+        for fid2, model in persist:
+            con.execute("UPDATE library_files SET variant_target_model = ? WHERE id = ?", (model, fid2))
+        for pos, (fid, _target_model) in enumerate(specs):
+            con.execute("UPDATE library_files SET variant_group_id = ?, variant_position = ? WHERE id = ?",
+                        (gid, pos, fid))
+        con.commit()
+        status, body = _variant_group_response(con, gid, actor, require_members=False)
+        return (201 if status == 200 else status), body
+    finally:
+        con.close()
+
+
+def library_variant_group_by_file(file_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _variant_load_file(con, file_id, actor, _lib_sees_all(actor))
+        if row is None:
+            return 404, {"detail": "Library file not found"}
+        if row["variant_group_id"] is None:
+            return 404, {"detail": "File is not part of a variant group"}
+        return _variant_group_response(con, int(row["variant_group_id"]), actor, require_members=False)
+    finally:
+        con.close()
+
+
+def library_variant_group_get(group_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        return _variant_group_response(con, group_id, actor, require_members=True)
+    finally:
+        con.close()
+
+
+def library_variant_group_update(group_id: int, payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    ok, name_val = _variant_parse_name(payload)
+    if not ok:
+        return 422, {"detail": "Invalid request"}
+    has_members = False
+    member_ids: list[int] = []
+    if "member_file_ids" in payload and payload["member_file_ids"] is not None:
+        raw = payload["member_file_ids"]
+        if not isinstance(raw, list) or not all(_q_is_int(v) for v in raw):
+            return 422, {"detail": "Invalid request"}
+        member_ids = [int(v) for v in raw]
+        has_members = True
+    con = db_connect()
+    try:
+        denied = _variant_authorize_change(con, group_id, actor)
+        if denied is not None:
+            return denied
+        can_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("update_all"))
+        if has_members:
+            current = {int(r["id"]) for r in con.execute(
+                "SELECT id FROM library_files WHERE variant_group_id = ? AND deleted_at IS NULL",
+                (group_id,)).fetchall()}
+            if set(member_ids) != current:
+                return 400, {"detail": "member_file_ids must list exactly the group's current members"}
+            loaded: set[int] = set()
+            for fid in member_ids:
+                if _variant_load_file(con, fid, actor, can_all) is not None:
+                    loaded.add(fid)
+            if len(loaded) != len(member_ids):
+                return 404, {"detail": "Library file not found"}
+        if name_val is not None:
+            con.execute("UPDATE file_variant_groups SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (name_val, group_id))
+        if has_members:
+            for pos, fid in enumerate(member_ids):
+                con.execute("UPDATE library_files SET variant_position = ? WHERE id = ?", (pos, fid))
+        con.commit()
+        return _variant_group_response(con, group_id, actor, require_members=False)
+    finally:
+        con.close()
+
+
+def library_variant_group_add_member(group_id: int, payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    ok, fid, target_model = _variant_parse_member_spec(payload)
+    if not ok:
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        denied = _variant_authorize_change(con, group_id, actor)
+        if denied is not None:
+            return denied
+        can_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("update_all"))
+        see_all = _lib_sees_all(actor)
+        row = _variant_load_file(con, fid, actor, can_all)
+        if row is None:
+            return 404, {"detail": "Library file not found"}
+        added = _variant_shown(row, actor, see_all)
+        if row["variant_group_id"] is not None and int(row["variant_group_id"]) == group_id:
+            return 409, {"detail": f"{added} is already in this group"}
+        if row["variant_group_id"] is not None:
+            return 409, {"detail": f"{added} already belongs to a variant group"}
+        if not _variant_is_sliced(row):
+            return 400, {"detail": f"{added} is not a sliced file \u2014 only sliced output can be a print variant"}
+        explicit = bool(target_model)
+        model = _variant_resolve_model(row, target_model if explicit else None)
+        if not model:
+            return 400, {"detail": f"{added} does not say which printer it was sliced for \u2014 set its "
+                                  "target model explicitly"}
+        existing = _variant_load_members(con, group_id, None, True)
+        for other in existing:
+            if _variant_resolve_model(other) == model:
+                return 400, {"detail": f"{added} and {_variant_shown(other, actor, see_all)} are both sliced for "
+                                      f"{model} \u2014 variants must target different printers"}
+        if explicit:
+            con.execute("UPDATE library_files SET variant_target_model = ?, variant_group_id = ?, "
+                        "variant_position = ? WHERE id = ?", (model, group_id, len(existing), fid))
+        else:
+            con.execute("UPDATE library_files SET variant_group_id = ?, variant_position = ? WHERE id = ?",
+                        (group_id, len(existing), fid))
+        con.commit()
+        return _variant_group_response(con, group_id, actor, require_members=False)
+    finally:
+        con.close()
+
+
+def library_variant_group_remove_member(group_id: int, file_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        denied = _variant_authorize_change(con, group_id, actor)
+        if denied is not None:
+            return denied
+        can_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("update_all"))
+        row = _variant_load_file(con, file_id, actor, can_all)
+        if row is None or row["variant_group_id"] is None or int(row["variant_group_id"]) != group_id:
+            return 404, {"detail": "Variant group not found"}
+        con.execute("UPDATE library_files SET variant_group_id = NULL, variant_position = 0 WHERE id = ?", (file_id,))
+        live = int(con.execute("SELECT COUNT(*) FROM library_files WHERE variant_group_id = ? AND deleted_at IS NULL",
+                               (group_id,)).fetchone()[0])
+        if live < 2:
+            con.execute("UPDATE library_files SET variant_group_id = NULL, variant_position = 0 "
+                        "WHERE variant_group_id = ?", (group_id,))
+            con.execute("DELETE FROM file_variant_groups WHERE id = ?", (group_id,))
+        con.commit()
+        return 204, None
+    finally:
+        con.close()
+
+
+def library_variant_group_delete(group_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        denied = _variant_authorize_change(con, group_id, actor)
+        if denied is not None:
+            return denied
+        con.execute("UPDATE library_files SET variant_group_id = NULL, variant_position = 0 "
+                    "WHERE variant_group_id = ?", (group_id,))
+        con.execute("DELETE FROM file_variant_groups WHERE id = ?", (group_id,))
+        con.commit()
+        return 204, None
     finally:
         con.close()
 
@@ -9819,6 +10279,141 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _library_variant_groups_request(self, path: str, method: str, query: str = "") -> bool:
+        prefix = "/api/v1/library/variant-groups"
+        segs: list[str] = [s for s in path.split("/") if s][4:] if path.startswith(prefix + "/") else []
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def ownership(all_perm: str, own_perm: str):
+            first = self._authorize((all_perm,))
+            if first["allowed"]:
+                return first["caller"], True
+            if first["status"] != 403:
+                gate_failure(first)
+                return None
+            second = self._authorize((own_perm,))
+            if second["allowed"]:
+                return second["caller"], False
+            if second["status"] != 403:
+                gate_failure(second)
+                return None
+            self._error(403, f"Missing permission: {own_perm} or {all_perm}")
+            return None
+
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        def build_actor(caller: dict) -> dict:
+            return {
+                "auth_enabled": bool(caller.get("auth_enabled")),
+                "has_user": bool(caller.get("has_user")),
+                "user_id": int(caller.get("user_id") or 0),
+                "read_all": caller_can("library:read_all"),
+                "update_all": caller_can("library:update_all"),
+                "update_own": caller_can("library:update_own"),
+                "delete_all": caller_can("library:delete_all"),
+                "delete_own": caller_can("library:delete_own"),
+                "clear_plate": caller_can("printers:clear_plate"),
+            }
+
+        def read_json_body():
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return None
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return None
+            return payload
+
+        def pos_int(seg: str) -> int | None:
+            if seg.isdigit() and 0 < int(seg) < 10**18:
+                return int(seg)
+            return None
+
+        if method == "POST":
+            if not segs:
+                access = ownership("library:update_all", "library:update_own")
+                if access is None:
+                    return True
+                caller, _read_all = access
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*library_variant_group_create(payload, build_actor(caller)))
+                return True
+            if len(segs) == 2 and pos_int(segs[0]) is not None and segs[1] == "members":
+                access = ownership("library:update_all", "library:update_own")
+                if access is None:
+                    return True
+                caller, _read_all = access
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*library_variant_group_add_member(
+                    int(segs[0]), payload, build_actor(caller)))
+                return True
+            self._error(404, "Not Found")
+            return True
+        if method == "GET":
+            group_id = None
+            file_id = None
+            if len(segs) == 1 and pos_int(segs[0]) is not None:
+                group_id = int(segs[0])
+            elif len(segs) == 2 and segs[0] == "by-file" and pos_int(segs[1]) is not None:
+                file_id = int(segs[1])
+            else:
+                self._error(404, "Not Found")
+                return True
+            access = ownership("library:read_all", "library:read_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            actor = build_actor(caller)
+            if file_id is not None:
+                self._result(*library_variant_group_by_file(file_id, actor))
+            else:
+                self._result(*library_variant_group_get(group_id, actor))
+            return True
+        if method == "PATCH":
+            if not (len(segs) == 1 and pos_int(segs[0]) is not None):
+                self._error(404, "Not Found")
+                return True
+            access = ownership("library:update_all", "library:update_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            payload = read_json_body()
+            if payload is None:
+                return True
+            self._result(*library_variant_group_update(int(segs[0]), payload, build_actor(caller)))
+            return True
+        if method == "DELETE":
+            group_id = None
+            file_id = None
+            if len(segs) == 1 and pos_int(segs[0]) is not None:
+                group_id = int(segs[0])
+            elif (len(segs) == 3 and pos_int(segs[0]) is not None and segs[1] == "members"
+                  and pos_int(segs[2]) is not None):
+                group_id, file_id = int(segs[0]), int(segs[2])
+            else:
+                self._error(404, "Not Found")
+                return True
+            access = ownership("library:update_all", "library:update_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            actor = build_actor(caller)
+            if file_id is not None:
+                self._result(*library_variant_group_remove_member(group_id, file_id, actor))
+            else:
+                self._result(*library_variant_group_delete(group_id, actor))
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def _library_tags_request(self, path: str, method: str, query: str = "") -> bool:
         segs: list[str] = [s for s in path.split("/") if s][4:] if path.startswith("/api/v1/library/tags/") else []
 
@@ -10184,6 +10779,8 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _library_request(self, path: str, method: str, query: str = "") -> bool:
+        if path == "/api/v1/library/variant-groups" or path.startswith("/api/v1/library/variant-groups/"):
+            return self._library_variant_groups_request(path, method, query)
         if path == "/api/v1/library/tags" or path.startswith("/api/v1/library/tags/"):
             return self._library_tags_request(path, method, query)
         if path.startswith("/api/v1/library/trash") or path.startswith("/api/v1/library/purge"):
@@ -10286,7 +10883,9 @@ class Handler(BaseHTTPRequestHandler):
                 include_root = parse_bool("include_root", True)
                 internal_only = parse_bool("internal_only", False)
                 external_only = parse_bool("external_only", False)
-                if include_root is None or internal_only is None or external_only is None:
+                with_variant_members = parse_bool("with_variant_members", False)
+                if (include_root is None or internal_only is None or external_only is None
+                        or with_variant_members is None):
                     self._error(422, "Invalid request")
                     return True
                 tag_ids_f: list[int] = []
@@ -10298,8 +10897,9 @@ class Handler(BaseHTTPRequestHandler):
                             return True
                         tag_ids_f.append(int(tval))
                 owner = None if read_all else caller_uid(caller)
-                self._result(*library_files_list(folder_id is not None, folder_id, include_root, internal_only,
-                                                 external_only, owner, tag_ids_f or None))
+                self._result(*library_files_list(
+                    folder_id is not None, folder_id, include_root, internal_only, external_only, owner,
+                    tag_ids_f or None, bool(with_variant_members), build_actor(caller)))
                 return True
             file_id = None
             kind = None

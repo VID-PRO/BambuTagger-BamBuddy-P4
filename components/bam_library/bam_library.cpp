@@ -45,15 +45,17 @@ struct LibRow {
   bool is_external = false, clears_plate = false;
   bool has_folder = false, has_project = false, has_hash = false, has_thumb = false, has_meta = false,
        has_last_printed = false, has_notes = false, has_external_url = false, has_creator = false, has_u_name = false,
-       has_folder_name = false;
+       has_folder_name = false, has_variant_group = false, has_variant_target = false;
+  int64_t variant_group_id = 0, variant_position = 0;
   std::string filename, file_path, file_type, file_hash, thumbnail_path, metadata, last_printed_at, notes, external_url,
-      created_at, updated_at, u_username, folder_name;
+      created_at, updated_at, u_username, folder_name, variant_target_model;
 };
 
 const char *kLibSelect =
     "SELECT f.id, f.folder_id, f.project_id, f.is_external, f.filename, f.file_path, f.file_type, f.file_size, "
     "f.file_hash, f.thumbnail_path, f.file_metadata, f.print_count, f.last_printed_at, f.notes, f.clears_plate, "
-    "f.external_url, f.source_url, f.created_by_id, f.deleted_at, f.created_at, f.updated_at, u.username, fo.name "
+    "f.external_url, f.source_url, f.created_by_id, f.deleted_at, f.created_at, f.updated_at, u.username, fo.name, "
+    "f.variant_group_id, f.variant_position, f.variant_target_model "
     "FROM library_files f LEFT JOIN users u ON u.id = f.created_by_id "
     "LEFT JOIN library_folders fo ON fo.id = f.folder_id";
 
@@ -95,6 +97,10 @@ void load_lib_row(sqlite3_stmt *st, LibRow &f) {
   f.updated_at = col_text(st, 20);
   f.u_username = col_opt(st, 21, &f.has_u_name);
   f.folder_name = col_opt(st, 22, &f.has_folder_name);
+  f.has_variant_group = col_has(st, 23);
+  f.variant_group_id = f.has_variant_group ? sqlite3_column_int64(st, 23) : 0;
+  f.variant_position = col_has(st, 24) ? sqlite3_column_int64(st, 24) : 0;
+  f.variant_target_model = col_opt(st, 25, &f.has_variant_target);
 }
 
 struct FolderRow {
@@ -238,7 +244,16 @@ cJSON *lib_to_json_full_locked(sqlite3 *db, const LibRow &f) {
   return o;
 }
 
-cJSON *lib_to_json_list_locked(sqlite3 *db, const LibRow &f) {
+struct ListVariantInfo {
+  bool with_members = false;
+  int64_t count = 0;
+  bool has_name = false;
+  std::string name;
+  bool editable = false;
+  bool elsewhere = false;
+};
+
+cJSON *lib_to_json_list_locked(sqlite3 *db, const LibRow &f, const ListVariantInfo &vi) {
   cJSON *o = cJSON_CreateObject();
   if (o == nullptr) return nullptr;
   cJSON_AddNumberToObject(o, "id", static_cast<double>(f.id));
@@ -276,12 +291,27 @@ cJSON *lib_to_json_list_locked(sqlite3 *db, const LibRow &f) {
     }
   }
   cJSON_AddItemToObject(o, "tags", tags);
-  cJSON_AddNullToObject(o, "variant_group_id");
-  cJSON_AddNumberToObject(o, "variant_count", 0);
-  cJSON_AddNullToObject(o, "variant_group_name");
-  cJSON_AddNullToObject(o, "variant_position");
-  cJSON_AddNullToObject(o, "variant_group_editable");
-  cJSON_AddBoolToObject(o, "variant_elsewhere", false);
+  if (f.has_variant_group) {
+    cJSON_AddNumberToObject(o, "variant_group_id", static_cast<double>(f.variant_group_id));
+    cJSON_AddNumberToObject(o, "variant_count", static_cast<double>(vi.count));
+    if (vi.with_members) {
+      if (vi.has_name) cJSON_AddStringToObject(o, "variant_group_name", vi.name.c_str());
+      else cJSON_AddNullToObject(o, "variant_group_name");
+      cJSON_AddNumberToObject(o, "variant_position", static_cast<double>(f.variant_position));
+      cJSON_AddBoolToObject(o, "variant_group_editable", vi.editable);
+    } else {
+      cJSON_AddNullToObject(o, "variant_group_name");
+      cJSON_AddNullToObject(o, "variant_position");
+      cJSON_AddNullToObject(o, "variant_group_editable");
+    }
+  } else {
+    cJSON_AddNullToObject(o, "variant_group_id");
+    cJSON_AddNumberToObject(o, "variant_count", 0);
+    cJSON_AddNullToObject(o, "variant_group_name");
+    cJSON_AddNullToObject(o, "variant_position");
+    cJSON_AddNullToObject(o, "variant_group_editable");
+  }
+  cJSON_AddBoolToObject(o, "variant_elsewhere", vi.elsewhere);
   add_nullable_str(o, "folder_name", f.has_folder && f.has_folder_name, f.folder_name);
   add_nullable_str(o, "external_url", f.has_external_url, f.external_url);
   cJSON_AddBoolToObject(o, "clears_plate", f.clears_plate);
@@ -760,6 +790,235 @@ bool delete_folder_tree_locked(sqlite3 *db, int64_t folder_id, int *status) {
   return true;
 }
 
+
+// ---- variant group helpers (caller holds DbLock) ---------------------------
+
+struct VariantGroupRow {
+  int64_t id = 0, created_by_id = 0;
+  bool has_creator = false;
+  std::string name;
+};
+
+struct VariantMemberInput {
+  int64_t file_id = 0;
+  bool has_target = false;
+  std::string target_model;
+};
+
+bool variant_is_sliced_type(const LibRow &f) { return f.file_type == "gcode.3mf" || f.file_type == "gcode"; }
+
+// Mirrors the queue's normalize_model_name: internal codes / "Bambu Lab ..."
+// names resolve to short names, the "Bambu Lab " prefix is stripped otherwise.
+std::string variant_normalize_model(const std::string &raw) {
+  std::string s = trim_copy(raw);
+  if (s.empty()) return "";
+  static const struct {
+    const char *from;
+    const char *to;
+  } kMap[] = {
+      {"BL-P001", "X1C"}, {"BL-P002", "X1"},  {"C13", "X1E"},     {"C11", "P1P"},   {"C12", "P1S"},
+      {"P1P", "P1P"},     {"P1S", "P1S"},     {"N7", "P2S"},      {"P2S", "P2S"},   {"N6", "X2D"},
+      {"N9", "A2L"},      {"A11", "A1"},      {"A12", "A1 Mini"}, {"N1", "A1 Mini"}, {"N2S", "A1"},
+      {"A04", "A1 Mini"}, {"O1D", "H2D"},     {"O1E", "H2D Pro"}, {"O2D", "H2D Pro"}, {"O1C", "H2C"},
+      {"O1C2", "H2C"},    {"O1S", "H2S"},     {"N10", "H3C"},     {"Bambu Lab X1 Carbon", "X1C"},
+      {"Bambu Lab X1", "X1"}, {"Bambu Lab X1E", "X1E"}, {"Bambu Lab P1S", "P1S"}, {"Bambu Lab P1P", "P1P"},
+      {"Bambu Lab P2S", "P2S"}, {"Bambu Lab A1", "A1"}, {"Bambu Lab A1 Mini", "A1 Mini"},
+      {"Bambu Lab A1 mini", "A1 Mini"}, {"Bambu Lab A1M", "A1 Mini"}, {"Bambu Lab H2D", "H2D"},
+      {"Bambu Lab H2D Pro", "H2D Pro"}, {"Bambu Lab H2C", "H2C"}, {"Bambu Lab H2S", "H2S"},
+      {"Bambu Lab X2D", "X2D"}, {"Bambu Lab A2L", "A2L"}, {"Bambu Lab H3C", "H3C"}, {"Bambu Lab P3C", "P3C"},
+  };
+  for (const auto &e : kMap) {
+    if (s == e.from) return e.to;
+  }
+  const std::string low = to_lower_ascii(s);
+  if (low.rfind("bambu lab ", 0) == 0) s = trim_copy(s.substr(10));
+  return s;
+}
+
+std::string variant_metadata_model(const LibRow &f) {
+  if (!f.has_meta || f.metadata.empty()) return "";
+  cJSON *m = cJSON_ParseWithLength(f.metadata.data(), f.metadata.size());
+  if (m == nullptr) return "";
+  std::string raw;
+  if (cJSON_IsObject(m)) {
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(m, "sliced_for_model");
+    if (cJSON_IsString(it) && it->valuestring != nullptr) raw = it->valuestring;
+  }
+  cJSON_Delete(m);
+  return raw;
+}
+
+// Precedence: explicit request choice, durable override on the file, metadata.
+std::string variant_resolve_model(const LibRow &f, const std::string *explicit_model = nullptr) {
+  std::string raw;
+  if (explicit_model != nullptr && !explicit_model->empty()) raw = *explicit_model;
+  else if (f.has_variant_target) raw = f.variant_target_model;
+  else raw = variant_metadata_model(f);
+  return variant_normalize_model(raw);
+}
+
+std::string variant_shown_filename(const LibRow &f, const bam_library_actor_t *actor, bool can_see_all) {
+  if (can_see_all || actor == nullptr || !actor->auth_enabled) return f.filename;
+  const int64_t uid = actor_uid(actor);
+  if (uid > 0 && f.has_creator && f.created_by_id == uid) return f.filename;
+  return "another file";
+}
+
+bool variant_load_file_locked(sqlite3 *db, int64_t file_id, const bam_library_actor_t *actor, bool can_access_all,
+                              LibRow *out) {
+  if (!fetch_lib_locked(db, file_id, out)) return false;
+  if (actor != nullptr && actor->auth_enabled && !can_access_all) {
+    const int64_t uid = actor_uid(actor);
+    if (uid <= 0 || !out->has_creator || out->created_by_id != uid) return false;
+  }
+  return true;
+}
+
+bool variant_fetch_group_locked(sqlite3 *db, int64_t group_id, VariantGroupRow *out) {
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT id, name, created_by_id FROM file_variant_groups WHERE id = ?1 LIMIT 1;", -1, &st,
+                         nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_int64(st, 1, group_id);
+  bool found = false;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    out->id = sqlite3_column_int64(st, 0);
+    out->name = col_text(st, 1);
+    out->has_creator = col_has(st, 2);
+    out->created_by_id = out->has_creator ? sqlite3_column_int64(st, 2) : 0;
+    found = true;
+  }
+  sqlite3_finalize(st);
+  return found;
+}
+
+std::vector<LibRow> variant_load_members_locked(sqlite3 *db, int64_t group_id, const bam_library_actor_t *actor,
+                                                bool can_see_all) {
+  std::vector<LibRow> out;
+  const bool own_only = actor != nullptr && actor->auth_enabled && !can_see_all;
+  const int64_t uid = actor_uid(actor);
+  if (own_only && uid <= 0) return out;
+  std::string sql =
+      std::string(kLibSelect) + " WHERE f.deleted_at IS NULL AND f.variant_group_id = " + std::to_string(group_id);
+  if (own_only) sql += " AND f.created_by_id = " + std::to_string(uid);
+  sql += " ORDER BY f.variant_position, f.id;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      LibRow f;
+      load_lib_row(st, f);
+      out.push_back(f);
+    }
+    sqlite3_finalize(st);
+  }
+  return out;
+}
+
+// A stored group name is hidden from callers who cannot read every member
+// unless they created the group or it matches one of their visible members.
+bool variant_group_name_visible_locked(sqlite3 *db, const VariantGroupRow &g, const bam_library_actor_t *actor,
+                                       bool can_see_all, std::string *out) {
+  if (can_see_all || actor == nullptr || !actor->auth_enabled) {
+    *out = g.name;
+    return true;
+  }
+  const int64_t uid = actor_uid(actor);
+  if (uid <= 0) return false;
+  if (g.has_creator && g.created_by_id == uid) {
+    *out = g.name;
+    return true;
+  }
+  bool hit = false;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT 1 FROM library_files WHERE variant_group_id = ?1 AND deleted_at IS NULL AND "
+                         "created_by_id = ?2 AND filename = ?3 LIMIT 1;",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_int64(st, 1, g.id);
+    sqlite3_bind_int64(st, 2, uid);
+    sqlite3_bind_text(st, 3, g.name.c_str(), -1, SQLITE_TRANSIENT);
+    hit = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+  }
+  if (hit) *out = g.name;
+  return hit;
+}
+
+cJSON *variant_group_response_locked(sqlite3 *db, int64_t group_id, const bam_library_actor_t *actor,
+                                     bool require_members, int *status) {
+  VariantGroupRow g;
+  if (!variant_fetch_group_locked(db, group_id, &g)) return status_error(404, "Variant group not found", status);
+  const bool see_all = sees_all(actor);
+  const std::vector<LibRow> members = variant_load_members_locked(db, group_id, actor, see_all);
+  if (require_members && members.empty()) return status_error(404, "Variant group not found", status);
+  std::string name;
+  if (!variant_group_name_visible_locked(db, g, actor, see_all, &name)) {
+    name = members.empty() ? "" : members[0].filename;
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "id", static_cast<double>(g.id));
+  cJSON_AddStringToObject(o, "name", name.c_str());
+  cJSON *arr = cJSON_CreateArray();
+  for (const auto &f : members) {
+    cJSON *m = cJSON_CreateObject();
+    cJSON_AddNumberToObject(m, "library_file_id", static_cast<double>(f.id));
+    cJSON_AddStringToObject(m, "filename", f.filename.c_str());
+    const std::string target = variant_resolve_model(f, nullptr);
+    cJSON_AddStringToObject(m, "target_model", target.c_str());
+    cJSON_AddNumberToObject(m, "position", static_cast<double>(f.variant_position));
+    cJSON_AddBoolToObject(m, "clears_plate", f.clears_plate);
+    cJSON_AddItemToArray(arr, m);
+  }
+  cJSON_AddItemToObject(o, "members", arr);
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+// nullptr when the group may be changed; otherwise an error object with
+// *status set (404 for missing/invisible, 403 when a live member is foreign).
+cJSON *variant_authorize_group_change_locked(sqlite3 *db, int64_t group_id, const bam_library_actor_t *actor,
+                                             int *status) {
+  VariantGroupRow g;
+  if (!variant_fetch_group_locked(db, group_id, &g)) return status_error(404, "Variant group not found", status);
+  const bool can_update_all = actor == nullptr || !actor->auth_enabled || actor->update_all;
+  if (can_update_all) return nullptr;
+  const bool see_all = actor->read_all;
+  const std::vector<LibRow> visible = variant_load_members_locked(db, group_id, actor, see_all);
+  if (visible.empty()) return status_error(404, "Variant group not found", status);
+  const int64_t uid = actor_uid(actor);
+  bool foreign = false;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT 1 FROM library_files WHERE variant_group_id = ?1 AND deleted_at IS NULL AND "
+                         "(created_by_id IS NULL OR created_by_id <> ?2) LIMIT 1;",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_int64(st, 1, group_id);
+    sqlite3_bind_int64(st, 2, uid);
+    foreign = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+  }
+  if (foreign) return status_error(403, "You may not change this variant group", status);
+  return nullptr;
+}
+
+bool variant_parse_member_spec(const cJSON *it, VariantMemberInput *out) {
+  if (it == nullptr || !cJSON_IsObject(it)) return false;
+  const cJSON *fid = cJSON_GetObjectItemCaseSensitive(it, "library_file_id");
+  if (!is_int_json(fid)) return false;
+  out->file_id = static_cast<int64_t>(fid->valuedouble);
+  const cJSON *tm = cJSON_GetObjectItemCaseSensitive(it, "target_model");
+  if (tm != nullptr && !cJSON_IsNull(tm)) {
+    if (!cJSON_IsString(tm) || tm->valuestring == nullptr) return false;
+    const std::string s(tm->valuestring);
+    if (s.size() > 50) return false;
+    out->has_target = true;
+    out->target_model = s;
+  }
+  return true;
+}
+
 // Optional positive-int field: absent/null -> *present=false; invalid -> false.
 bool read_opt_int_field(const cJSON *b, const char *k, int64_t *out, bool *present) {
   const cJSON *it = field(b, k);
@@ -813,8 +1072,14 @@ esp_err_t bam_library_init(const char *data_dir) {
       "tag_id INTEGER NOT NULL REFERENCES library_tags (id) ON DELETE CASCADE, "
       "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (file_id, tag_id));",
       "CREATE INDEX IF NOT EXISTS ix_library_file_tags_tag_id ON library_file_tags (tag_id);",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '14') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 14 THEN '14' ELSE value END;",
+      // Phase 2c: library variant groups (#671 / #2570), schema v15
+      "CREATE TABLE IF NOT EXISTS file_variant_groups ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL, "
+      "created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, "
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+      "CREATE INDEX IF NOT EXISTS ix_library_files_variant_group_id ON library_files (variant_group_id);",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '15') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 15 THEN '15' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;
@@ -826,7 +1091,8 @@ esp_err_t bam_library_init(const char *data_dir) {
 
 cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bool include_root,
                                    bool internal_only, bool external_only, const int64_t *tag_ids,
-                                   size_t tag_ids_count, const bam_library_actor_t *actor, int *status) {
+                                   size_t tag_ids_count, bool with_variant_members,
+                                   const bam_library_actor_t *actor, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (internal_only && external_only) {
@@ -840,7 +1106,8 @@ cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bo
     cJSON_Delete(arr);
     return status_error(503, kStorageNotReadyDetail, status);
   }
-  const int64_t owner_filter = sees_all(actor) ? 0 : actor_uid(actor);
+  const bool see_all = sees_all(actor);
+  const int64_t owner_filter = see_all ? 0 : actor_uid(actor);
   std::string sql = std::string(kLibSelect) + " WHERE f.deleted_at IS NULL";
   if (tag_ids != nullptr && tag_ids_count > 0) {
     // Tag filter is cross-cutting: it bypasses folder/root/internal/external
@@ -861,14 +1128,136 @@ cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bo
   }
   if (owner_filter > 0) sql += " AND f.created_by_id = " + std::to_string(owner_filter);
   sql += " ORDER BY f.created_at DESC, f.id DESC;";
+  std::vector<LibRow> rows;
+  std::set<int64_t> elsewhere_ids;
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
     while (sqlite3_step(st) == SQLITE_ROW) {
       LibRow f;
       load_lib_row(st, f);
-      cJSON_AddItemToArray(arr, lib_to_json_list_locked(db, f));
+      rows.push_back(f);
     }
     sqlite3_finalize(st);
+  }
+  std::set<int64_t> group_ids;
+  for (const auto &f : rows) {
+    if (f.has_variant_group) group_ids.insert(f.variant_group_id);
+  }
+  // Variant members the filters left out (#3628): appended after the listing
+  // in group/position order and flagged variant_elsewhere.
+  if (with_variant_members && !group_ids.empty()) {
+    std::string gsql = std::string(kLibSelect) + " WHERE f.deleted_at IS NULL AND f.variant_group_id IN (";
+    bool first = true;
+    for (int64_t gid : group_ids) {
+      if (!first) gsql += ",";
+      gsql += std::to_string(gid);
+      first = false;
+    }
+    gsql += ")";
+    if (owner_filter > 0) gsql += " AND f.created_by_id = " + std::to_string(owner_filter);
+    if (internal_only) gsql += " AND f.is_external = 0";
+    if (external_only) gsql += " AND 1 = 0";
+    gsql += " ORDER BY f.variant_group_id, f.variant_position, f.id;";
+    std::set<int64_t> shown_ids;
+    for (const auto &f : rows) shown_ids.insert(f.id);
+    sqlite3_stmt *gst = nullptr;
+    if (sqlite3_prepare_v2(db, gsql.c_str(), -1, &gst, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(gst) == SQLITE_ROW) {
+        LibRow f;
+        load_lib_row(gst, f);
+        if (shown_ids.count(f.id) != 0) continue;
+        rows.push_back(f);
+        elsewhere_ids.insert(f.id);
+      }
+      sqlite3_finalize(gst);
+    }
+  }
+  for (const auto &f : rows) {
+    if (f.has_variant_group) group_ids.insert(f.variant_group_id);
+  }
+  std::map<int64_t, int64_t> variant_counts;
+  std::set<int64_t> editable_groups;
+  std::map<int64_t, std::string> masked_names;
+  if (!group_ids.empty()) {
+    std::string in_list;
+    for (int64_t gid : group_ids) {
+      if (!in_list.empty()) in_list += ",";
+      in_list += std::to_string(gid);
+    }
+    // Counts across the whole group, restricted to members the caller may see.
+    const std::string csql =
+        "SELECT variant_group_id, COUNT(*) FROM library_files WHERE deleted_at IS NULL AND variant_group_id IN (" +
+        in_list + ")" + (owner_filter > 0 ? " AND created_by_id = " + std::to_string(owner_filter) : "") +
+        " GROUP BY variant_group_id;";
+    sqlite3_stmt *cst = nullptr;
+    if (sqlite3_prepare_v2(db, csql.c_str(), -1, &cst, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(cst) == SQLITE_ROW) {
+        variant_counts[sqlite3_column_int64(cst, 0)] = sqlite3_column_int64(cst, 1);
+      }
+      sqlite3_finalize(cst);
+    }
+    if (with_variant_members) {
+      std::map<int64_t, VariantGroupRow> groups;
+      const std::string gnames =
+          "SELECT id, name, created_by_id FROM file_variant_groups WHERE id IN (" + in_list + ") ORDER BY id;";
+      sqlite3_stmt *rst = nullptr;
+      if (sqlite3_prepare_v2(db, gnames.c_str(), -1, &rst, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(rst) == SQLITE_ROW) {
+          VariantGroupRow g;
+          g.id = sqlite3_column_int64(rst, 0);
+          g.name = col_text(rst, 1);
+          g.has_creator = col_has(rst, 2);
+          g.created_by_id = g.has_creator ? sqlite3_column_int64(rst, 2) : 0;
+          groups[g.id] = g;
+        }
+        sqlite3_finalize(rst);
+      }
+      for (const auto &kv : groups) {
+        std::string visible_name;
+        if (variant_group_name_visible_locked(db, kv.second, actor, see_all, &visible_name)) {
+          masked_names[kv.first] = visible_name;
+        }
+      }
+      // Whether the caller may change each group: update_all, or update_own
+      // and every live member is theirs.
+      const bool auth_on = actor != nullptr && actor->auth_enabled;
+      const bool update_all = !auth_on || actor->update_all;
+      const int64_t uid = actor_uid(actor);
+      if (update_all) {
+        editable_groups = group_ids;
+      } else if (uid > 0 && actor->update_own) {
+        const std::string esql =
+            "SELECT variant_group_id, COUNT(*), SUM(CASE WHEN created_by_id = " + std::to_string(uid) +
+            " THEN 1 ELSE 0 END) FROM library_files WHERE deleted_at IS NULL AND variant_group_id IN (" + in_list +
+            ") GROUP BY variant_group_id;";
+        sqlite3_stmt *est = nullptr;
+        if (sqlite3_prepare_v2(db, esql.c_str(), -1, &est, nullptr) == SQLITE_OK) {
+          while (sqlite3_step(est) == SQLITE_ROW) {
+            const int64_t total = sqlite3_column_int64(est, 1);
+            const int64_t mine = col_has(est, 2) ? sqlite3_column_int64(est, 2) : 0;
+            if (mine > 0 && mine == total) editable_groups.insert(sqlite3_column_int64(est, 0));
+          }
+          sqlite3_finalize(est);
+        }
+      }
+    }
+  }
+  for (const auto &f : rows) {
+    ListVariantInfo vi;
+    vi.with_members = with_variant_members;
+    vi.elsewhere = elsewhere_ids.count(f.id) != 0;
+    if (f.has_variant_group) {
+      const auto c = variant_counts.find(f.variant_group_id);
+      vi.count = c != variant_counts.end() ? c->second : 0;
+      const auto n = masked_names.find(f.variant_group_id);
+      if (n != masked_names.end()) {
+        vi.has_name = true;
+        vi.name = n->second;
+      }
+      vi.editable = editable_groups.count(f.variant_group_id) != 0;
+    }
+    cJSON *item = lib_to_json_list_locked(db, f, vi);
+    if (item != nullptr) cJSON_AddItemToArray(arr, item);
   }
   if (status != nullptr) *status = 200;
   return arr;
@@ -962,10 +1351,13 @@ cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, co
       sqlite3_finalize(st);
     }
   }
+  // Upstream classify_file_type: a 3MF zip carrying plate G-code is sliced
+  // output ("gcode.3mf"), whatever its filename says.
+  const char *file_type = meta.has_gcode ? "gcode.3mf" : "3mf";
   const char *sql =
       "INSERT INTO library_files (folder_id, filename, file_path, file_type, file_size, file_hash, thumbnail_path, "
       "file_metadata, print_count, notes, clears_plate, created_by_id) "
-      "VALUES (?1, ?2, ?3, '3mf', ?4, ?5, ?6, ?7, 0, NULL, ?8, ?9);";
+      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, ?10);";
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {
     return status_error(500, "Upload failed", status);
@@ -973,15 +1365,16 @@ cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, co
   if (folder_id > 0) sqlite3_bind_int64(st, 1, folder_id); else sqlite3_bind_null(st, 1);
   sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(st, 3, rel_file.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_int64(st, 4, static_cast<int64_t>(len));
-  sqlite3_bind_text(st, 5, hash_hex.c_str(), -1, SQLITE_TRANSIENT);
-  if (!rel_thumb.empty()) sqlite3_bind_text(st, 6, rel_thumb.c_str(), -1, SQLITE_TRANSIENT);
-  else sqlite3_bind_null(st, 6);
-  if (!meta_text.empty()) sqlite3_bind_text(st, 7, meta_text.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 4, file_type, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(st, 5, static_cast<int64_t>(len));
+  sqlite3_bind_text(st, 6, hash_hex.c_str(), -1, SQLITE_TRANSIENT);
+  if (!rel_thumb.empty()) sqlite3_bind_text(st, 7, rel_thumb.c_str(), -1, SQLITE_TRANSIENT);
   else sqlite3_bind_null(st, 7);
-  sqlite3_bind_int(st, 8, clears_plate ? 1 : 0);
+  if (!meta_text.empty()) sqlite3_bind_text(st, 8, meta_text.c_str(), -1, SQLITE_TRANSIENT);
+  else sqlite3_bind_null(st, 8);
+  sqlite3_bind_int(st, 9, clears_plate ? 1 : 0);
   const int64_t created_by = actor_uid(actor);
-  if (created_by > 0) sqlite3_bind_int64(st, 9, created_by); else sqlite3_bind_null(st, 9);
+  if (created_by > 0) sqlite3_bind_int64(st, 10, created_by); else sqlite3_bind_null(st, 10);
   const bool ok = sqlite3_step(st) == SQLITE_DONE;
   sqlite3_finalize(st);
   if (!ok) return status_error(500, "Upload failed", status);
@@ -2252,5 +2645,404 @@ cJSON *bam_library_tags_bulk_assign_json(const cJSON *body, const bam_library_ac
   if (status != nullptr) *status = 200;
   return o;
 }
+
+
+// ---- variant groups (#671 / #2570) -----------------------------------------
+
+static bool variant_parse_name_field(const cJSON *body, std::string *name, bool *present) {
+  const cJSON *it = cJSON_GetObjectItemCaseSensitive(body, "name");
+  *present = false;
+  if (it == nullptr || cJSON_IsNull(it)) return true;
+  if (!cJSON_IsString(it) || it->valuestring == nullptr) return false;
+  const std::string s(it->valuestring);
+  if (s.size() > 255) return false;
+  *name = s;
+  *present = true;
+  return true;
+}
+
+cJSON *bam_library_variant_group_create_json(const cJSON *body, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *members_j = cJSON_GetObjectItemCaseSensitive(body, "members");
+  if (members_j == nullptr || !cJSON_IsArray(members_j) || cJSON_GetArraySize(members_j) < 2) {
+    return status_error(422, "Invalid request", status);
+  }
+  std::vector<VariantMemberInput> inputs;
+  const cJSON *it = nullptr;
+  cJSON_ArrayForEach(it, members_j) {
+    VariantMemberInput mi;
+    if (!variant_parse_member_spec(it, &mi)) return status_error(422, "Invalid request", status);
+    inputs.push_back(mi);
+  }
+  std::string name;
+  bool has_name = false;
+  if (!variant_parse_name_field(body, &name, &has_name)) return status_error(422, "Invalid request", status);
+  {
+    std::set<int64_t> seen;
+    for (const auto &mi : inputs) {
+      if (!seen.insert(mi.file_id).second) {
+        return status_error(400, "The same file cannot appear twice in a variant group", status);
+      }
+    }
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const bool can_update_all = actor == nullptr || !actor->auth_enabled || actor->update_all;
+  const bool see_all = sees_all(actor);
+  std::vector<LibRow> files;
+  files.reserve(inputs.size());
+  for (const auto &mi : inputs) {
+    LibRow f;
+    if (!variant_load_file_locked(db, mi.file_id, actor, can_update_all, &f)) {
+      const std::string detail = "Library file not found: " + std::to_string(mi.file_id);
+      return status_error(404, detail.c_str(), status);
+    }
+    files.push_back(f);
+  }
+  for (const auto &f : files) {
+    if (f.has_variant_group) {
+      const std::string detail = variant_shown_filename(f, actor, see_all) + " already belongs to a variant group";
+      return status_error(409, detail.c_str(), status);
+    }
+  }
+  std::map<std::string, std::string> models;
+  std::vector<std::pair<int64_t, std::string>> persist_targets;
+  for (size_t i = 0; i < files.size(); i++) {
+    const LibRow &f = files[i];
+    const std::string shown = variant_shown_filename(f, actor, see_all);
+    if (!variant_is_sliced_type(f)) {
+      const std::string detail =
+          shown + " is not a sliced file \xe2\x80\x94 only sliced output can be a print variant";
+      return status_error(400, detail.c_str(), status);
+    }
+    const bool has_explicit = inputs[i].has_target && !inputs[i].target_model.empty();
+    const std::string model = variant_resolve_model(f, has_explicit ? &inputs[i].target_model : nullptr);
+    if (model.empty()) {
+      const std::string detail =
+          shown + " does not say which printer it was sliced for \xe2\x80\x94 set its target model explicitly";
+      return status_error(400, detail.c_str(), status);
+    }
+    const auto found = models.find(model);
+    if (found != models.end()) {
+      const std::string detail = shown + " and " + found->second + " are both sliced for " + model +
+                                 " \xe2\x80\x94 variants must target different printers";
+      return status_error(400, detail.c_str(), status);
+    }
+    models[model] = shown;
+    if (has_explicit) persist_targets.emplace_back(f.id, model);
+  }
+  if (!has_name || name.empty()) {
+    name = "Variant group";
+    for (size_t i = 0; i < files.size(); i++) {
+      if (variant_shown_filename(files[i], actor, see_all) == files[i].filename) {
+        name = files[i].filename;
+        break;
+      }
+    }
+  }
+  if (!exec_sql_locked("BEGIN IMMEDIATE;")) return status_error(500, "Failed to create variant group", status);
+  bool failed = false;
+  int64_t gid = 0;
+  {
+    sqlite3_stmt *ins = nullptr;
+    if (sqlite3_prepare_v2(db, "INSERT INTO file_variant_groups (name, created_by_id) VALUES (?1, ?2);", -1, &ins,
+                           nullptr) != SQLITE_OK) {
+      failed = true;
+    } else {
+      sqlite3_bind_text(ins, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+      const int64_t creator = actor_uid(actor);
+      if (creator > 0) sqlite3_bind_int64(ins, 2, creator);
+      else sqlite3_bind_null(ins, 2);
+      failed = sqlite3_step(ins) != SQLITE_DONE;
+      sqlite3_finalize(ins);
+      if (!failed) gid = sqlite3_last_insert_rowid(db);
+    }
+  }
+  for (const auto &pt : persist_targets) {
+    if (failed) break;
+    sqlite3_stmt *u = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE library_files SET variant_target_model = ?1 WHERE id = ?2;", -1, &u,
+                           nullptr) != SQLITE_OK) {
+      failed = true;
+      break;
+    }
+    sqlite3_bind_text(u, 1, pt.second.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(u, 2, pt.first);
+    failed = sqlite3_step(u) != SQLITE_DONE;
+    sqlite3_finalize(u);
+  }
+  for (size_t i = 0; !failed && i < inputs.size(); i++) {
+    sqlite3_stmt *u = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE library_files SET variant_group_id = ?1, variant_position = ?2 WHERE id = ?3;",
+                           -1, &u, nullptr) != SQLITE_OK) {
+      failed = true;
+      break;
+    }
+    sqlite3_bind_int64(u, 1, gid);
+    sqlite3_bind_int64(u, 2, static_cast<int64_t>(i));
+    sqlite3_bind_int64(u, 3, inputs[i].file_id);
+    failed = sqlite3_step(u) != SQLITE_DONE;
+    sqlite3_finalize(u);
+  }
+  if (failed || !exec_sql_locked("COMMIT;")) {
+    exec_sql_locked("ROLLBACK;");
+    return status_error(500, "Failed to create variant group", status);
+  }
+  cJSON *o = variant_group_response_locked(db, gid, actor, false, status);
+  if (o != nullptr && status != nullptr) *status = 201;
+  return o;
+}
+
+cJSON *bam_library_variant_group_by_file_json(int64_t file_id, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  LibRow f;
+  if (!variant_load_file_locked(db, file_id, actor, sees_all(actor), &f)) {
+    return status_error(404, "Library file not found", status);
+  }
+  if (!f.has_variant_group) return status_error(404, "File is not part of a variant group", status);
+  return variant_group_response_locked(db, f.variant_group_id, actor, false, status);
+}
+
+cJSON *bam_library_variant_group_get_json(int64_t group_id, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  return variant_group_response_locked(db, group_id, actor, true, status);
+}
+
+cJSON *bam_library_variant_group_update_json(int64_t group_id, const cJSON *body, const bam_library_actor_t *actor,
+                                             int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  std::string name;
+  bool has_name = false;
+  if (!variant_parse_name_field(body, &name, &has_name)) return status_error(422, "Invalid request", status);
+  bool has_members = false;
+  std::vector<int64_t> member_ids;
+  {
+    const cJSON *mj = cJSON_GetObjectItemCaseSensitive(body, "member_file_ids");
+    if (mj != nullptr && !cJSON_IsNull(mj)) {
+      if (!cJSON_IsArray(mj)) return status_error(422, "Invalid request", status);
+      const cJSON *it = nullptr;
+      cJSON_ArrayForEach(it, mj) {
+        if (!is_int_json(it)) return status_error(422, "Invalid request", status);
+        member_ids.push_back(static_cast<int64_t>(it->valuedouble));
+      }
+      has_members = true;
+    }
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *auth_err = variant_authorize_group_change_locked(db, group_id, actor, status);
+  if (auth_err != nullptr) return auth_err;
+  const bool can_update_all = actor == nullptr || !actor->auth_enabled || actor->update_all;
+  if (has_members) {
+    std::set<int64_t> current;
+    {
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT id FROM library_files WHERE variant_group_id = ?1 AND deleted_at IS NULL;", -1,
+                             &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, group_id);
+        while (sqlite3_step(st) == SQLITE_ROW) current.insert(sqlite3_column_int64(st, 0));
+        sqlite3_finalize(st);
+      }
+    }
+    const std::set<int64_t> requested(member_ids.begin(), member_ids.end());
+    if (requested != current) {
+      return status_error(400, "member_file_ids must list exactly the group's current members", status);
+    }
+    std::set<int64_t> loaded;
+    for (int64_t fid : member_ids) {
+      LibRow f;
+      if (variant_load_file_locked(db, fid, actor, can_update_all, &f)) loaded.insert(fid);
+    }
+    if (loaded.size() != member_ids.size()) return status_error(404, "Library file not found", status);
+  }
+  if (has_name || has_members) {
+    if (!exec_sql_locked("BEGIN IMMEDIATE;")) return status_error(500, "Failed to update variant group", status);
+    bool failed = false;
+    if (has_name) {
+      sqlite3_stmt *u = nullptr;
+      if (sqlite3_prepare_v2(db,
+                             "UPDATE file_variant_groups SET name = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2;", -1,
+                             &u, nullptr) != SQLITE_OK) {
+        failed = true;
+      } else {
+        sqlite3_bind_text(u, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(u, 2, group_id);
+        failed = sqlite3_step(u) != SQLITE_DONE;
+        sqlite3_finalize(u);
+      }
+    }
+    for (size_t i = 0; has_members && !failed && i < member_ids.size(); i++) {
+      sqlite3_stmt *u = nullptr;
+      if (sqlite3_prepare_v2(db, "UPDATE library_files SET variant_position = ?1 WHERE id = ?2;", -1, &u, nullptr) !=
+          SQLITE_OK) {
+        failed = true;
+        break;
+      }
+      sqlite3_bind_int64(u, 1, static_cast<int64_t>(i));
+      sqlite3_bind_int64(u, 2, member_ids[i]);
+      failed = sqlite3_step(u) != SQLITE_DONE;
+      sqlite3_finalize(u);
+    }
+    if (failed || !exec_sql_locked("COMMIT;")) {
+      exec_sql_locked("ROLLBACK;");
+      return status_error(500, "Failed to update variant group", status);
+    }
+  }
+  return variant_group_response_locked(db, group_id, actor, false, status);
+}
+
+cJSON *bam_library_variant_group_add_member_json(int64_t group_id, const cJSON *body,
+                                                 const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  VariantMemberInput mi;
+  if (!variant_parse_member_spec(body, &mi)) return status_error(422, "Invalid request", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *auth_err = variant_authorize_group_change_locked(db, group_id, actor, status);
+  if (auth_err != nullptr) return auth_err;
+  const bool can_update_all = actor == nullptr || !actor->auth_enabled || actor->update_all;
+  const bool see_all = sees_all(actor);
+  LibRow f;
+  if (!variant_load_file_locked(db, mi.file_id, actor, can_update_all, &f)) {
+    return status_error(404, "Library file not found", status);
+  }
+  const std::string added_name = variant_shown_filename(f, actor, see_all);
+  if (f.has_variant_group && f.variant_group_id == group_id) {
+    const std::string detail = added_name + " is already in this group";
+    return status_error(409, detail.c_str(), status);
+  }
+  if (f.has_variant_group) {
+    const std::string detail = added_name + " already belongs to a variant group";
+    return status_error(409, detail.c_str(), status);
+  }
+  if (!variant_is_sliced_type(f)) {
+    const std::string detail =
+        added_name + " is not a sliced file \xe2\x80\x94 only sliced output can be a print variant";
+    return status_error(400, detail.c_str(), status);
+  }
+  const bool has_explicit = mi.has_target && !mi.target_model.empty();
+  const std::string model = variant_resolve_model(f, has_explicit ? &mi.target_model : nullptr);
+  if (model.empty()) {
+    const std::string detail =
+        added_name + " does not say which printer it was sliced for \xe2\x80\x94 set its target model explicitly";
+    return status_error(400, detail.c_str(), status);
+  }
+  const std::vector<LibRow> existing = variant_load_members_locked(db, group_id, nullptr, true);
+  for (const auto &other : existing) {
+    if (variant_resolve_model(other, nullptr) == model) {
+      const std::string detail = added_name + " and " + variant_shown_filename(other, actor, see_all) +
+                                 " are both sliced for " + model +
+                                 " \xe2\x80\x94 variants must target different printers";
+      return status_error(400, detail.c_str(), status);
+    }
+  }
+  sqlite3_stmt *u = nullptr;
+  const char *sql = has_explicit
+                        ? "UPDATE library_files SET variant_target_model = ?1, variant_group_id = ?2, "
+                          "variant_position = ?3 WHERE id = ?4;"
+                        : "UPDATE library_files SET variant_group_id = ?1, variant_position = ?2 WHERE id = ?3;";
+  if (sqlite3_prepare_v2(db, sql, -1, &u, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to add variant group member", status);
+  }
+  if (has_explicit) {
+    sqlite3_bind_text(u, 1, model.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(u, 2, group_id);
+    sqlite3_bind_int64(u, 3, static_cast<int64_t>(existing.size()));
+    sqlite3_bind_int64(u, 4, f.id);
+  } else {
+    sqlite3_bind_int64(u, 1, group_id);
+    sqlite3_bind_int64(u, 2, static_cast<int64_t>(existing.size()));
+    sqlite3_bind_int64(u, 3, f.id);
+  }
+  const bool ok = sqlite3_step(u) == SQLITE_DONE;
+  sqlite3_finalize(u);
+  if (!ok) return status_error(500, "Failed to add variant group member", status);
+  return variant_group_response_locked(db, group_id, actor, false, status);
+}
+
+cJSON *bam_library_variant_group_remove_member_json(int64_t group_id, int64_t file_id,
+                                                    const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *auth_err = variant_authorize_group_change_locked(db, group_id, actor, status);
+  if (auth_err != nullptr) return auth_err;
+  const bool can_update_all = actor == nullptr || !actor->auth_enabled || actor->update_all;
+  LibRow f;
+  if (!variant_load_file_locked(db, file_id, actor, can_update_all, &f) || !f.has_variant_group ||
+      f.variant_group_id != group_id) {
+    return status_error(404, "Variant group not found", status);
+  }
+  if (!exec_sql_locked("BEGIN IMMEDIATE;")) return status_error(500, "Failed to remove variant group member", status);
+  bool failed = !exec_sql_locked(("UPDATE library_files SET variant_group_id = NULL, variant_position = 0 WHERE id = " +
+                                  std::to_string(file_id) + ";")
+                                     .c_str());
+  if (!failed) {
+    int64_t live = 0;
+    sqlite3_stmt *cst = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           ("SELECT COUNT(*) FROM library_files WHERE variant_group_id = " + std::to_string(group_id) +
+                            " AND deleted_at IS NULL;")
+                               .c_str(),
+                           -1, &cst, nullptr) == SQLITE_OK) {
+      if (sqlite3_step(cst) == SQLITE_ROW) live = sqlite3_column_int64(cst, 0);
+      sqlite3_finalize(cst);
+    }
+    if (live < 2) {
+      failed =
+          !exec_sql_locked(("UPDATE library_files SET variant_group_id = NULL, variant_position = 0 WHERE "
+                            "variant_group_id = " + std::to_string(group_id) + ";")
+                               .c_str()) ||
+          !exec_sql_locked(("DELETE FROM file_variant_groups WHERE id = " + std::to_string(group_id) + ";").c_str());
+    }
+  }
+  if (failed || !exec_sql_locked("COMMIT;")) {
+    exec_sql_locked("ROLLBACK;");
+    return status_error(500, "Failed to remove variant group member", status);
+  }
+  if (status != nullptr) *status = 204;
+  return nullptr;
+}
+
+cJSON *bam_library_variant_group_delete_json(int64_t group_id, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  cJSON *auth_err = variant_authorize_group_change_locked(db, group_id, actor, status);
+  if (auth_err != nullptr) return auth_err;
+  if (!exec_sql_locked("BEGIN IMMEDIATE;")) return status_error(500, "Failed to delete variant group", status);
+  const bool failed =
+      !exec_sql_locked(("UPDATE library_files SET variant_group_id = NULL, variant_position = 0 WHERE "
+                        "variant_group_id = " + std::to_string(group_id) + ";")
+                           .c_str()) ||
+      !exec_sql_locked(("DELETE FROM file_variant_groups WHERE id = " + std::to_string(group_id) + ";").c_str());
+  if (failed || !exec_sql_locked("COMMIT;")) {
+    exec_sql_locked("ROLLBACK;");
+    return status_error(500, "Failed to delete variant group", status);
+  }
+  if (status != nullptr) *status = 204;
+  return nullptr;
+}
+
 
 }  // extern "C"

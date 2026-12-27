@@ -1,19 +1,22 @@
 # Phase 2c - Library files (core)
 
-Subset of upstream `models/library.py` + `schemas/library.py` + `api/routes/library.py`: managed
-3MF uploads with metadata/thumbnail extraction, list/get/update/soft-delete, download,
-thumbnail, managed folders (tree, CRUD, ownership/shared access), tags, trash bin + admin
-purge and queue sources (`library_file_id`). Schema **v14** adds `library_files` (v12),
-`library_folders` (v13) and `library_tags` + `library_file_tags` (v14) (29 tables total). Firmware: `components/bam_library/bam_library.cpp` (reuses
-`bam_threemf.cpp` from `components/bam_archives`) + routes in `main/http_api.cpp`; uploaded
-files live under `/sdcard/bambuddy/library/library_<16 hex>.3mf` (+ `.png` thumbnail).
-Simulator mirror + `tests/test_simulator_library.py`.
+Subset of upstream `models/library.py` + `schemas/library.py` + `api/routes/library.py` +
+`api/routes/library_variants.py`: managed 3MF uploads with metadata/thumbnail extraction and
+sliced-output classification (`gcode.3mf`), list/get/update/soft-delete, download, thumbnail,
+managed folders (tree, CRUD, ownership/shared access), tags, variant groups, trash bin + admin
+purge and queue sources (`library_file_id`). Schema **v15** adds `library_files` (v12),
+`library_folders` (v13), `library_tags` + `library_file_tags` (v14) and `file_variant_groups` +
+the `library_files.variant_*` columns (v15) (30 tables total). Firmware:
+`components/bam_library/bam_library.cpp` (reuses `bam_threemf.cpp` from
+`components/bam_archives`) + routes in `main/http_api.cpp`; uploaded files live under
+`/sdcard/bambuddy/library/library_<16 hex>.3mf` (+ `.png` thumbnail). Simulator mirror +
+`tests/test_simulator_library*.py` (incl. `test_simulator_variants.py`).
 
 ## Endpoints
 
 | Method | Path | Permission | Notes |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/library/files` (and `/`) | `library:read_all` or `library:read_own` | Own-only callers see rows with `created_by_id ==` their user id. Ordered `created_at DESC, id DESC`; `folder_name` resolved from the folder and `tags: [{id, name}]`; `?tag_ids=` (repeated, AND) bypasses folder/root scoping (see Tags). `?folder_id=` int; no folder filter + `include_root=true` (default) returns root files (`folder_id IS NULL`); `include_root=false` returns all files; `internal_only` / `external_only` booleans (`internal_only and external_only are mutually exclusive` -> 400; this slice has only internal files, so `external_only=true` -> `[]`) |
+| `GET` | `/api/v1/library/files` (and `/`) | `library:read_all` or `library:read_own` | Own-only callers see rows with `created_by_id ==` their user id. Ordered `created_at DESC, id DESC`; `folder_name` resolved from the folder and `tags: [{id, name}]`; `?tag_ids=` (repeated, AND) bypasses folder/root scoping (see Tags). `?folder_id=` int; no folder filter + `include_root=true` (default) returns root files (`folder_id IS NULL`); `include_root=false` returns all files; `internal_only` / `external_only` booleans (`internal_only and external_only are mutually exclusive` -> 400; this slice has only internal files, so `external_only=true` -> `[]`); `?with_variant_members=` bool fills variant detail fields and appends group members the filters left out (see Variant groups) |
 | `POST` | `/api/v1/library/files` (and `/`) | `library:upload` | `multipart/form-data` part `file`; `?clears_plate=` bool (requires `printers:clear_plate` when true); `?folder_id=` positive int (target folder must be visible+writable: `404 Folder not found` / `403 You can only add to your own folders and folders shared with everyone`); body limit 16 MiB (`413 File too large`); returns `FileUploadResponse` |
 | `GET` | `/api/v1/library/files/{id}` | `library:read_all` / `library:read_own` | Invisible or missing rows -> `404 File not found` |
 | `PUT` | `/api/v1/library/files/{id}` | `library:update_all` / `library:update_own` | JSON object <= 16 KiB. Missing/invisible row -> `404 File not found`; own-only mismatch -> `403 You can only update your own files` |
@@ -45,7 +48,9 @@ id; legacy ownerless keys / auth off -> `null`).
    `filament_type`, `filament_color`, `layer_height`, `nozzle_diameter`, `bed_type`,
    `sliced_for_model` (only present keys; `null` metadata when nothing extracted). Because
    `print_name` is stripped, `FileResponse.print_name` / list `print_name` are `null` and
-   metadata-derived fields come from `metadata`.
+   metadata-derived fields come from `metadata`. `file_type` is classified from the ZIP
+   contents like upstream `classify_file_type`: a `.3mf`/`.gcode.3mf` holding any `*.gcode`
+   plate member is stored as `gcode.3mf`, one without G-code as `3mf`.
 5. Thumbnail from `Metadata/plate_1.png` / `Metadata/thumbnail.png` (PNG only) stored next to
    the upload as `library/library_<hex>.png` (`thumbnail_path` null when absent).
 6. Duplicate detection: SHA-256 `file_hash`; `duplicate_of` = id of the oldest active file with
@@ -70,8 +75,8 @@ body`, non-object JSON `422 Invalid request`, body > 16 KiB `400 Invalid request
 
 ## Response shapes
 
-`FileUploadResponse`: `id, filename, file_type ("3mf"), file_size, thumbnail_path,
-duplicate_of, metadata`.
+`FileUploadResponse`: `id, filename, file_type ("3mf" or "gcode.3mf"), file_size,
+thumbnail_path, duplicate_of, metadata`.
 
 `FileResponse` (`GET /files/{id}`, `PUT`): `id, folder_id, folder_name (null), project_id,
 project_name (null), is_external (false), filename, file_path (relative
@@ -85,9 +90,11 @@ sliced_for_model`.
 `FileListResponse` (`GET /files`): `id, folder_id, is_external, filename, file_type,
 file_size, thumbnail_path, print_count, duplicate_count, created_by_id, created_by_username,
 created_at, fs_modified_at (null), print_name, print_time_seconds, filament_used_grams,
-sliced_for_model, tags ([{id, name}]), variant_group_id (null), variant_count (0), variant_group_name
-(null), variant_position (null), variant_group_editable (null), variant_elsewhere (false),
-folder_name (null), external_url, clears_plate, has_notes, photo_count (0)`.
+sliced_for_model, tags ([{id, name}]), variant_group_id, variant_count, variant_group_name
+(null unless `with_variant_members`), variant_position (null unless `with_variant_members`),
+variant_group_editable (null unless `with_variant_members`), variant_elsewhere (false; true on
+filtered-out members appended by `with_variant_members`), folder_name, external_url,
+clears_plate, has_notes, photo_count (0)`.
 
 ## Folders (`/api/v1/library/folders*`)
 
@@ -147,6 +154,52 @@ association rows. `library:update_all` maps to the API-key scope flag `can_manag
 keys with that flag may manage the catalog; JWT users without the permission get
 `403 Missing required permissions: library:update_all`.
 
+## Variant groups (#671 / #2570)
+
+One job sliced for several printer models. A group stores no model information: each member's
+target model comes from the request's explicit `target_model` (persisted normalized into
+`library_files.variant_target_model`), else `variant_target_model`, else
+`file_metadata.sliced_for_model`, normalized like the queue's `normalize_model_name` (internal
+codes such as `BL-P001`/`C12` and `Bambu Lab ...` spellings resolve to short names `X1C`/`P1S`).
+
+| Method | Path | Permission | Notes |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/library/variant-groups` (and `/`) | `library:update_all` / `library:update_own` | Body `{"members": [{"library_file_id": int, "target_model": str|null (<=50)}, ...] (>=2), "name": str|null (<=255)}`. Errors in order: `422 Invalid request` (validation); `400 The same file cannot appear twice in a variant group`; `404 Library file not found: <id>` (first missing/invisible active file; own-only callers only load their own rows); `409 <shown> already belongs to a variant group` (first offending member); `400 <shown> is not a sliced file — only sliced output can be a print variant` (`file_type` must be `gcode.3mf` or `gcode`); `400 <shown> does not say which printer it was sliced for — set its target model explicitly`; `400 <shown> and <earlier shown> are both sliced for <model> — variants must target different printers`. Returns **201** `VariantGroupResponse`. Default name = first member filename the caller may read, else `Variant group` (empty `name` falls back too). `created_by_id` = caller user id / API-key owner, `null` when auth is off or the key has no owner. Explicit target models are persisted normalized only when validation succeeds |
+| `GET` | `/api/v1/library/variant-groups/by-file/{file_id}` | `library:read_all` / `library:read_own` | `404 Library file not found` (missing/invisible active file), `404 File is not part of a variant group`; returns `VariantGroupResponse` with visible members |
+| `GET` | `/api/v1/library/variant-groups/{group_id}` | `library:read_all` / `library:read_own` | `404 Variant group not found` when missing or when the caller sees no live member (never confirms another user's group) |
+| `PATCH` | `/api/v1/library/variant-groups/{group_id}` | `library:update_all` / `library:update_own` | Body `{"name": str|null (<=255), "member_file_ids": [int]|null}` (`null`/absent = unchanged; `name: ""` allowed). `member_file_ids` must contain exactly the set of live members (`400 member_file_ids must list exactly the group's current members`); duplicates or invisible/missing rows -> `404 Library file not found`; list order becomes `variant_position` 0..n-1. Returns `VariantGroupResponse` |
+| `POST` | `/api/v1/library/variant-groups/{group_id}/members` | `library:update_all` / `library:update_own` | Body `VariantGroupMemberRequest` (`library_file_id`, optional `target_model`). `404 Library file not found`; `409 <shown> is already in this group` / `409 <shown> already belongs to a variant group`; then the same sliced/model/duplicate-model `400` checks (against live members). Appends at `variant_position` = live member count; returns `VariantGroupResponse` |
+| `DELETE` | `/api/v1/library/variant-groups/{group_id}/members/{file_id}` | `library:update_all` / `library:update_own` | **204** empty body. Missing group, invisible file or file not in this group -> `404 Variant group not found`. Clears the member's group/position (other members keep their positions) and dissolves the group (ungroups all rows incl. trashed, deletes the group) when fewer than two live members remain |
+| `DELETE` | `/api/v1/library/variant-groups/{group_id}` | `library:update_all` / `library:update_own` | **204** empty body. Ungroups every member (trashed included) and deletes the group; files stay intact. Missing -> `404 Variant group not found` |
+
+`VariantGroupResponse`: `{"id", "name", "members": [{"library_file_id", "filename",
+"target_model", "position", "clears_plate"}]}`; members are live rows ordered
+`variant_position, id` restricted to rows the caller may read (read_own: own files only).
+
+Visibility, masking and change rules (`#3628`): read_own callers never see other users'
+members or counts. A stored group name is shown only when the caller created the group, the name
+equals a visible member's filename, or the caller has read_all (auth off included); otherwise
+`VariantGroupResponse` falls back to the first visible member's filename (or `""`) and the list
+projection emits `variant_group_name: null`. Error messages call files the caller cannot read
+`another file`. A caller without update_all may change a group only when they see at least one
+live member (else `404 Variant group not found`) and every live member was created by them (else
+`403 You may not change this variant group`).
+
+File list integration: `FileListResponse.variant_group_id` and `variant_count` (live members of
+the group the caller may see; 0 without a group) are always projected. With
+`?with_variant_members=true` (bool; invalid -> `422`): `variant_group_name` (masked as above),
+`variant_position` and `variant_group_editable` (update_all or auth off; otherwise update_own
+and every live member is the caller's: `mine > 0 && mine == total`) are filled, and live visible
+members of represented groups that the folder/root/tag filters left out are appended after the
+listing (group id, position, id order) with `variant_elsewhere: true` and their `folder_name`
+(main rows keep `variant_elsewhere: false`). `variant_count` still spans the whole visible
+group. Trashed members keep their group link for restore but are excluded from responses,
+counts, editability and member scopes; hard delete / folder cascade / empty trash simply remove
+the row (a group that falls below two live members that way stays until a member is removed
+through the endpoint above, mirroring upstream). API-key scopes are the library ones
+(`can_read_status` for reads, `can_manage_library` for writes); the ownership gate answers the
+generic `403 Missing permission: <own> or <all>` when a valid key lacks the mapped flag.
+
 ## Trash bin and admin purge (#1008)
 
 | Method | Path | Permission | Notes |
@@ -194,11 +247,12 @@ the file from library listings).
 ## Deferred
 
 External folders + scanning (`/folders/external`, `/folders/{id}/scan`), folder readme
-(`/folders/{id}/readme`), by-project/by-archive folder lookups, tags (`/library/tags*`),
-background trash sweeper / auto-purge loop (settings persist, no periodic task on the P4),
-variant groups, photos, non-3MF file types (`.gcode`, `.gcode.3mf`, STL,
-images, PDF), `POST /files/extract-zip|combine|add-to-queue|move|bulk-delete`,
+(`/folders/{id}/readme`), by-project/by-archive folder lookups, background trash sweeper /
+auto-purge loop (settings persist, no periodic task on the P4), variant-group consumption on
+the queue/File Manager print action (the group catalog exists; cross-model queue variants and
+auto-matching on dispatch are deferred), photos, non-3MF file types (`.gcode`, STL, images,
+PDF), `POST /files/extract-zip|combine|add-to-queue|move|bulk-delete`,
 `GET /files/{id}/plates|plate-thumbnail|filament-requirements|gcode`, slicer download tokens
-(`/files/{id}/slicer-token`, `/dl/{token}/{filename}`), photos, variant groups, browser
-preview thumbnails, library file stdout printing, `/library/stats`. `project_id`, `project_name`,
-`source_*`, `variant_*`, `photos`, `last_printed_at` stay `null`/`[]`/0 until those slices.
+(`/files/{id}/slicer-token`, `/dl/{token}/{filename}`), browser preview thumbnails, library
+file stdout printing, `/library/stats`. `project_id`, `project_name`, `source_*`, `photos`,
+`last_printed_at` stay `null`/`[]`/0 until those slices.

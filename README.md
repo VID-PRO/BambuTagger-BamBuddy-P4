@@ -71,7 +71,7 @@ wird von der SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
 
 *Vollständige Seite inkl. Demo-Login, Benutzer/Gruppen/API-Keys, Drucker/Lagerorte/Spulen,
 Filament-Katalog/AMS-Zuweisungen, Drucker-Standorten, API-Antwort, SD-Layout und Roadmap
-(1280×2736).*
+(1280×2775).*
 
 Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 
@@ -206,8 +206,8 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Simulator runs a real stdlib RFC 6455 server with token/permission re-validation on every
   broadcast (Close 4401), auth setup/disable closing clients, tests in
   `tests/test_simulator_websocket.py`
-- [x] Maintenance tracking `/api/v1/maintenance/*` (`components/bam_maintenance`, schema v14 /
-  29 tables): types CRUD + 9 default types (`restore-defaults`), printer maintenance
+- [x] Maintenance tracking `/api/v1/maintenance/*` (`components/bam_maintenance`, schema v15 /
+   30 tables): types CRUD + 9 default types (`restore-defaults`), printer maintenance
   overview/status (hours/days/prints/grams intervals, due/warning), item patch/assign/remove,
   `perform` reset with history + audit log (actor identity), log paging/age-based deletion and
   entry deletion, summary, print-hours offset (`PATCH /printers/{id}/hours?total_hours=`);
@@ -215,8 +215,8 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] External sidebar links core (`/api/v1/external-links` CRUD + `PUT /reorder`, permissions
   `external_links:*`, schema v9 adds `external_links` + `external_link_badges`; icon upload/badge
   reporting deferred); simulator + `tests/test_simulator_external_links.py`
-- [x] Print archives core (`/api/v1/archives/*`, `components/bam_archives`, schema v14 /
-  29 tables incl. `print_archives`): multipart 3MF upload (metadata/time/filament/bed/nozzle/layer
+- [x] Print archives core (`/api/v1/archives/*`, `components/bam_archives`, schema v15 /
+   30 tables incl. `print_archives`): multipart 3MF upload (metadata/time/filament/bed/nozzle/layer
   extraction + PNG thumbnail from `Metadata/slice_info.config`, `project_settings.config`,
   `plate_1.png`), list/get/PATCH (null/max/enum rules)/soft+hard delete/favorite, raw download
   (attachment/inline), media-token or header gated thumbnail with ETag, ownership gates
@@ -235,7 +235,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `can_read_status`); simulator + `tests/test_simulator_queue.py` (dispatch/start/stop, batches,
   variants, history/todo/bulk/duplicate deferred; library-file sources since the library slice)
 - [x] Library files core (`/api/v1/library/files/*`, `components/bam_library`, schema v12 added
-  `library_files`; now schema v14 / 29 tables): multipart 3MF upload (FAT32-safe filename validation, PNG
+  `library_files`; now schema v15 /  30 tables): multipart 3MF upload (FAT32-safe filename validation, PNG
   thumbnail + metadata extraction with `print_name` stripped, SHA-256 duplicates/`duplicate_of`,
   `?clears_plate=` needing `printers:clear_plate`, files under `/sdcard/bambuddy/library/`),
   list (`folder_id`/`include_root`/`internal_only`/`external_only`), get (FileResponse with
@@ -243,8 +243,8 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   ignored), soft delete to trash (`deleted_at`), download, media-token/header thumbnail;
   ownership `library:read|update|delete_all|own` + `library:upload`; queue `library_file_id`
   sources with G-code gate, metadata enrichment and inherited `clears_plate`; simulator +
-  `tests/test_simulator_library.py` (non-3MF/variants deferred)
-- [x] Library folders (`/api/v1/library/folders*`, schema v13 added `library_folders`, now 29 tables):
+  `tests/test_simulator_library.py` (non-3MF deferred; sliced classification and variants in the later slice)
+- [x] Library folders (`/api/v1/library/folders*`, schema v13 added `library_folders`, now 30 tables):
   tree listing with nested children, file counts and bubbled `latest_activity_at`; create/get/
   PUT (`name`, `parent_id` with self/cycle checks, `project_id`/`archive_id` link + unlink,
   `shared`); ownership/shared visibility + `can_write`/`can_rename`/`can_delete` fields
@@ -258,25 +258,37 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   (pending/skipped rows cancelled with `'<file>' was deleted from the library`), empty trash in
   caller scope; trash/auto-purge settings persisted under `settings` (`library:purge`, admin
   only); purge preview (`older_than_days`, `include_never_printed`, count/bytes/sample) and
-  purge execute (moves matching active files to trash, idempotent); schema stays v14 / 29
+  purge execute (moves matching active files to trash, idempotent); schema stays v15 / 30
   tables; simulator + `tests/test_simulator_library_trash.py` (background sweeper/auto-purge
   loop deferred)
 - [x] Library tags (`/api/v1/library/tags*`, schema v14 adds `library_tags` +
-  `library_file_tags`, 29 tables): catalog list (ordered `lower(name)`, `file_count` filtered to
+  `library_file_tags`, now 30 tables): catalog list (ordered `lower(name)`, `file_count` filtered to
   own active files for read_own), create/dedupe (201/409 case-insensitive `name_key`),
   PATCH rename (409 on other-key duplicate), DELETE tag (204, associations dropped); bulk-assign
   `add`/`remove`/`replace` over the caller-visible active file scope with idempotent counts;
   file list `tags: [{id, name}]`; cross-cutting `?tag_ids=` AND filter (repeated params,
   bypasses folder/root scoping); permissions `library:update_all|own` (API keys
   `can_manage_library`); simulator + preview `Tags: N` + `tests/test_simulator_library_tags.py`
+- [x] Library variant groups (`/api/v1/library/variant-groups*`, schema v15 adds
+  `file_variant_groups` + uses `library_files.variant_group_id|variant_position|variant_target_model`,
+  30 tables): 3MF upload classifies sliced output as `file_type: "gcode.3mf"` when the ZIP carries
+  a `*.gcode` plate; create (201, >=2 members, at least one model each, duplicate-file/group/model
+  errors, default name, explicit `target_model` persisted normalized), by-file and by-id get
+  (read_own sees own members only, masked names / `another file` messages), PATCH rename +
+  exact-set reorder, add member (appended), remove member (204, dissolves below two live
+  members), delete group (204, ungroups files), ownership `library:update_all|own` with
+  foreign-member 403; file list `variant_group_id`/`variant_count` always and
+  `variant_group_name`/`variant_position`/`variant_group_editable`/`variant_elsewhere` +
+  extras appended with `?with_variant_members=true`; simulator + preview `Varianten: N` +
+  `tests/test_simulator_variants.py` (queue cross-model variants/photos deferred)
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
   `get_status` replies, assignment auto-configure), archive plates/plate thumbnails/merge/
   search/stats/tags + `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
-  batches/variants/history/todo (+ toasts), library variants/external folders/sweeper/non-3MF
-  files, remaining media/print routes, printer/filament scope enforcement including WS event
-  filtering
+  batches/cross-model variants/history/todo (+ toasts), library variant-group queue matching,
+  external folders/sweeper/non-3MF files, remaining media/print routes, printer/filament scope
+  enforcement including WS event filtering
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
@@ -359,7 +371,7 @@ components/
   bam_maintenance/         Phase-2c maintenance: types, per-printer tasks, history, audit log, summary
   bam_archives/            Phase-2c print archives: 3MF ZIP/XML/JSON metadata + thumbnail extraction, archive CRUD
   bam_queue/               Phase-2c print queue: create from archives/library files, PATCH/cancel/delete/reorder, ownership gates
-  bam_library/             Phase-2c library: folders tree/CRUD + access rules, tags + bulk-assign, managed 3MF uploads, list/get/PUT, trash/restore/purge
+  bam_library/             Phase-2c library: folders tree/CRUD + access rules, tags + bulk-assign, variant groups, managed 3MF uploads (gcode.3mf), list/get/PUT, trash/restore/purge
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
   main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP
@@ -375,7 +387,7 @@ docs/
   EXTERNAL_LINKS.md        Phase-2c contract: external sidebar links CRUD + reorder, deferred badge/icon
   ARCHIVES.md              Phase-2c contract: 3MF print archives upload/metadata/ownership, deferred routes
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
-  LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, folders tree/CRUD, tags, queue sources
+  LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, folders tree/CRUD, tags, variant groups, queue sources
   STORAGE.md               SD card layout, SQLite-on-SD rules, data migration
   HARDWARE.md              board specs, pin table, network co-processor
   ROADMAP.md               phased migration plan and feature priority
@@ -384,7 +396,7 @@ docs/
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, maintenance, archives, queue, library+folders+tags+trash, WS hub, schema v14)
+  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, maintenance, archives, queue, library+folders+tags+variants+trash, WS hub, schema v15)
   sim_web/index.html       Phase-1d/2 Web-UI preview (auth, admin, domain cards, demo login)
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules
@@ -392,7 +404,7 @@ upstream/inventory.json    generated file/domain inventory
 upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
-tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives/queue/library contract, incl. folders)
+tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives/queue/library contract, incl. folders/tags/variants)
 scripts/export_readme_pdf.py  headless README -> BambuTagger-BamBuddy-P4.pdf export (run before pushing)
 .upstream/                 git-ignored blobless upstream git cache
 ```

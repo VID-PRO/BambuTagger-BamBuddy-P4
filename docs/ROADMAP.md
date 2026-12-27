@@ -122,7 +122,7 @@ loads from SD and talks to the ported API; core jobs survive network loss.
         patch/assign/remove, `perform` resets with history + audit log (actor identity), log
         paging/age cleanup/entry delete, summary, print-hours offset
       - schema v9 added (`maintenance_types`, `printer_maintenance`, `maintenance_history`,
-        `maintenance_log_entries`; schema is now v14 / 29 tables after archives + queue + library/tags), simulator + `tests/test_simulator_maintenance.py`,
+        `maintenance_log_entries`; schema is now v15 / 30 tables after archives + queue + library/tags), simulator + `tests/test_simulator_maintenance.py`,
         preview maintenance line; CSV exports (`/log/export`, `/printers/{id}/log/export`) and admin 2FA reset (`DELETE /auth/2fa/admin/{user_id}`) included; H3C model types deferred
 - [x] **Phase 2c: external sidebar links core** (`/api/v1/external-links` CRUD + `PUT /reorder`,
       permissions `external_links:*`, schema v9 `external_links`/`external_link_badges` (23 tables then),
@@ -159,8 +159,8 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       download, media-token/header thumbnail; ownership `library:read|update|delete_all|own`
       + `library:upload`, preview `Library: N`; queue `library_file_id` sources (read_all/own
       gate, G-code gate from metadata, engine-field enrichment, inherited `clears_plate`);
-      schema v12 added (`library_files`; now v14 / 29 tables), simulator +
-      `tests/test_simulator_library.py`; tags/trash restore/non-3MF/variants/slicer tokens
+      schema v12 added (`library_files`; now v15 / 30 tables), simulator +
+      `tests/test_simulator_library.py`; tags/trash restore/non-3MF/slicer tokens
       deferred.
 - [x] **Phase 2c: library folders** (`/api/v1/library/folders*`, schema v13 adds
       `library_folders`, `docs/LIBRARY.md`): nested tree with file counts and bubbled
@@ -181,21 +181,33 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       simulator + `tests/test_simulator_library_trash.py`; background sweeper/auto-purge
       loop deferred.
 - [x] **Phase 2c: library tags** (`/api/v1/library/tags*`, schema v14 adds `library_tags` +
-      `library_file_tags`, 29 tables, `docs/LIBRARY.md`, #1268): catalog list (`file_count`
+      `library_file_tags`, now 30 tables, `docs/LIBRARY.md`, #1268): catalog list (`file_count`
       filtered to own active files for read_own), create (201, 409 on case-insensitive
       duplicate), PATCH rename (409/404), DELETE tag (204, associations dropped), bulk-assign
       `add`/`remove`/`replace` scoped to caller-visible active files with idempotent counts,
       file list `tags: [{id, name}]`, cross-cutting `?tag_ids=` AND filter (repeated params,
       bypasses folder/root scoping); mutations require `library:update_all` (API keys
       `can_manage_library`), bulk by `library:update_all|own`; simulator + preview `Tags: N` +
-      `tests/test_simulator_library_tags.py`; variant groups/photos deferred.
+      `tests/test_simulator_library_tags.py`; photos and queue-side variant matching deferred.
+- [x] **Phase 2c: library variant groups** (`/api/v1/library/variant-groups*`, schema v15 adds
+      `file_variant_groups`, 30 tables, `docs/LIBRARY.md`, #671/#2570): 3MF upload classifies
+      `*.gcode`-bearing zips as `gcode.3mf`; create (201, >=2 sliced files with distinct
+      normalized target models; explicit `target_model` persisted), by-file / by-id get,
+      PATCH rename + exact-set reorder, add member (appended), remove member (204, dissolves
+      below two live members), delete group (204, ungroups files); read_own sees own members
+      only, masks group names and reports `another file`; ownership `library:update_all|own`
+      (foreign-member 403); file list `variant_group_id`/`variant_count` always,
+      `variant_group_name`/`variant_position`/`variant_group_editable`/`variant_elsewhere`
+      and appended filtered-out members via `?with_variant_members=true`; simulator + preview
+      `Varianten: N` + `tests/test_simulator_variants.py`; queue-side cross-model matching and
+      photos deferred.
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
       fingerprints, AMS labels); printer/filament scope enforcement for groups and API keys.
 - [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library
       files/folders core (schema v13, `docs/ARCHIVES.md`, `docs/QUEUE.md`, `docs/LIBRARY.md`);
-      remaining: slicer → server upload flow, library variants/photos/external folders/sweeper,
+      remaining: slicer → server upload flow, library photos/external folders/sweeper,
       colors catalog, filament presets, K-profiles, suppliers, spool usage history, queue
       scheduler/dispatch and `target_location` rename rewrite.
 - [x] WebSocket `/api/v1/ws?token=` gate (ws-token verifier + `principal_may_connect`
@@ -238,12 +250,12 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v14 / 29 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v15 / 30 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and
-   folder tree/CRUD/cascade delete, trash/restore/purge, tags/bulk-assign, SNTP sync and
-   clock-floor restore.
+   folder tree/CRUD/cascade delete, trash/restore/purge, tags/bulk-assign, variant
+   groups/with_variant_members, SNTP sync and clock-floor restore.
 2. Build the upstream React SPA (`npm ci && npm run build`), copy `dist/` to
    `/sdcard/bambuddy/static/` and verify serving/fallback + login/user/group admin + TOTP +
    printer/spool inventory flow on the device.

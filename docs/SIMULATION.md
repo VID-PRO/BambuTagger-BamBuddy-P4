@@ -33,7 +33,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
 `hmac`, `struct`); no packages to install. It mirrors the firmware contract:
 
 - `GET /api/health` — same JSON schema as `main/http_api.cpp` (`status`, `service`, `board`,
-  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v14 / 29 tables,
+  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v15 / 30 tables,
   `network`, `uptime_ms`)
 - `GET/PUT/PATCH /api/v1/settings` — SQLite-backed settings subset, **permission-gated when
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
@@ -84,7 +84,8 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   (multipart 3MF `file`, `?clears_plate=`, `?folder_id=`), `GET/PUT/DELETE /api/v1/library/files/{id}`,
   `GET /{id}/download`, `GET /{id}/thumbnail` (media token or header ownership); gates
   `library:upload`, `library:read|update|delete_all|own` (API keys `can_manage_library` /
-  `can_read_status`); files in `.sim/library/`.
+  `can_read_status`); 3MF uploads carrying `*.gcode` classify as `file_type: "gcode.3mf"`;
+  files in `.sim/library/`.
 - **Library folders** (Phase 2c, details [LIBRARY.md](LIBRARY.md)): `GET/POST
   /api/v1/library/folders` (nested tree with file counts/latest activity), `GET/PUT/DELETE
   /api/v1/library/folders/{id}` (rename, parent moves with cycle checks, shared flag, archive
@@ -102,7 +103,16 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   /api/v1/library/tags`, `PATCH/DELETE /api/v1/library/tags/{id}`, `POST
   /api/v1/library/tags/bulk-assign` (`add`/`remove`/`replace`, own-only file scope), file list
   `tags` projection and `?tag_ids=` AND filter; mutations need `library:update_all` (API keys
-  `can_manage_library`). External folders/non-3MF types, variant groups and a background
+  `can_manage_library`).
+- **Library variant groups** (Phase 2c, details [LIBRARY.md](LIBRARY.md)): `POST
+  /api/v1/library/variant-groups` (201, >=2 sliced files with distinct normalized target
+  models, default name), `GET /variant-groups/{id}` and `/by-file/{file_id}`, `PATCH /{id}`
+  (rename / exact-set reorder), `POST /{id}/members`, `DELETE /{id}/members/{file_id}` (204,
+  dissolves below two live members), `DELETE /{id}` (204, ungroups files); read_own sees own
+  members only + masked names, own-scoped `library:update_all|own` gates; file list
+  `variant_group_id`/`variant_count` always plus `variant_group_name`/`variant_position`/
+  `variant_group_editable`/`variant_elsewhere` and appended extras with
+  `?with_variant_members=true`. External folders/non-3MF types and a background
   sweeper/auto-purge loop are deferred.
 - **WebSocket `/api/v1/ws?token=<ws-token>`** (Phase 2c-first-slice, details
   [REALTIME.md](REALTIME.md)): RFC 6455 upgrade; with auth enabled the handshake validates the
@@ -145,7 +155,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   API keys, "API-Key erstellen") and the Phase-2 card (printers, storage locations, spools,
   filament catalog, AMS assignments and printer locations).
 
-The simulator DB (`.sim/bambuddy.db`) uses the same schema v14 as the firmware (29 tables), the
+The simulator DB (`.sim/bambuddy.db`) uses the same schema v15 as the firmware (30 tables), the
 seeded system groups (`components/bam_auth/default_groups.json`), the permission catalog and
 API-key scope map (`components/bam_auth/permissions.json`) and the JWT secret in
 `.sim/.jwt_secret`. Everything under `.sim/` is git-ignored.
@@ -236,6 +246,11 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   add/remove/replace counts and idempotency, `tags` projection, `tag_ids` AND/browse-bypass
   filter, trash/restore/hard-delete association handling, read_own `file_count` + bulk scope,
   API keys and SD-missing paths
+- `tests/test_simulator_variants.py` - 3MF `gcode.3mf` classification, variant group
+  create/validation/default names/persisted target models, by-file/by-id get, PATCH
+  reorder/rename, member add/remove + dissolve, delete group, soft/hard delete and folder
+  cascade interactions, list `with_variant_members` extras/counts/editable, read_own masking
+  and "another file" messages, ownership/API-key gates and SD-missing paths
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
@@ -249,8 +264,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*`, `/api/v1/queue/*`, `/api/v1/library/files*`, `/api/v1/library/folders*`, `/api/v1/library/tags*`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
-| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v14) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
+| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*`, `/api/v1/queue/*`, `/api/v1/library/files*`, `/api/v1/library/folders*`, `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
+| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v15) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
 | Phase-1d/2 preview page (`?demo=1` fills in the demo admin) | Later: upstream React SPA built with `npm run build` and served from `/sdcard/bambuddy/static` |
@@ -275,7 +290,7 @@ The images in `docs/screenshots/` were captured from this simulator (headless Ch
   endpoints) — 1280×1120
 - `simulation-full.png` — full page including the admin card (users/groups/API keys), the
   Phase-2 card (printers/locations/spools plus filament catalog, AMS assignments and printer
-  locations), API response, SD layout and roadmap — 1280×2736
+  locations), API response, SD layout and roadmap — 1280×2775
 
 Regenerate after UI changes:
 
@@ -294,13 +309,15 @@ Regenerate after UI changes:
 #   prefer_filename_for_name) with PNG thumbnails, so the preview shows `Archiv: 2`; print queue:
 #   three pending jobs on the X1C (`3DBenchy` labeled "Order 42" with timelapse/ams_mapping,
 #   `Kalibrierung Wuerfel` scheduled 2026-12-28T07:00:00Z, `Library Trinket.3mf` from the library),
-#   so the preview shows `Queue: 3 (3 offen)`; library: folder `Modelle` holding one uploaded 3MF
-#   file (`Library Trinket.3mf`) tagged "Werkstatt", so the preview shows `Library: 1`, `Ordner: 1`,
-#   `Tags: 1`. The 2FA flow was exercised via HTTP and TOTP disabled again before the screenshots
-#   (demo auto-login uses password only).
+#   so the preview shows `Queue: 3 (3 offen)`; library: folder `Modelle` holding three uploaded
+#   3MF files - `Library Trinket.3mf` tagged "Werkstatt" and two sliced uploads (`Trinket X1C.3mf`,
+#   `Trinket A1M.3mf`, both `gcode.3mf`) grouped as variant group "Trinket Varianten"
+#   (X1C -> A1 Mini) - so the preview shows `Library: 3`, `Ordner: 1`, `Tags: 1`, `Varianten: 1`.
+#   The 2FA flow was exercised via HTTP and TOTP disabled again before the screenshots (demo
+#   auto-login uses password only).
 chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,1120 `
   --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-overview.png 'http://127.0.0.1:8080/?demo=1'
-chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,2736 `
+chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,2775 `
   --virtual-time-budget=7000 --screenshot=docs/screenshots/simulation-full.png 'http://127.0.0.1:8080/?demo=1'
 ```
 
