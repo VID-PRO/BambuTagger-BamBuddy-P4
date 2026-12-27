@@ -92,6 +92,11 @@ bool bam_archives_timelapse_available(int64_t archive_id, std::string *stored_fi
 bool bam_archives_get_timelapse(int64_t archive_id, std::string *bytes, std::string *content_type,
                                 std::string *download_filename, int64_t *mtime_out, int *status);
 cJSON *bam_archives_delete_timelapse_json(int64_t archive_id, int *status);
+// GET /archives/{id}/runs: PrintLogResponse rows for this archive, newest
+// started_at first, open status='running' rows hidden; photos filtered against
+// archive.photos; a single run inherits archive print_time_seconds /
+// filament_used_grams as estimate_* (no per-plate estimate table on the P4).
+cJSON *bam_archives_runs_json(int64_t archive_id, int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

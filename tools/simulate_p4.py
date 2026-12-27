@@ -577,8 +577,64 @@ CREATE TABLE IF NOT EXISTS file_variant_groups (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_library_files_variant_group_id ON library_files (variant_group_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '17')
-  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 17 THEN '17' ELSE value END;
+-- Phase 2c: print log entries (archive runs / statistics), schema_version -> '18'
+CREATE TABLE IF NOT EXISTS print_log_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL,
+  queue_item_id INTEGER,
+  print_name VARCHAR(255),
+  plate_id INTEGER,
+  printer_name VARCHAR(255),
+  printer_id INTEGER,
+  status VARCHAR(20) NOT NULL,
+  started_at DATETIME,
+  completed_at DATETIME,
+  duration_seconds INTEGER,
+  filament_type VARCHAR(50),
+  filament_color VARCHAR(200),
+  filament_used_grams REAL,
+  cost REAL,
+  energy_kwh REAL,
+  energy_cost REAL,
+  wear_cost REAL,
+  duration_unmeasured BOOLEAN,
+  failure_reason VARCHAR(100),
+  user_verdict VARCHAR(10),
+  thumbnail_path VARCHAR(500),
+  created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_by_username VARCHAR(100),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  subtask_id VARCHAR(64),
+  billing_run_id VARCHAR(36),
+  cost_center_id INTEGER,
+  wallet_charge_skipped BOOLEAN,
+  energy_start_kwh REAL,
+  energy_start_at DATETIME,
+  energy_start_plug_id INTEGER,
+  energy_start_price REAL,
+  user_verdict_source VARCHAR(16),
+  user_verdict_at DATETIME,
+  confirm_requested BOOLEAN,
+  confirm_token VARCHAR(64),
+  confirm_token_used_at DATETIME,
+  photos TEXT,
+  timelapse_path VARCHAR(500),
+  timelapse_baseline TEXT,
+  timelapse_baseline_unread BOOLEAN,
+  timelapse_baseline_sizes TEXT,
+  bambuddy_forced_timelapse BOOLEAN,
+  notes TEXT,
+  quantity INTEGER,
+  ended_offline BOOLEAN,
+  planned_cost REAL,
+  planned_grams REAL,
+  pending_charge TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_print_log_entries_archive_id ON print_log_entries (archive_id);
+CREATE INDEX IF NOT EXISTS ix_print_log_entries_queue_item_id ON print_log_entries (queue_item_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_print_log_entries_confirm_token ON print_log_entries (confirm_token) WHERE confirm_token IS NOT NULL;
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '18')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 18 THEN '18' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -8021,6 +8077,80 @@ def archive_timelapse_delete(archive_id: int) -> tuple[int, object]:
     return 200, {"status": "deleted"}
 
 
+def archives_runs(archive_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        arow = _archive_row(con, archive_id)
+        if arow is None:
+            return 404, {"detail": "Archive not found"}
+        archive_photos = set(_archive_photos_list(arow["photos"]) or [])
+        rows = con.execute(
+            "SELECT id, archive_id, queue_item_id, print_name, plate_id, printer_name, printer_id, status, "
+            "started_at, completed_at, duration_seconds, filament_type, filament_color, filament_used_grams, "
+            "cost, energy_kwh, energy_cost, wear_cost, failure_reason, user_verdict, user_verdict_source, "
+            "confirm_requested, duration_unmeasured, quantity, notes, photos, timelapse_path, thumbnail_path, "
+            "created_by_id, created_by_username, created_at FROM print_log_entries WHERE archive_id = ? "
+            "AND status != 'running' ORDER BY started_at DESC, id DESC", (archive_id,)).fetchall()
+    finally:
+        con.close()
+    items: list[dict] = []
+    for r in rows:
+        photos: list[str] | None = None
+        if r["photos"] is not None:
+            try:
+                parsed = json.loads(r["photos"])
+                if isinstance(parsed, list):
+                    photos = [p for p in parsed if p in archive_photos]
+            except (json.JSONDecodeError, TypeError):
+                photos = None
+        items.append({
+            "id": int(r["id"]),
+            "archive_id": int(r["archive_id"]) if r["archive_id"] is not None else None,
+            "queue_item_id": int(r["queue_item_id"]) if r["queue_item_id"] is not None else None,
+            "print_name": r["print_name"],
+            "plate_id": int(r["plate_id"]) if r["plate_id"] is not None else None,
+            "printer_name": r["printer_name"],
+            "printer_id": int(r["printer_id"]) if r["printer_id"] is not None else None,
+            "status": r["status"],
+            "started_at": _iso(r["started_at"]),
+            "completed_at": _iso(r["completed_at"]),
+            "duration_seconds": int(r["duration_seconds"]) if r["duration_seconds"] is not None else None,
+            "filament_type": r["filament_type"],
+            "filament_color": r["filament_color"],
+            "filament_used_grams": (float(r["filament_used_grams"])
+                                    if r["filament_used_grams"] is not None else None),
+            "cost": float(r["cost"]) if r["cost"] is not None else None,
+            "energy_kwh": float(r["energy_kwh"]) if r["energy_kwh"] is not None else None,
+            "energy_cost": float(r["energy_cost"]) if r["energy_cost"] is not None else None,
+            "wear_cost": float(r["wear_cost"]) if r["wear_cost"] is not None else None,
+            "failure_reason": r["failure_reason"],
+            "user_verdict": r["user_verdict"],
+            "user_verdict_source": r["user_verdict_source"],
+            "confirm_requested": (bool(r["confirm_requested"])
+                                  if r["confirm_requested"] is not None else None),
+            "duration_unmeasured": (bool(r["duration_unmeasured"])
+                                    if r["duration_unmeasured"] is not None else None),
+            "quantity": int(r["quantity"]) if r["quantity"] is not None else None,
+            "notes": r["notes"],
+            "photos": photos,
+            "timelapse_path": r["timelapse_path"],
+            "estimate_seconds": None,
+            "estimate_grams": None,
+            "thumbnail_path": r["thumbnail_path"],
+            "created_by_id": int(r["created_by_id"]) if r["created_by_id"] is not None else None,
+            "created_by_username": r["created_by_username"],
+            "created_at": _iso(r["created_at"]),
+        })
+    if len(items) == 1:
+        items[0]["estimate_seconds"] = (int(arow["print_time_seconds"])
+                                        if arow["print_time_seconds"] is not None else None)
+        items[0]["estimate_grams"] = (float(arow["filament_used_grams"])
+                                      if arow["filament_used_grams"] is not None else None)
+    return 200, {"items": items, "total": len(items), "deleted_archive_ids": []}
+
+
 def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -13109,6 +13239,16 @@ class Handler(BaseHTTPRequestHandler):
                 owner = None if read_all else (archive_user(caller) or -1)
                 self._result(*archives_search(q, has_printer, printer_id, has_project, project_id, status_filter,
                                               owner, limit, offset))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "runs":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                self._result(*archives_runs(archive_id))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "project-page":
                 archive_id = int(segs[0])

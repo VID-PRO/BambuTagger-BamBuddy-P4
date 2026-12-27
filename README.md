@@ -499,6 +499,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `print_archives.timelapse_path`, still 30 tables): `.mp4/.avi/.mkv` upload, media
   streaming headers/ETag, single-use download tokens, media-token auth; simulator +
   `tests/test_simulator_archive_timelapse.py`
+- [x] Print-log table + archive runs (`print_log_entries`, schema v18 / 31 tables;
+  `GET /api/v1/archives/{id}/runs`): newest-first finished runs, hidden `running` rows,
+  archive-photo filtering, single-run estimate fallback; simulator +
+  `tests/test_simulator_archive_runs.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

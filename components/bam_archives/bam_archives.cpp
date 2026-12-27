@@ -412,8 +412,29 @@ esp_err_t bam_archives_init(const char *data_dir) {
       "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME, photos TEXT, "
       "timelapse_path VARCHAR(500));",
       "CREATE INDEX IF NOT EXISTS ix_print_archives_printer_id ON print_archives (printer_id);",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '17') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 17 THEN '17' ELSE value END;",
+      "CREATE TABLE IF NOT EXISTS print_log_entries ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+      "archive_id INTEGER REFERENCES print_archives (id) ON DELETE SET NULL, "
+      "queue_item_id INTEGER, print_name VARCHAR(255), plate_id INTEGER, printer_name VARCHAR(255), "
+      "printer_id INTEGER, status VARCHAR(20) NOT NULL, started_at DATETIME, completed_at DATETIME, "
+      "duration_seconds INTEGER, filament_type VARCHAR(50), filament_color VARCHAR(200), "
+      "filament_used_grams REAL, cost REAL, energy_kwh REAL, energy_cost REAL, wear_cost REAL, "
+      "duration_unmeasured BOOLEAN, failure_reason VARCHAR(100), user_verdict VARCHAR(10), "
+      "thumbnail_path VARCHAR(500), created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, "
+      "created_by_username VARCHAR(100), created_at DATETIME DEFAULT CURRENT_TIMESTAMP, subtask_id VARCHAR(64), "
+      "billing_run_id VARCHAR(36), cost_center_id INTEGER, wallet_charge_skipped BOOLEAN, "
+      "energy_start_kwh REAL, energy_start_at DATETIME, energy_start_plug_id INTEGER, energy_start_price REAL, "
+      "user_verdict_source VARCHAR(16), user_verdict_at DATETIME, confirm_requested BOOLEAN, "
+      "confirm_token VARCHAR(64), confirm_token_used_at DATETIME, photos TEXT, timelapse_path VARCHAR(500), "
+      "timelapse_baseline TEXT, timelapse_baseline_unread BOOLEAN, timelapse_baseline_sizes TEXT, "
+      "bambuddy_forced_timelapse BOOLEAN, notes TEXT, quantity INTEGER, ended_offline BOOLEAN, "
+      "planned_cost REAL, planned_grams REAL, pending_charge TEXT);",
+      "CREATE INDEX IF NOT EXISTS ix_print_log_entries_archive_id ON print_log_entries (archive_id);",
+      "CREATE INDEX IF NOT EXISTS ix_print_log_entries_queue_item_id ON print_log_entries (queue_item_id);",
+      "CREATE UNIQUE INDEX IF NOT EXISTS ix_print_log_entries_confirm_token ON print_log_entries (confirm_token) "
+      "WHERE confirm_token IS NOT NULL;",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '18') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 18 THEN '18' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;
@@ -1509,6 +1530,174 @@ cJSON *bam_archives_compare_json(const int64_t *ids, size_t count, int64_t owner
   cJSON_AddItemToObject(root, "success_correlation", corr);
   if (status != nullptr) *status = 200;
   return root;
+}
+
+namespace {
+
+std::string run_iso_text(const std::string &raw) {
+  std::string s = raw;
+  const size_t sp = s.find(' ');
+  if (sp != std::string::npos) s[sp] = 'T';
+  return s;
+}
+
+cJSON *runs_json_from_rows(int64_t archive_id, sqlite3 *db, const ArchiveRow &archive, int *status) {
+  std::set<std::string> archive_photos;
+  {
+    cJSON *arr = archive.has_photos && !archive.photos.empty()
+                     ? cJSON_ParseWithLength(archive.photos.data(), archive.photos.size())
+                     : nullptr;
+    if (arr != nullptr && cJSON_IsArray(arr)) {
+      const cJSON *it = nullptr;
+      cJSON_ArrayForEach(it, arr) {
+        if (cJSON_IsString(it) && it->valuestring != nullptr) archive_photos.insert(it->valuestring);
+      }
+    }
+    if (arr != nullptr) cJSON_Delete(arr);
+  }
+  const char *sql =
+      "SELECT id, archive_id, queue_item_id, print_name, plate_id, printer_name, printer_id, status, started_at, "
+      "completed_at, duration_seconds, filament_type, filament_color, filament_used_grams, cost, energy_kwh, "
+      "energy_cost, wear_cost, failure_reason, user_verdict, user_verdict_source, confirm_requested, "
+      "duration_unmeasured, quantity, notes, photos, timelapse_path, thumbnail_path, created_by_id, "
+      "created_by_username, created_at FROM print_log_entries WHERE archive_id = ?1 AND status != 'running' "
+      "ORDER BY started_at DESC, id DESC;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to load archive runs", status);
+  }
+  sqlite3_bind_int64(st, 1, archive_id);
+  cJSON *items = cJSON_CreateArray();
+  auto col_text = [st](int i, bool *present) -> std::string {
+    if (sqlite3_column_type(st, i) == SQLITE_NULL) {
+      *present = false;
+      return "";
+    }
+    *present = true;
+    const unsigned char *t = sqlite3_column_text(st, i);
+    return t != nullptr ? std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, i)))
+                        : std::string();
+  };
+  auto add_nullable_text = [&col_text](cJSON *o, const char *key, int i) {
+    bool p = false;
+    const std::string v = col_text(i, &p);
+    if (p) cJSON_AddStringToObject(o, key, v.c_str());
+    else cJSON_AddNullToObject(o, key);
+  };
+  auto add_nullable_iso = [&col_text](cJSON *o, const char *key, int i) {
+    bool p = false;
+    const std::string v = col_text(i, &p);
+    if (p) cJSON_AddStringToObject(o, key, run_iso_text(v).c_str());
+    else cJSON_AddNullToObject(o, key);
+  };
+  auto add_nullable_int = [st](cJSON *o, const char *key, int i) {
+    if (sqlite3_column_type(st, i) == SQLITE_NULL) cJSON_AddNullToObject(o, key);
+    else cJSON_AddNumberToObject(o, key, static_cast<double>(sqlite3_column_int64(st, i)));
+  };
+  auto add_nullable_num = [st](cJSON *o, const char *key, int i) {
+    if (sqlite3_column_type(st, i) == SQLITE_NULL) cJSON_AddNullToObject(o, key);
+    else cJSON_AddNumberToObject(o, key, sqlite3_column_double(st, i));
+  };
+  auto add_nullable_bool = [st](cJSON *o, const char *key, int i) {
+    if (sqlite3_column_type(st, i) == SQLITE_NULL) cJSON_AddNullToObject(o, key);
+    else cJSON_AddBoolToObject(o, key, sqlite3_column_int64(st, i) != 0);
+  };
+  int count = 0;
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "id", static_cast<double>(sqlite3_column_int64(st, 0)));
+    add_nullable_int(o, "archive_id", 1);
+    add_nullable_int(o, "queue_item_id", 2);
+    add_nullable_text(o, "print_name", 3);
+    add_nullable_int(o, "plate_id", 4);
+    add_nullable_text(o, "printer_name", 5);
+    add_nullable_int(o, "printer_id", 6);
+    add_nullable_text(o, "status", 7);
+    add_nullable_iso(o, "started_at", 8);
+    add_nullable_iso(o, "completed_at", 9);
+    add_nullable_int(o, "duration_seconds", 10);
+    add_nullable_text(o, "filament_type", 11);
+    add_nullable_text(o, "filament_color", 12);
+    add_nullable_num(o, "filament_used_grams", 13);
+    add_nullable_num(o, "cost", 14);
+    add_nullable_num(o, "energy_kwh", 15);
+    add_nullable_num(o, "energy_cost", 16);
+    add_nullable_num(o, "wear_cost", 17);
+    add_nullable_text(o, "failure_reason", 18);
+    add_nullable_text(o, "user_verdict", 19);
+    add_nullable_text(o, "user_verdict_source", 20);
+    add_nullable_bool(o, "confirm_requested", 21);
+    add_nullable_bool(o, "duration_unmeasured", 22);
+    add_nullable_int(o, "quantity", 23);
+    add_nullable_text(o, "notes", 24);
+    {
+      bool p = false;
+      const std::string raw = col_text(26 - 1, &p);
+      if (!p) {
+        cJSON_AddNullToObject(o, "photos");
+      } else {
+        cJSON *arr = cJSON_ParseWithLength(raw.data(), raw.size());
+        if (arr != nullptr && cJSON_IsArray(arr)) {
+          cJSON *filtered = cJSON_CreateArray();
+          const cJSON *it = nullptr;
+          cJSON_ArrayForEach(it, arr) {
+            if (cJSON_IsString(it) && it->valuestring != nullptr &&
+                archive_photos.count(it->valuestring) != 0) {
+              cJSON_AddItemToArray(filtered, cJSON_CreateString(it->valuestring));
+            }
+          }
+          cJSON_AddItemToObject(o, "photos", filtered);
+        } else {
+          cJSON_AddNullToObject(o, "photos");
+        }
+        if (arr != nullptr) cJSON_Delete(arr);
+      }
+    }
+    add_nullable_text(o, "timelapse_path", 26);
+    cJSON_AddNullToObject(o, "estimate_seconds");
+    cJSON_AddNullToObject(o, "estimate_grams");
+    add_nullable_text(o, "thumbnail_path", 27);
+    add_nullable_int(o, "created_by_id", 28);
+    add_nullable_text(o, "created_by_username", 29);
+    add_nullable_iso(o, "created_at", 30);
+    cJSON_AddItemToArray(items, o);
+    count++;
+  }
+  sqlite3_finalize(st);
+  if (count == 1) {
+    cJSON *only = cJSON_GetArrayItem(items, 0);
+    if (only != nullptr) {
+      cJSON_DeleteItemFromObject(only, "estimate_seconds");
+      cJSON_DeleteItemFromObject(only, "estimate_grams");
+      if (archive.has_time) cJSON_AddNumberToObject(only, "estimate_seconds", static_cast<double>(archive.print_time_seconds));
+      else cJSON_AddNullToObject(only, "estimate_seconds");
+      if (archive.has_grams) cJSON_AddNumberToObject(only, "estimate_grams", archive.filament_used_grams);
+      else cJSON_AddNullToObject(only, "estimate_grams");
+    }
+  }
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) {
+    cJSON_Delete(items);
+    return nullptr;
+  }
+  cJSON_AddItemToObject(root, "items", items);
+  cJSON_AddNumberToObject(root, "total", count);
+  cJSON_AddItemToObject(root, "deleted_archive_ids", cJSON_CreateArray());
+  if (status != nullptr) *status = 200;
+  return root;
+}
+
+}  // namespace
+
+cJSON *bam_archives_runs_json(int64_t archive_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  ArchiveRow archive;
+  if (!load_archive_by_id_locked(archive_id, archive)) return status_error(404, "Archive not found", status);
+  return runs_json_from_rows(archive_id, db, archive, status);
 }
 
 namespace {
