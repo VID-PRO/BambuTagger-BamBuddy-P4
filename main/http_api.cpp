@@ -2836,6 +2836,74 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "ETag", etag);
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
+  if (segs.size() == 1 && segs[0] == "slim") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    std::string tz_raw;
+    if (query_value(req, "tz", tz_raw) && url_decode_path(tz_raw).size() > 64) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    auto query_decoded = [&req](const char *name, bool *present) -> std::string {
+      std::string raw;
+      if (!query_value(req, name, raw)) {
+        *present = false;
+        return "";
+      }
+      *present = true;
+      return url_decode_path(raw);
+    };
+    auto query_int = [&req](const char *name, bool *present, int64_t *out) -> bool {
+      std::string v;
+      if (!query_value(req, name, v)) {
+        *present = false;
+        return true;
+      }
+      *present = true;
+      v = bamauth::trim_copy(v);
+      if (!v.empty() && v[0] == '+') v.erase(0, 1);
+      return parse_signed_int_str(v, out);
+    };
+    bool has_query_user = false, has_limit = false, has_offset = false, has_from = false, has_to = false;
+    int64_t query_user = 0, limit64 = 10000, offset64 = 0;
+    if (!query_int("created_by_id", &has_query_user, &query_user) ||
+        !query_int("limit", &has_limit, &limit64) || !query_int("offset", &has_offset, &offset64)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    if (limit64 > 50000) return send_error_json(req, 422, "Invalid request");
+    if (has_query_user) {
+      const char *perms[] = {"stats:filter_by_user"};
+      bam_auth_caller_t caller = {};
+      int st = 0;
+      bool www = false;
+      char detail[128] = "";
+      const std::string authz = get_header(req, "Authorization");
+      const std::string api_key = get_header(req, "X-API-Key");
+      if (!bam_auth_authorize(authz.c_str(), api_key.c_str(), perms, 1, false, false, &caller, &st, &www, detail,
+                              sizeof(detail))) {
+        if (st == 403) return send_error_json(req, 403, "Permission stats:filter_by_user required");
+        return send_auth_failure(req, st, detail[0] != '\0' ? detail : "Forbidden", www);
+      }
+    }
+    bool has_cb = false;
+    int64_t cb_id = 0;
+    if (!access.read_all) {
+      has_cb = true;
+      cb_id = access.user_id > 0 ? access.user_id : -1;
+    } else if (has_query_user) {
+      has_cb = true;
+      cb_id = query_user;
+    }
+    const std::string date_from = query_decoded("date_from", &has_from);
+    const std::string date_to = query_decoded("date_to", &has_to);
+    const int limit = limit64 < 0 ? -1 : (limit64 > 2147483647 ? 2147483647 : static_cast<int>(limit64));
+    const int offset = offset64 < 0 ? 0 : (offset64 > 2147483647 ? 2147483647 : static_cast<int>(offset64));
+    int status = 500;
+    cJSON *resp = bam_archives_slim_json(has_from ? date_from.c_str() : nullptr,
+                                        has_to ? date_to.c_str() : nullptr, has_cb, cb_id, limit, offset,
+                                        &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 1 && segs[0] == "prints") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

@@ -8357,6 +8357,75 @@ def archive_run_timelapse(archive_id: int, run_id: int) -> tuple[int, object]:
                  "filename": f"{archive['print_name'] or 'timelapse'}{suffix}"}
 
 
+def archives_slim(date_from: str | None, date_to: str | None, has_created_by: bool,
+                  created_by_id: int | None, limit: int, offset: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if limit > 50000:
+        return 422, {"detail": "Invalid request"}
+    where = ["e.status != 'running'"]
+    args: list[object] = []
+    if date_from:
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_from):
+                raise ValueError
+            d = datetime.date.fromisoformat(date_from)
+        except ValueError:
+            return 422, {"detail": "Invalid request"}
+        where.append("e.created_at >= ?")
+        args.append(f"{d.isoformat()} 00:00:00")
+    if date_to:
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_to):
+                raise ValueError
+            d = datetime.date.fromisoformat(date_to)
+        except ValueError:
+            return 422, {"detail": "Invalid request"}
+        where.append("e.created_at <= ?")
+        args.append(f"{d.isoformat()} 23:59:59")
+    if has_created_by:
+        where.append("e.created_by_id = ?")
+        args.append(created_by_id)
+    sql = ("SELECT e.printer_id, e.print_name, a.print_time_seconds, e.started_at, e.completed_at, "
+           "e.duration_seconds, e.filament_used_grams, e.filament_type, e.filament_color, e.status, e.cost, "
+           "e.energy_kwh, e.energy_cost, e.wear_cost, e.created_at FROM print_log_entries e "
+           "LEFT JOIN print_archives a ON a.id = e.archive_id WHERE " + " AND ".join(where) +
+           " ORDER BY e.created_at DESC LIMIT ? OFFSET ?")
+    con = db_connect()
+    try:
+        rows = con.execute(sql, [*args, -1 if limit < 0 else limit, 0 if offset < 0 else offset]).fetchall()
+    finally:
+        con.close()
+    out: list[dict] = []
+    for r in rows:
+        actual = r["duration_seconds"]
+        if actual is None:
+            st_dt = _export_parse_sql_ts(r["started_at"])
+            co_dt = _export_parse_sql_ts(r["completed_at"])
+            actual = int((co_dt - st_dt).total_seconds()) if st_dt and co_dt and co_dt > st_dt else None
+        out.append({
+            "printer_id": int(r["printer_id"]) if r["printer_id"] is not None else None,
+            "print_name": r["print_name"],
+            "print_time_seconds": (int(r["print_time_seconds"])
+                                   if r["print_time_seconds"] is not None else None),
+            "actual_time_seconds": int(actual) if actual is not None else None,
+            "filament_used_grams": (float(r["filament_used_grams"])
+                                    if r["filament_used_grams"] is not None else None),
+            "filament_type": r["filament_type"],
+            "filament_color": r["filament_color"],
+            "status": r["status"],
+            "started_at": _iso(r["started_at"]),
+            "completed_at": _iso(r["completed_at"]),
+            "cost": float(r["cost"]) if r["cost"] is not None else None,
+            "energy_kwh": float(r["energy_kwh"]) if r["energy_kwh"] is not None else None,
+            "energy_cost": float(r["energy_cost"]) if r["energy_cost"] is not None else None,
+            "wear_cost": float(r["wear_cost"]) if r["wear_cost"] is not None else None,
+            "quantity": 1,
+            "created_at": _iso(r["created_at"]),
+        })
+    return 200, out
+
+
 def archives_prints(date_from: str, date_to: str, has_printer: bool, printer_id: int | None,
                     limit: int, offset: int, owner_user_id: int | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
@@ -13556,6 +13625,40 @@ class Handler(BaseHTTPRequestHandler):
                 owner = None if read_all else (archive_user(caller) or -1)
                 self._result(*archives_search(q, has_printer, printer_id, has_project, project_id, status_filter,
                                               owner, limit, offset))
+                return True
+            if segs == ["slim"]:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if "tz" in params and len(params["tz"]) > 64:
+                    self._error(422, "Invalid request")
+                    return True
+                try:
+                    has_query_user = "created_by_id" in params
+                    query_user = int(params["created_by_id"]) if has_query_user else None
+                    limit = int(params.get("limit", "10000"))
+                    offset = int(params.get("offset", "0"))
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                if limit > 50000:
+                    self._error(422, "Invalid request")
+                    return True
+                if has_query_user:
+                    perm = self._authorize(("stats:filter_by_user",))
+                    if not perm["allowed"]:
+                        self._error(403, "Permission stats:filter_by_user required")
+                        return True
+                if not read_all:
+                    has_user, user_id = True, archive_user(caller) or -1
+                elif has_query_user:
+                    has_user, user_id = True, query_user
+                else:
+                    has_user, user_id = False, None
+                status, body = archives_slim(params.get("date_from"), params.get("date_to"), has_user, user_id,
+                                             limit, offset)
+                self._result(status, body)
                 return True
             if segs == ["prints"]:
                 access = ownership("archives:read_all", "archives:read_own")

@@ -512,6 +512,9 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `GET /api/v1/archives/{id}/runs/{run_id}/timelapse`): ended-run date range over visible
   active archives, per-run timelapse serving with path safety, ETag and media-token gate;
   simulator + `tests/test_simulator_archive_prints.py`
+- [x] Archive slim events (`GET /api/v1/archives/slim`): per-run print-log events joined
+  with archive estimates, actual-time fallback, date/paging/created_by filters and
+  `stats:filter_by_user` gate; simulator + `tests/test_simulator_archive_slim.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

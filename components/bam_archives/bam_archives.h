@@ -119,6 +119,10 @@ bool bam_archives_run_timelapse(int64_t archive_id, int64_t run_id, std::string 
 // (UTC day bounds), ordered by run id ASC; owner_user_id 0 = all owners.
 cJSON *bam_archives_prints_json(const char *date_from, const char *date_to, bool has_printer, int64_t printer_id,
                                 int limit, int offset, int64_t owner_user_id, int *status);
+// GET /archives/slim: per-run dashboard events (print_log_entries joined with
+// archive print_time_seconds; plate_estimates fallback to the file figure).
+cJSON *bam_archives_slim_json(const char *date_from, const char *date_to, bool has_created_by,
+                              int64_t created_by_id, int limit, int offset, int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

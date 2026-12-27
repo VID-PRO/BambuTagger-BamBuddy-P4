@@ -2163,6 +2163,142 @@ cJSON *bam_archives_prints_json(const char *date_from, const char *date_to, bool
   return root;
 }
 
+cJSON *bam_archives_slim_json(const char *date_from, const char *date_to, bool has_created_by,
+                              int64_t created_by_id, int limit, int offset, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (limit > 50000) return status_error(422, "Invalid request", status);
+  std::string from_sql, to_sql;
+  const bool has_from = date_from != nullptr && date_from[0] != '\0';
+  const bool has_to = date_to != nullptr && date_to[0] != '\0';
+  if (has_from) {
+    if (std::string(date_from).size() != 10 || !prints_day_bounds(date_from, false, &from_sql)) {
+      return status_error(422, "Invalid request", status);
+    }
+  }
+  if (has_to) {
+    if (std::string(date_to).size() != 10 || !prints_day_bounds(date_to, true, &to_sql)) {
+      return status_error(422, "Invalid request", status);
+    }
+  }
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
+      cJSON_Delete(arr);
+      return status_error(503, kStorageNotReadyDetail, status);
+    }
+    std::string where = "e.status != 'running'";
+    struct Bind {
+      bool is_int;
+      int64_t i;
+      std::string s;
+    };
+    std::vector<Bind> binds;
+    if (has_from) {
+      where += " AND e.created_at >= ?";
+      binds.push_back({false, 0, from_sql});
+    }
+    if (has_to) {
+      where += " AND e.created_at <= ?";
+      binds.push_back({false, 0, to_sql});
+    }
+    if (has_created_by) {
+      where += " AND e.created_by_id = ?";
+      binds.push_back({true, created_by_id, ""});
+    }
+    const std::string sql =
+        "SELECT e.printer_id, e.print_name, a.print_time_seconds, e.started_at, e.completed_at, "
+        "e.duration_seconds, e.filament_used_grams, e.filament_type, e.filament_color, e.status, e.cost, "
+        "e.energy_kwh, e.energy_cost, e.wear_cost, e.created_at FROM print_log_entries e "
+        "LEFT JOIN print_archives a ON a.id = e.archive_id WHERE " + where +
+        " ORDER BY e.created_at DESC LIMIT ? OFFSET ?;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      for (size_t i = 0; i < binds.size(); i++) {
+        const int idx = static_cast<int>(i) + 1;
+        if (binds[i].is_int) sqlite3_bind_int64(st, idx, binds[i].i);
+        else sqlite3_bind_text(st, idx, binds[i].s.c_str(), static_cast<int>(binds[i].s.size()), SQLITE_TRANSIENT);
+      }
+      const int lip = static_cast<int>(binds.size()) + 1;
+      sqlite3_bind_int(st, lip, limit < 0 ? -1 : limit);
+      sqlite3_bind_int(st, lip + 1, offset < 0 ? 0 : offset);
+      auto text = [st](int i, bool *p) -> std::string {
+        if (sqlite3_column_type(st, i) == SQLITE_NULL) {
+          *p = false;
+          return "";
+        }
+        *p = true;
+        const unsigned char *t = sqlite3_column_text(st, i);
+        return std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, i)));
+      };
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        cJSON *o = cJSON_CreateObject();
+        bool p = false;
+        if (sqlite3_column_type(st, 0) == SQLITE_NULL) cJSON_AddNullToObject(o, "printer_id");
+        else cJSON_AddNumberToObject(o, "printer_id", static_cast<double>(sqlite3_column_int64(st, 0)));
+        std::string s = text(1, &p);
+        if (p) cJSON_AddStringToObject(o, "print_name", s.c_str()); else cJSON_AddNullToObject(o, "print_name");
+        if (sqlite3_column_type(st, 2) == SQLITE_NULL) cJSON_AddNullToObject(o, "print_time_seconds");
+        else cJSON_AddNumberToObject(o, "print_time_seconds", static_cast<double>(sqlite3_column_int64(st, 2)));
+        int64_t actual = 0;
+        bool has_actual = false;
+        if (sqlite3_column_type(st, 5) != SQLITE_NULL) {
+          actual = sqlite3_column_int64(st, 5);
+          has_actual = true;
+        } else {
+          std::string st_raw = text(3, &p);
+          bool has_st = p;
+          std::string co_raw = text(4, &p);
+          bool has_co = p;
+          int64_t s_sec = 0, c_sec = 0;
+          bool ht = false;
+          if (has_st && has_co && export_parse_datetime(st_raw, &ht, &s_sec) &&
+              export_parse_datetime(co_raw, &ht, &c_sec) && c_sec > s_sec) {
+            actual = c_sec - s_sec;
+            has_actual = true;
+          }
+        }
+        if (has_actual) cJSON_AddNumberToObject(o, "actual_time_seconds", static_cast<double>(actual));
+        else cJSON_AddNullToObject(o, "actual_time_seconds");
+        if (sqlite3_column_type(st, 6) == SQLITE_NULL) cJSON_AddNullToObject(o, "filament_used_grams");
+        else cJSON_AddNumberToObject(o, "filament_used_grams", sqlite3_column_double(st, 6));
+        auto add_str = [&](const char *key, int col) {
+          bool pr = false;
+          std::string v = text(col, &pr);
+          if (pr) cJSON_AddStringToObject(o, key, v.c_str()); else cJSON_AddNullToObject(o, key);
+        };
+        add_str("filament_type", 7);
+        add_str("filament_color", 8);
+        add_str("status", 9);
+        auto add_iso = [&](const char *key, int col) {
+          bool pr = false;
+          std::string v = text(col, &pr);
+          if (pr) cJSON_AddStringToObject(o, key, run_iso_text(v).c_str()); else cJSON_AddNullToObject(o, key);
+        };
+        add_iso("started_at", 3);
+        add_iso("completed_at", 4);
+        auto add_num = [&](const char *key, int col) {
+          if (sqlite3_column_type(st, col) == SQLITE_NULL) cJSON_AddNullToObject(o, key);
+          else cJSON_AddNumberToObject(o, key, sqlite3_column_double(st, col));
+        };
+        add_num("cost", 10);
+        add_num("energy_kwh", 11);
+        add_num("energy_cost", 12);
+        add_num("wear_cost", 13);
+        cJSON_AddNumberToObject(o, "quantity", 1);
+        add_iso("created_at", 14);
+        cJSON_AddItemToArray(arr, o);
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
+}
+
 cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,
                                const char *created_by_username, const char *status_filter, const char *date_from,
                                const char *date_to, int limit, int offset, const char *sort_by,
