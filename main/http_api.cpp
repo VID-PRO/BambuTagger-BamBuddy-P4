@@ -2645,8 +2645,9 @@ esp_err_t queue_get_handler(httpd_req_t *req) {
 
 esp_err_t queue_patch_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
+  const bool bulk = segs.size() == 1 && segs[0] == "bulk";
   int64_t id = 0;
-  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  if (!bulk && !(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
   OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "queue:update_all", "queue:update_own", &access, &send_err)) return send_err;
@@ -2655,7 +2656,8 @@ esp_err_t queue_patch_handler(httpd_req_t *req) {
   bam_queue_actor_t actor = {};
   queue_actor_from_access(req, access, &actor);
   int status = 500;
-  cJSON *resp = bam_queue_update_json(id, doc, &actor, access.read_all, &status);
+  cJSON *resp = bulk ? bam_queue_bulk_update_json(doc, &actor, access.read_all, &status)
+                     : bam_queue_update_json(id, doc, &actor, access.read_all, &status);
   cJSON_Delete(doc);
   return send_api_result(req, resp, status, false);
 }

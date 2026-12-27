@@ -373,6 +373,17 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `different_settings_to_system` length disables both override lists); extras stay on
   malformed `slice_info.config` full-shape aborts; simulator +
   `tests/test_simulator_plate_extras.py`
+- [x] Queue bulk update (`PATCH /api/v1/queue/bulk`; schema stays v15 / 30 tables):
+  ownership gate `queue:update_all|own`, schema validation for item_ids/printer_id/
+  scheduled_time/bools/tri-states/preheat/chamber temperature 0..65/label/billing fields
+  (unknown fields ignored, NOT NULL explicit nulls dropped, nullable nulls clear), empty ids
+  and no-fields 400s, unique-id fetch (unknown ignored, duplicates deduped), non-pending /
+  not-owned / review-gated `manual_start=false` skips, clears_plate pre-check 403 before any
+  write, printer rebind (incl. null) clearing target_model/target_location/ams_mapping/
+  skip_filament_check with cross-model mismatch skips and same-printer no-op, transactional
+  row updates, exact `Updated N items[, skipped ...]` message/count response; simulator +
+  `tests/test_simulator_queue_bulk.py` (queue duplicate/batches/variants/todo/history,
+  realtime queue toasts and billing storage deferred)
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

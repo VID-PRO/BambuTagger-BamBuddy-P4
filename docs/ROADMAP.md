@@ -216,6 +216,14 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `filament_self_index` layouts, first usable value, empty object for empty slots; layout
       length guard disables both override lists); project-settings extras survive malformed
       `slice_info.config` aborts; simulator + `tests/test_simulator_plate_extras.py`.
+- [x] **Phase 2c: queue bulk update** (`PATCH /api/v1/queue/bulk`, `docs/QUEUE.md`):
+      ownership gate (`queue:update_all` / `queue:update_own`), full schema validation
+      (item_ids, printer_id, scheduled_time, bools, tri-states, preheat, chamber temp 0..65,
+      label, billing fields accepted), empty-ids / no-fields 400s, unique-id row fetch,
+      pending + ownership + review-gate skips, clears_plate pre-check 403 before any write,
+      printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
+      skips and no-op same-printer case, transactional updates and upstream message/skip
+      counts; simulator + `tests/test_simulator_queue_bulk.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

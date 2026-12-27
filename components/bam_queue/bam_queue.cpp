@@ -938,6 +938,48 @@ std::string queue_required_types_json(const std::vector<std::string> &types) {
   return json;
 }
 
+
+bool persist_queue_row_locked(sqlite3 *db, int64_t item_id, const QueueRow &n) {
+  const char *sql =
+      "UPDATE print_queue SET printer_id = ?1, target_model = ?2, target_location = ?3, position = ?4, "
+      "scheduled_time = ?5, manual_start = ?6, require_previous_success = ?7, auto_off_after = ?8, ams_mapping = ?9, "
+      "filament_overrides = ?10, plate_id = ?11, skip_filament_check = ?12, bed_levelling = ?13, flow_cali = ?14, "
+      "vibration_cali = ?15, layer_inspect = ?16, timelapse = ?17, use_ams = ?18, nozzle_offset_cali = ?19, "
+      "confirm_outcome = ?20, clears_plate = ?21, preheat_override = ?22, preheat_chamber_target_override = ?23, "
+      "label = ?24, gcode_injection = ?25 WHERE id = ?26;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+  if (n.has_printer) sqlite3_bind_int64(st, 1, n.printer_id); else sqlite3_bind_null(st, 1);
+  bind_opt_text(st, 2, n.has_target_model && !n.target_model.empty(), n.target_model);
+  bind_opt_text(st, 3, n.has_target_location, n.target_location);
+  sqlite3_bind_int64(st, 4, n.position);
+  bind_opt_text(st, 5, n.has_scheduled, n.scheduled_time);
+  sqlite3_bind_int(st, 6, n.manual_start ? 1 : 0);
+  sqlite3_bind_int(st, 7, n.require_previous_success ? 1 : 0);
+  sqlite3_bind_int(st, 8, n.auto_off_after ? 1 : 0);
+  bind_opt_text(st, 9, n.has_ams && !n.ams_mapping.empty(), n.ams_mapping);
+  bind_opt_text(st, 10, n.has_overrides && !n.filament_overrides.empty(), n.filament_overrides);
+  if (n.has_plate) sqlite3_bind_int64(st, 11, n.plate_id); else sqlite3_bind_null(st, 11);
+  sqlite3_bind_int(st, 12, n.skip_filament_check ? 1 : 0);
+  sqlite3_bind_text(st, 13, n.bed_levelling.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 14, n.flow_cali.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(st, 15, n.vibration_cali ? 1 : 0);
+  sqlite3_bind_int(st, 16, n.layer_inspect ? 1 : 0);
+  sqlite3_bind_int(st, 17, n.timelapse ? 1 : 0);
+  sqlite3_bind_int(st, 18, n.use_ams ? 1 : 0);
+  sqlite3_bind_text(st, 19, n.nozzle_offset_cali.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(st, 20, n.confirm_outcome ? 1 : 0);
+  sqlite3_bind_int(st, 21, n.clears_plate ? 1 : 0);
+  sqlite3_bind_text(st, 22, n.preheat_override.c_str(), -1, SQLITE_TRANSIENT);
+  if (n.has_preheat_chamber) sqlite3_bind_int64(st, 23, n.preheat_chamber); else sqlite3_bind_null(st, 23);
+  bind_opt_text(st, 24, n.has_label && !n.label.empty(), n.label);
+  sqlite3_bind_int(st, 25, n.gcode_injection ? 1 : 0);
+  sqlite3_bind_int64(st, 26, item_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1623,6 +1665,312 @@ cJSON *bam_queue_update_json(int64_t item_id, const cJSON *body, const bam_queue
   sqlite3_finalize(st);
   if (!updated) return status_error(500, "Failed to update queue item", status);
   return fetch_queue_json_locked(db, item_id, status);
+}
+
+
+cJSON *bam_queue_bulk_update_json(const cJSON *body, const bam_queue_actor_t *actor, bool can_modify_all, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+
+  // Schema validation first (Pydantic would reject malformed payloads before
+  // the route's empty-ids / empty-fields checks).
+  const cJSON *ids = field(body, "item_ids");
+  if (ids == nullptr || !cJSON_IsArray(ids)) return status_error(422, "Invalid request", status);
+  std::vector<int64_t> item_ids;
+  {
+    const cJSON *el = nullptr;
+    cJSON_ArrayForEach(el, ids) {
+      if (!is_int_json(el)) return status_error(422, "Invalid request", status);
+      item_ids.push_back(static_cast<int64_t>(el->valuedouble));
+    }
+  }
+
+  const cJSON *printer_it = field(body, "printer_id");
+  bool printer_present = false, printer_null = false;
+  int64_t new_printer_id = 0;
+  if (printer_it != nullptr) {
+    if (cJSON_IsNull(printer_it)) {
+      printer_null = true;
+    } else {
+      if (!is_int_json(printer_it)) return status_error(422, "Invalid request", status);
+      printer_present = true;
+      new_printer_id = static_cast<int64_t>(printer_it->valuedouble);
+    }
+  }
+  const cJSON *sched_it = field(body, "scheduled_time");
+  bool sched_present = false, sched_null = false;
+  std::string sched_val;
+  if (sched_it != nullptr) {
+    if (cJSON_IsNull(sched_it)) {
+      sched_null = true;
+    } else {
+      if (!cJSON_IsString(sched_it) || sched_it->valuestring == nullptr ||
+          !parse_scheduled_time(sched_it->valuestring, &sched_val)) {
+        return status_error(422, "Invalid request", status);
+      }
+      sched_present = true;
+    }
+  }
+
+#define BULK_BOOL(KEY, VAR)                                                                              \
+  bool VAR##_present = false, VAR = false;                                                               \
+  {                                                                                                      \
+    const cJSON *it = field(body, KEY);                                                                  \
+    if (it != nullptr && !cJSON_IsNull(it)) {                                                            \
+      if (!cJSON_IsBool(it)) return status_error(422, "Invalid request", status);                        \
+      VAR##_present = true;                                                                              \
+      VAR = cJSON_IsTrue(it);                                                                            \
+    }                                                                                                    \
+  }
+  BULK_BOOL("require_previous_success", require_prev)
+  BULK_BOOL("auto_off_after", auto_off)
+  BULK_BOOL("manual_start", manual_start)
+  BULK_BOOL("vibration_cali", vibration_cali)
+  BULK_BOOL("layer_inspect", layer_inspect)
+  BULK_BOOL("timelapse", timelapse)
+  BULK_BOOL("use_ams", use_ams)
+  BULK_BOOL("confirm_outcome", confirm_outcome)
+  BULK_BOOL("clears_plate", clears_plate)
+  BULK_BOOL("gcode_injection", gcode_injection)
+#undef BULK_BOOL
+
+  bool bed_present = false, flow_present = false, nozzle_present = false;
+  std::string bed_val, flow_val, nozzle_val;
+  {
+    bool isnull = false;
+    if (!read_tristate_field(body, "bed_levelling", &bed_val, &bed_present, &isnull)) {
+      return status_error(422, "Invalid request", status);
+    }
+    if (!read_tristate_field(body, "flow_cali", &flow_val, &flow_present, &isnull)) {
+      return status_error(422, "Invalid request", status);
+    }
+    if (!read_tristate_field(body, "nozzle_offset_cali", &nozzle_val, &nozzle_present, &isnull)) {
+      return status_error(422, "Invalid request", status);
+    }
+  }
+  bool preheat_override_present = false;
+  std::string preheat_override_val;
+  {
+    const cJSON *it = field(body, "preheat_override");
+    if (it != nullptr && !cJSON_IsNull(it)) {
+      if (!cJSON_IsString(it) || it->valuestring == nullptr) return status_error(422, "Invalid request", status);
+      const std::string v(it->valuestring);
+      if (v != "inherit" && v != "on" && v != "off") return status_error(422, "Invalid request", status);
+      preheat_override_present = true;
+      preheat_override_val = v;
+    }
+  }
+  const cJSON *pch_it = field(body, "preheat_chamber_target_override");
+  bool pch_present = false, pch_null = false;
+  int64_t pch_val = 0;
+  if (pch_it != nullptr) {
+    if (cJSON_IsNull(pch_it)) {
+      pch_null = true;
+    } else {
+      if (!is_int_json(pch_it)) return status_error(422, "Invalid request", status);
+      pch_present = true;
+      pch_val = static_cast<int64_t>(pch_it->valuedouble);
+      if (pch_val < 0 || pch_val > 65) return status_error(422, "Invalid request", status);
+    }
+  }
+  const cJSON *label_it = field(body, "label");
+  bool label_present = false, label_null = false;
+  std::string label_val;
+  if (label_it != nullptr) {
+    if (cJSON_IsNull(label_it)) {
+      label_null = true;
+    } else {
+      if (!cJSON_IsString(label_it) || label_it->valuestring == nullptr) {
+        return status_error(422, "Invalid request", status);
+      }
+      const std::string v = trim_copy_local(label_it->valuestring);
+      if (v.size() > 100) return status_error(422, "Invalid request", status);
+      label_present = true;
+      label_val = v;
+    }
+  }
+  const cJSON *cc_it = field(body, "cost_center_id");
+  bool cc_any = false;
+  if (cc_it != nullptr) {
+    cc_any = true;
+    if (!cJSON_IsNull(cc_it) && !is_int_json(cc_it)) return status_error(422, "Invalid request", status);
+  }
+  const cJSON *ec_it = field(body, "estimated_cost");
+  bool ec_any = false;
+  if (ec_it != nullptr) {
+    ec_any = true;
+    if (!cJSON_IsNull(ec_it)) {
+      bool ok = cJSON_IsNumber(ec_it) && std::isfinite(ec_it->valuedouble);
+      if (!ok && cJSON_IsString(ec_it) && ec_it->valuestring != nullptr) {
+        const std::string s = trim_copy_local(ec_it->valuestring);
+        if (!s.empty()) {
+          char *endp = nullptr;
+          const double d = strtod(s.c_str(), &endp);
+          ok = endp != s.c_str() && *endp == '\0' && std::isfinite(d);
+        }
+      }
+      if (!ok) return status_error(422, "Invalid request", status);
+    }
+  }
+
+  if (item_ids.empty()) return status_error(400, "No item IDs provided", status);
+  const bool any_field =
+      printer_present || printer_null || sched_present || sched_null || pch_present || pch_null ||
+      label_present || label_null || cc_any || ec_any || require_prev_present || auto_off_present ||
+      manual_start_present || vibration_cali_present || layer_inspect_present || timelapse_present ||
+      use_ams_present || confirm_outcome_present || clears_plate_present || gcode_injection_present ||
+      bed_present || flow_present || nozzle_present || preheat_override_present;
+  if (!any_field) return status_error(400, "No fields to update", status);
+
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+
+  std::string bulk_printer_model;
+  bool bulk_printer_ok = false;
+  if (printer_present) {
+    bool exists = false;
+    if (!printer_lookup_locked(db, new_printer_id, &bulk_printer_model, &exists) || !exists) {
+      return status_error(400, "Printer not found", status);
+    }
+    bulk_printer_ok = true;
+  }
+
+  std::vector<QueueRow> items;
+  std::set<int64_t> seen;
+  for (int64_t id : item_ids) {
+    if (!seen.insert(id).second) continue;
+    QueueRow q;
+    if (fetch_queue_locked(db, id, &q)) items.push_back(q);
+  }
+
+  // Switching clears_plate on for any eligible pending row needs the
+  // permission before anything is changed (all-or-nothing pre-check).
+  if (clears_plate_present && clears_plate) {
+    bool needs_permission = false;
+    for (const auto &q : items) {
+      if (q.status != "pending") continue;
+      if (!can_modify_all && !actor_owns(actor, q.has_created_by, q.created_by_id)) continue;
+      if (!q.clears_plate) {
+        needs_permission = true;
+        break;
+      }
+    }
+    if (needs_permission && actor != nullptr && actor->auth_enabled && !actor->can_clear_plate) {
+      return status_error(403, "Setting clears_plate requires printers:clear_plate", status);
+    }
+  }
+
+  const bool printer_change = printer_present || printer_null;
+  int updated = 0, skipped = 0, mismatched = 0;
+  bool db_ok = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
+  if (db_ok) {
+    for (const auto &q : items) {
+      if (q.status != "pending") {
+        skipped++;
+        continue;
+      }
+      if (!can_modify_all && !actor_owns(actor, q.has_created_by, q.created_by_id)) {
+        skipped++;
+        continue;
+      }
+      if (q.manual_start && manual_start_present && !manual_start) {
+        const bool may_start = can_modify_all || actor == nullptr || !actor->auth_enabled ||
+                               (!review_required_for(actor) &&
+                                (!q.has_created_by || q.created_by_id == actor_user_id(actor)));
+        if (!may_start) {
+          skipped++;
+          continue;
+        }
+      }
+      const int64_t old_pid = q.has_printer ? q.printer_id : 0;
+      const int64_t new_pid = printer_present ? new_printer_id : (printer_null ? 0 : old_pid);
+      const bool rebinds = printer_change && new_pid != old_pid;
+      if (rebinds && printer_present && bulk_printer_ok) {
+        std::string sliced_for;
+        queue_item_sliced_for_locked(db, q, &sliced_for);
+        if (!gcode_mismatch_message(sliced_for, bulk_printer_model).empty()) {
+          mismatched++;
+          continue;
+        }
+      }
+      QueueRow n = q;
+      if (rebinds) {
+        n.has_target_model = false;
+        n.target_model.clear();
+        n.has_target_location = false;
+        n.target_location.clear();
+        n.has_ams = false;
+        n.ams_mapping.clear();
+        n.skip_filament_check = false;
+      }
+      if (printer_present) {
+        n.has_printer = true;
+        n.printer_id = new_printer_id;
+      } else if (printer_null) {
+        n.has_printer = false;
+        n.printer_id = 0;
+      }
+      if (require_prev_present) n.require_previous_success = require_prev;
+      if (auto_off_present) n.auto_off_after = auto_off;
+      if (manual_start_present) n.manual_start = manual_start;
+      if (vibration_cali_present) n.vibration_cali = vibration_cali;
+      if (layer_inspect_present) n.layer_inspect = layer_inspect;
+      if (timelapse_present) n.timelapse = timelapse;
+      if (use_ams_present) n.use_ams = use_ams;
+      if (confirm_outcome_present) n.confirm_outcome = confirm_outcome;
+      if (clears_plate_present) n.clears_plate = clears_plate;
+      if (gcode_injection_present) n.gcode_injection = gcode_injection;
+      if (bed_present) n.bed_levelling = bed_val;
+      if (flow_present) n.flow_cali = flow_val;
+      if (nozzle_present) n.nozzle_offset_cali = nozzle_val;
+      if (preheat_override_present) n.preheat_override = preheat_override_val;
+      if (pch_present) {
+        n.has_preheat_chamber = true;
+        n.preheat_chamber = pch_val;
+      } else if (pch_null) {
+        n.has_preheat_chamber = false;
+        n.preheat_chamber = 0;
+      }
+      if (sched_present) {
+        n.has_scheduled = true;
+        n.scheduled_time = sched_val;
+      } else if (sched_null) {
+        n.has_scheduled = false;
+        n.scheduled_time.clear();
+      }
+      if (label_present) {
+        n.has_label = !label_val.empty();
+        n.label = label_val;
+      } else if (label_null) {
+        n.has_label = false;
+        n.label.clear();
+      }
+      if (!persist_queue_row_locked(db, q.id, n)) {
+        db_ok = false;
+        break;
+      }
+      updated++;
+    }
+  }
+  if (db_ok) db_ok = sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
+  if (!db_ok) {
+    sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    return status_error(500, "Failed to update queue items", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "updated_count", updated);
+  cJSON_AddNumberToObject(o, "skipped_count", skipped + mismatched);
+  std::string msg = "Updated " + std::to_string(updated) + " items";
+  if (skipped > 0) msg += ", skipped " + std::to_string(skipped) + " non-pending/not-owned";
+  if (mismatched > 0 && bulk_printer_ok) {
+    msg += ", skipped " + std::to_string(mismatched) + " sliced for a model " + bulk_printer_model + " can't run";
+  }
+  cJSON_AddStringToObject(o, "message", msg.c_str());
+  if (status != nullptr) *status = 200;
+  return o;
 }
 
 cJSON *bam_queue_delete_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status) {

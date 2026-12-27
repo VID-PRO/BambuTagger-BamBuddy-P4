@@ -306,6 +306,11 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   (ordering, archive links/renames, deleted/unknown archives, visibility), readme selection
   priority, 512 KiB truncation, invalid UTF-8 replacement, missing disk/trashed rows,
   ownership/API-key scopes and SD-missing paths
+- `tests/test_simulator_queue_bulk.py` - `PATCH /api/v1/queue/bulk` schema/empty/no-field
+  validation, nullable clears vs NOT NULL null-drop, field coercion/application, duplicate and
+  unknown ids, non-pending/ownership skips, printer rebind/mismatch/same-printer/null-printer
+  resolution clearing, message composition, review-gate and clears_plate pre-check permissions,
+  own-only/update-all/API-key gates and SD-missing paths
 - `tests/test_simulator_filament_requirements.py` - slice_info filament requirements (all-plate
   document order, plate filter, used flags/sorting/rounding, mixed slots + recipes), full_slots
   widening/unused rows/leftover slots, project_settings fallback and project-only mixes,

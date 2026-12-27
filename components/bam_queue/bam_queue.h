@@ -43,6 +43,11 @@ cJSON *bam_queue_create_json(const cJSON *body, const bam_queue_actor_t *actor, 
 cJSON *bam_queue_add_library_files_json(const cJSON *body, const bam_queue_actor_t *actor, int *status);
 cJSON *bam_queue_update_json(int64_t item_id, const cJSON *body, const bam_queue_actor_t *actor, bool can_modify_all,
                              int *status);
+// PATCH /api/v1/queue/bulk: apply the same field values to pending owned/shared
+// rows (non-pending / not-owned / cross-model-mismatched rows are skipped,
+// pre-checked clears_plate permission 403, printer_id null clears & drops
+// printer-resolved values, manual_start false needs start permission).
+cJSON *bam_queue_bulk_update_json(const cJSON *body, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
 cJSON *bam_queue_delete_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
 cJSON *bam_queue_cancel_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
 cJSON *bam_queue_reorder_json(const cJSON *body, int *status);

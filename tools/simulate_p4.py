@@ -10030,6 +10030,184 @@ def queue_update(item_id: int, payload: object, actor: dict, can_modify_all: boo
     return queue_get(item_id)
 
 
+def queue_bulk_update(payload: object, actor: dict | None, can_modify_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    ids = payload.get("item_ids")
+    if not isinstance(ids, list) or not all(_q_is_int(x) for x in ids):
+        return 422, {"detail": "Invalid request"}
+    item_ids = [int(x) for x in ids]
+    update: dict = {}
+    if "printer_id" in payload:
+        value = payload["printer_id"]
+        if value is None:
+            update["printer_id"] = None
+        elif _q_is_int(value):
+            update["printer_id"] = int(value)
+        else:
+            return 422, {"detail": "Invalid request"}
+    if "scheduled_time" in payload:
+        value = payload["scheduled_time"]
+        if value is None:
+            update["scheduled_time"] = None
+        else:
+            parsed = _queue_parse_scheduled(value)
+            if parsed is None:
+                return 422, {"detail": "Invalid request"}
+            update["scheduled_time"] = parsed
+    for key in ("require_previous_success", "auto_off_after", "manual_start", "vibration_cali", "layer_inspect",
+                "timelapse", "use_ams", "confirm_outcome", "clears_plate", "gcode_injection"):
+        if key in payload and payload[key] is not None:
+            if not isinstance(payload[key], bool):
+                return 422, {"detail": "Invalid request"}
+            update[key] = payload[key]
+    for key in ("bed_levelling", "flow_cali", "nozzle_offset_cali"):
+        if key in payload and payload[key] is not None:
+            tri = _q_tristate(payload[key])
+            if tri is None:
+                return 422, {"detail": "Invalid request"}
+            update[key] = tri
+    if "preheat_override" in payload and payload["preheat_override"] is not None:
+        value = payload["preheat_override"]
+        if not isinstance(value, str) or value not in ("inherit", "on", "off"):
+            return 422, {"detail": "Invalid request"}
+        update["preheat_override"] = value
+    if "preheat_chamber_target_override" in payload:
+        value = payload["preheat_chamber_target_override"]
+        if value is None:
+            update["preheat_chamber_target_override"] = None
+        elif _q_is_int(value) and 0 <= int(value) <= 65:
+            update["preheat_chamber_target_override"] = int(value)
+        else:
+            return 422, {"detail": "Invalid request"}
+    if "label" in payload:
+        value = payload["label"]
+        if value is None:
+            update["label"] = None
+        elif isinstance(value, str) and len(value.strip()) <= 100:
+            update["label"] = value.strip() or None
+        else:
+            return 422, {"detail": "Invalid request"}
+    if "cost_center_id" in payload:
+        value = payload["cost_center_id"]
+        if value is not None and not _q_is_int(value):
+            return 422, {"detail": "Invalid request"}
+        update["cost_center_id"] = None if value is None else int(value)
+    if "estimated_cost" in payload:
+        value = payload["estimated_cost"]
+        ok = False
+        if value is None:
+            ok = True
+        elif isinstance(value, bool):
+            ok = False
+        elif isinstance(value, (int, float)):
+            ok = math.isfinite(float(value))
+        elif isinstance(value, str) and value.strip():
+            try:
+                ok = math.isfinite(float(value.strip()))
+            except ValueError:
+                ok = False
+        if not ok:
+            return 422, {"detail": "Invalid request"}
+        update["estimated_cost"] = value
+    if not item_ids:
+        return 400, {"detail": "No item IDs provided"}
+    if not update:
+        return 400, {"detail": "No fields to update"}
+    con = db_connect()
+    try:
+        bulk_model: str | None = None
+        if "printer_id" in update and update["printer_id"] is not None:
+            pr = con.execute("SELECT model FROM printers WHERE id = ?", (update["printer_id"],)).fetchone()
+            if pr is None:
+                return 400, {"detail": "Printer not found"}
+            bulk_model = pr["model"] if isinstance(pr["model"], str) else ""
+        rows: list[dict] = []
+        seen: set[int] = set()
+        for iid in item_ids:
+            if iid in seen:
+                continue
+            seen.add(iid)
+            row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (iid,)).fetchone()
+            if row is not None:
+                rows.append(dict(row))
+        if update.get("clears_plate") is True:
+            for row in rows:
+                if (row["status"] or "pending") != "pending":
+                    continue
+                if not can_modify_all and not _queue_actor_owns(actor, row):
+                    continue
+                if not row["clears_plate"]:
+                    if actor and actor.get("auth_enabled") and not actor.get("can_clear_plate"):
+                        return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
+        updated = skipped = mismatched = 0
+        for row in rows:
+            if (row["status"] or "pending") != "pending":
+                skipped += 1
+                continue
+            if not can_modify_all and not _queue_actor_owns(actor, row):
+                skipped += 1
+                continue
+            if row["manual_start"] and "manual_start" in update and update["manual_start"] is False:
+                may_start = bool(can_modify_all) or not actor or not actor.get("auth_enabled") or (
+                    not _queue_review_required(actor)
+                    and (row["created_by_id"] is None or row["created_by_id"] == _queue_actor_user(actor)))
+                if not may_start:
+                    skipped += 1
+                    continue
+            rebinds = "printer_id" in update and update["printer_id"] != row["printer_id"]
+            if rebinds and update.get("printer_id") is not None:
+                if _queue_gcode_mismatch(_queue_item_sliced_for(con, row), bulk_model or ""):
+                    mismatched += 1
+                    continue
+            data = dict(row)
+            if rebinds:
+                data["target_model"] = None
+                data["target_location"] = None
+                data["ams_mapping"] = None
+                data["skip_filament_check"] = 0
+            if "printer_id" in update:
+                data["printer_id"] = update["printer_id"]
+            for key in ("require_previous_success", "auto_off_after", "manual_start", "bed_levelling", "flow_cali",
+                        "vibration_cali", "layer_inspect", "timelapse", "use_ams", "nozzle_offset_cali",
+                        "confirm_outcome", "clears_plate", "preheat_override", "gcode_injection"):
+                if key in update:
+                    value = update[key]
+                    data[key] = (1 if value else 0) if isinstance(value, bool) else value
+            if "scheduled_time" in update:
+                data["scheduled_time"] = update["scheduled_time"]
+            if "preheat_chamber_target_override" in update:
+                data["preheat_chamber_target_override"] = update["preheat_chamber_target_override"]
+            if "label" in update:
+                data["label"] = update["label"]
+            con.execute(
+                "UPDATE print_queue SET printer_id = ?, target_model = ?, target_location = ?, position = ?, "
+                "scheduled_time = ?, manual_start = ?, require_previous_success = ?, auto_off_after = ?, ams_mapping = ?, "
+                "filament_overrides = ?, plate_id = ?, skip_filament_check = ?, bed_levelling = ?, flow_cali = ?, "
+                "vibration_cali = ?, layer_inspect = ?, timelapse = ?, use_ams = ?, nozzle_offset_cali = ?, "
+                "confirm_outcome = ?, clears_plate = ?, preheat_override = ?, preheat_chamber_target_override = ?, "
+                "label = ?, gcode_injection = ? WHERE id = ?",
+                (data["printer_id"], data["target_model"], data["target_location"], data["position"],
+                 data["scheduled_time"], data["manual_start"], data["require_previous_success"], data["auto_off_after"],
+                 data["ams_mapping"], data["filament_overrides"], data["plate_id"], data["skip_filament_check"],
+                 data["bed_levelling"], data["flow_cali"], data["vibration_cali"], data["layer_inspect"],
+                 data["timelapse"], data["use_ams"], data["nozzle_offset_cali"], data["confirm_outcome"],
+                 data["clears_plate"], data["preheat_override"], data["preheat_chamber_target_override"],
+                 data["label"], data["gcode_injection"], row["id"]))
+            updated += 1
+        con.commit()
+    finally:
+        con.close()
+    msg = f"Updated {updated} items"
+    if skipped:
+        msg += f", skipped {skipped} non-pending/not-owned"
+    if mismatched and bulk_model is not None:
+        msg += f", skipped {mismatched} sliced for a model {bulk_model} can't run"
+    return 200, {"updated_count": updated, "skipped_count": skipped + mismatched, "message": msg}
+
+
 def queue_delete(item_id: int, actor: dict, can_modify_all: bool) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -13211,6 +13389,16 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "Not Found")
             return True
         if method == "PATCH":
+            if segs == ["bulk"]:
+                access = ownership("queue:update_all", "queue:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*queue_bulk_update(payload, build_actor(caller), read_all))
+                return True
             if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
                 self._error(404, "Not Found")
                 return True
