@@ -5472,6 +5472,7 @@ void projects_actor_fill(httpd_req_t *req, const bam_auth_caller_t &caller, bam_
     actor->archives_read_all = actor->archives_read_own = true;
     actor->archives_update_all = actor->archives_update_own = true;
     actor->queue_update_all = actor->queue_update_own = true;
+    actor->queue_read_all = actor->queue_read_own = true;
     return;
   }
   bamauth::DbLock lock;
@@ -5484,6 +5485,8 @@ void projects_actor_fill(httpd_req_t *req, const bam_auth_caller_t &caller, bam_
   actor->archives_update_own = has("archives:update_own");
   actor->queue_update_all = has("queue:update_all");
   actor->queue_update_own = has("queue:update_own");
+  actor->queue_read_all = has("queue:read_all");
+  actor->queue_read_own = has("queue:read_own");
 }
 
 bool projects_cover_gate(httpd_req_t *req, esp_err_t *send_err) {
@@ -5519,6 +5522,10 @@ esp_err_t projects_read_handler(httpd_req_t *req) {
     mode = 3;
   } else if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "cover-image") {
     mode = 4;
+  } else if (segs.size() == 2 && parse_positive_id(segs[0], &id) &&
+             (segs[1] == "archives" || segs[1] == "queue" || segs[1] == "file-progress" ||
+              segs[1] == "timeline")) {
+    mode = segs[1] == "archives" ? 5 : segs[1] == "queue" ? 6 : segs[1] == "file-progress" ? 7 : 8;
   } else {
     return send_error_json(req, 404, "Not Found");
   }
@@ -5550,10 +5557,39 @@ esp_err_t projects_read_handler(httpd_req_t *req) {
     resp = bam_projects_get_json(id, &status);
   } else if (mode == 2) {
     resp = bam_projects_templates_json(&status);
-  } else {
+  } else if (mode == 3) {
     bam_projects_actor_t actor = {};
     projects_actor_fill(req, caller, &actor);
     resp = bam_projects_bom_list_json(id, &actor, &status);
+  } else if (mode == 5) {
+    std::string lv, ov;
+    int64_t limit = 100, offset = 0;
+    if (query_value(req, "limit", lv) && !parse_signed_int_str(lv, &limit)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    if (query_value(req, "offset", ov) && !parse_signed_int_str(ov, &offset)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    resp = bam_projects_archives_json(id, limit, offset, &actor, &status);
+  } else if (mode == 6) {
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    resp = bam_projects_queue_json(id, &actor, &status);
+  } else if (mode == 7) {
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    resp = bam_projects_file_progress_json(id, &actor, &status);
+  } else if (mode == 8) {
+    std::string lv;
+    int64_t limit = 50;
+    if (query_value(req, "limit", lv) && !parse_signed_int_str(lv, &limit)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    resp = bam_projects_timeline_json(id, limit, &actor, &status);
   }
   return send_api_result(req, resp, status, false);
 }

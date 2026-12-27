@@ -24,6 +24,8 @@ typedef struct {
   bool archives_update_own;
   bool queue_update_all;
   bool queue_update_own;
+  bool queue_read_all;
+  bool queue_read_own;
 } bam_projects_actor_t;
 
 esp_err_t bam_projects_init(const char *data_dir);
@@ -53,6 +55,12 @@ cJSON *bam_projects_add_queue_json(int64_t project_id, const cJSON *body, const 
 cJSON *bam_projects_upload_cover_json(int64_t project_id, const uint8_t *data, size_t len, const char *filename,
                                       int *status);
 cJSON *bam_projects_delete_cover_json(int64_t project_id, int *status);
+cJSON *bam_projects_archives_json(int64_t project_id, int64_t limit, int64_t offset,
+                                  const bam_projects_actor_t *actor, int *status);
+cJSON *bam_projects_queue_json(int64_t project_id, const bam_projects_actor_t *actor, int *status);
+cJSON *bam_projects_file_progress_json(int64_t project_id, const bam_projects_actor_t *actor, int *status);
+cJSON *bam_projects_timeline_json(int64_t project_id, int64_t limit, const bam_projects_actor_t *actor,
+                                  int *status);
 
 #ifdef __cplusplus
 }

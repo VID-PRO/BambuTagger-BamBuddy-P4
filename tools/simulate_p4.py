@@ -11621,6 +11621,291 @@ def projects_delete_cover(project_id: int) -> tuple[int, object]:
     finally:
         con.close()
 
+
+# ---- project archives/queue lists, file progress, timeline --------------------
+
+def _project_full_actor(caller: dict | None) -> dict:
+    if not caller or not caller.get("auth_enabled"):
+        return {"auth_enabled": False, "user_id": 0, "archives_mode": "all", "queue_mode": "all"}
+    ar_mode, uid = _project_row_scope(caller, "archives:read_all", "archives:read_own")
+    q_mode, _ = _project_row_scope(caller, "queue:read_all", "queue:read_own")
+    return {"auth_enabled": True, "user_id": uid, "archives_mode": ar_mode, "queue_mode": q_mode}
+
+
+def projects_archives_list(project_id: int, limit: int, offset: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _project_row(con, project_id) is None:
+            return 404, {"detail": "Project not found"}
+        mode = (actor or {}).get("archives_mode", "all")
+        if mode == "none":
+            return 200, []
+        sql = ("SELECT * FROM print_archives WHERE project_id = ? AND deleted_at IS NULL")
+        args: list[object] = [project_id]
+        if mode == "own":
+            sql += " AND created_by_id = ?"
+            args.append(int((actor or {}).get("user_id") or 0))
+        sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+        args.extend([limit, offset])
+        rows = con.execute(sql, args).fetchall()
+        return 200, [_archive_to_json(r) for r in rows]
+    finally:
+        con.close()
+
+
+def projects_queue_list(project_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _project_row(con, project_id) is None:
+            return 404, {"detail": "Project not found"}
+        mode = (actor or {}).get("queue_mode", "all")
+        if mode == "none":
+            return 200, []
+        sql = "SELECT id FROM print_queue WHERE project_id = ?"
+        args: list[object] = [project_id]
+        if mode == "own":
+            sql += " AND created_by_id = ?"
+            args.append(int((actor or {}).get("user_id") or 0))
+        sql += " ORDER BY position, id"
+        ids = [int(r["id"]) for r in con.execute(sql, args).fetchall()]
+    finally:
+        con.close()
+    out = []
+    for qid in ids:
+        st, body = queue_get(qid)
+        if st == 200:
+            out.append(body)
+    return 200, out
+
+
+def projects_file_progress(project_id: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _project_row(con, project_id) is None:
+            return 404, {"detail": "Project not found"}
+        file_rows = con.execute(
+            "SELECT f.id, f.file_hash, f.filename FROM library_files f "
+            "JOIN library_folders fo ON fo.id = f.folder_id "
+            "WHERE fo.project_id = ? AND f.deleted_at IS NULL ORDER BY f.id",
+            (project_id,)).fetchall()
+        if not file_rows:
+            return 200, []
+        by_id = {int(r["id"]) for r in file_rows}
+        by_hash: dict[str, int] = {}
+        by_name: dict[str, int] = {}
+        for r in sorted(file_rows, key=lambda x: int(x["id"])):
+            fid = int(r["id"])
+            if r["file_hash"] and r["file_hash"] not in by_hash:
+                by_hash[str(r["file_hash"])] = fid
+            if r["filename"] not in by_name:
+                by_name[str(r["filename"])] = fid
+
+        def resolve(file_ids, hashes, filename):
+            for cid in file_ids:
+                if cid is not None and int(cid) in by_id:
+                    return int(cid)
+            for h in hashes:
+                if h and str(h) in by_hash:
+                    return by_hash[str(h)]
+            if filename and str(filename) in by_name:
+                return by_name[str(filename)]
+            return None
+
+        counts: dict[int, dict[str, int]] = {}
+
+        def add(fid, **deltas):
+            if fid is None:
+                return
+            entry = counts.setdefault(fid, {"completed_count": 0, "failed_count": 0,
+                                            "rejected_count": 0, "queued_count": 0,
+                                            "printing_count": 0})
+            for k, v in deltas.items():
+                entry[k] += v
+
+        runs = con.execute(
+            "SELECT a.library_file_id, a.content_hash, a.filename, "
+            "COALESCE(SUM(CASE WHEN e.status = 'completed' AND (e.user_verdict IS NULL OR "
+            "e.user_verdict != 'reject') THEN 1 ELSE 0 END), 0) AS completed, "
+            "COALESCE(SUM(CASE WHEN e.status IN ('failed','aborted','cancelled','stopped') THEN 1 ELSE 0 END), 0) "
+            "AS failed, "
+            "COALESCE(SUM(CASE WHEN e.status = 'completed' AND e.user_verdict = 'reject' THEN 1 ELSE 0 END), 0) "
+            "AS rejected "
+            "FROM print_log_entries e JOIN print_archives a ON a.id = e.archive_id "
+            "WHERE a.project_id = ? AND a.deleted_at IS NULL "
+            "AND (e.status = 'completed' OR e.status IN ('failed','aborted','cancelled','stopped')) "
+            "GROUP BY a.library_file_id, a.content_hash, a.filename", (project_id,)).fetchall()
+        for r in runs:
+            add(resolve([r["library_file_id"]], [r["content_hash"]], r["filename"]),
+                completed_count=int(r["completed"]), failed_count=int(r["failed"]),
+                rejected_count=int(r["rejected"]))
+        qmode = (actor or {}).get("queue_mode", "all")
+        if qmode != "none":
+            placeholders = ",".join("?" for _ in file_rows)
+            sql = (
+                "SELECT q.library_file_id AS item_file_id, lf.file_hash AS item_hash, "
+                "lf.filename AS item_filename, a.library_file_id AS archive_file_id, "
+                "a.content_hash AS archive_hash, a.filename AS archive_filename, "
+                "COALESCE(SUM(CASE WHEN q.status = 'pending' THEN 1 ELSE 0 END), 0) AS queued, "
+                "COALESCE(SUM(CASE WHEN q.status = 'printing' THEN 1 ELSE 0 END), 0) AS printing "
+                "FROM print_queue q "
+                "LEFT JOIN library_files lf ON lf.id = q.library_file_id "
+                "LEFT JOIN print_archives a ON a.id = q.archive_id "
+                "WHERE q.status IN ('pending', 'printing') "
+                "AND (q.project_id = ? OR q.library_file_id IN (" + placeholders + "))")
+            args: list[object] = [project_id, *by_id]
+            if qmode == "own":
+                sql += " AND q.created_by_id = ?"
+                args.append(int((actor or {}).get("user_id") or 0))
+            sql += (" GROUP BY q.library_file_id, lf.file_hash, lf.filename, a.library_file_id, "
+                    "a.content_hash, a.filename")
+            for r in con.execute(sql, args).fetchall():
+                add(resolve([r["item_file_id"], r["archive_file_id"]],
+                            [r["item_hash"], r["archive_hash"]],
+                            r["item_filename"] or r["archive_filename"]),
+                    queued_count=int(r["queued"]), printing_count=int(r["printing"]))
+        out = []
+        for fid in sorted(counts):
+            entry = counts[fid]
+            if any(entry.values()):
+                out.append({"file_id": fid, **entry})
+        return 200, out
+    finally:
+        con.close()
+
+
+def _project_queue_item_name(con: sqlite3.Connection, item: sqlite3.Row) -> str | None:
+    if item["archive_id"]:
+        a = con.execute("SELECT print_name, filename, deleted_at FROM print_archives WHERE id = ?",
+                        (item["archive_id"],)).fetchone()
+        if a is not None and a["deleted_at"] is None:
+            name = a["print_name"] or a["filename"]
+            if name:
+                return str(name)
+    if item["library_file_id"]:
+        lf = con.execute("SELECT filename, file_metadata FROM library_files WHERE id = ?",
+                         (item["library_file_id"],)).fetchone()
+        if lf is not None:
+            meta = None
+            if lf["file_metadata"]:
+                try:
+                    meta = json.loads(str(lf["file_metadata"]))
+                except (json.JSONDecodeError, TypeError):
+                    meta = None
+            if isinstance(meta, dict) and meta.get("print_name"):
+                return str(meta["print_name"])
+            return str(lf["filename"])
+    v = con.execute(
+        "SELECT lf.filename FROM print_queue_variants v JOIN library_files lf ON lf.id = v.library_file_id "
+        "WHERE v.queue_item_id = ? ORDER BY v.position, v.id LIMIT 1", (item["id"],)).fetchone()
+    if v is not None:
+        return str(v["filename"])
+    return None
+
+
+def projects_timeline(project_id: int, limit: int, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        project = _project_row(con, project_id)
+        if project is None:
+            return 404, {"detail": "Project not found"}
+        events: list[tuple[str, dict]] = []
+        created_raw = str(project["created_at"] or "")
+        events.append((created_raw, {
+            "event_type": "project_created", "timestamp": _iso(project["created_at"]),
+            "title": "Project created",
+            "description": f"Project '{project['name']}' was created", "metadata": None}))
+        amode = (actor or {}).get("archives_mode", "all")
+        if amode != "none":
+            run_sql = (
+                "SELECT e.archive_id, e.print_name, e.status, e.completed_at, e.created_at, "
+                "e.duration_seconds, e.filament_used_grams, a.print_name AS archive_name "
+                "FROM print_log_entries e JOIN print_archives a ON a.id = e.archive_id "
+                "WHERE a.project_id = ? AND a.deleted_at IS NULL AND e.status IN ('completed', 'failed') "
+                "AND (e.user_verdict IS NULL OR e.user_verdict != 'reject')")
+            run_args: list[object] = [project_id]
+            if amode == "own":
+                run_sql += " AND a.created_by_id = ?"
+                run_args.append(int((actor or {}).get("user_id") or 0))
+            run_sql += " ORDER BY COALESCE(e.completed_at, e.created_at) DESC, e.id DESC LIMIT ?"
+            run_args.append(limit)
+            for r in con.execute(run_sql, run_args).fetchall():
+                when = r["completed_at"] or r["created_at"]
+                name = r["print_name"] or r["archive_name"]
+                if r["status"] == "completed":
+                    events.append((str(when or ""), {
+                        "event_type": "print_completed", "timestamp": _iso(when),
+                        "title": "Print completed", "description": name,
+                        "metadata": {"archive_id": int(r["archive_id"]),
+                                     "print_time_hours": round(float(r["duration_seconds"] or 0) / 3600, 2),
+                                     "filament_grams": round(float(r["filament_used_grams"] or 0), 1)}}))
+                else:
+                    events.append((str(when or ""), {
+                        "event_type": "print_failed", "timestamp": _iso(when),
+                        "title": "Print failed", "description": name,
+                        "metadata": {"archive_id": int(r["archive_id"])}}))
+            legacy_sql = (
+                "SELECT a.id, a.print_name, a.status, a.completed_at, a.created_at, a.print_time_seconds, "
+                "a.filament_used_grams FROM print_archives a "
+                "WHERE a.project_id = ? AND a.deleted_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM print_log_entries e WHERE e.archive_id = a.id)")
+            legacy_args: list[object] = [project_id]
+            if amode == "own":
+                legacy_sql += " AND a.created_by_id = ?"
+                legacy_args.append(int((actor or {}).get("user_id") or 0))
+            legacy_sql += " ORDER BY a.created_at DESC LIMIT ?"
+            legacy_args.append(limit)
+            for r in con.execute(legacy_sql, legacy_args).fetchall():
+                when = r["completed_at"] or r["created_at"]
+                if r["status"] == "completed":
+                    events.append((str(when or ""), {
+                        "event_type": "print_completed", "timestamp": _iso(when),
+                        "title": "Print completed", "description": r["print_name"],
+                        "metadata": {"archive_id": int(r["id"]),
+                                     "print_time_hours": round(float(r["print_time_seconds"] or 0) / 3600, 2),
+                                     "filament_grams": round(float(r["filament_used_grams"] or 0), 1)}}))
+                elif r["status"] == "failed":
+                    events.append((str(when or ""), {
+                        "event_type": "print_failed", "timestamp": _iso(when),
+                        "title": "Print failed", "description": r["print_name"],
+                        "metadata": {"archive_id": int(r["id"])}}))
+        qmode = (actor or {}).get("queue_mode", "all")
+        if qmode != "none":
+            q_sql = ("SELECT id, archive_id, library_file_id, status, started_at, created_at "
+                     "FROM print_queue WHERE project_id = ?")
+            q_args: list[object] = [project_id]
+            if qmode == "own":
+                q_sql += " AND created_by_id = ?"
+                q_args.append(int((actor or {}).get("user_id") or 0))
+            q_sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+            q_args.append(limit)
+            for r in con.execute(q_sql, q_args).fetchall():
+                name = _project_queue_item_name(con, r)
+                if r["status"] == "printing":
+                    when = r["started_at"] or r["created_at"]
+                    events.append((str(when or ""), {
+                        "event_type": "print_started", "timestamp": _iso(when),
+                        "title": "Print started", "description": name,
+                        "metadata": {"queue_item_id": int(r["id"])}}))
+                elif r["status"] == "pending":
+                    when = r["created_at"]
+                    events.append((str(when or ""), {
+                        "event_type": "queued", "timestamp": _iso(when),
+                        "title": "Added to queue", "description": name,
+                        "metadata": {"queue_item_id": int(r["id"])}}))
+        events.sort(key=lambda item: item[0], reverse=True)
+        sliced = events[:limit] if limit >= 0 else events[:limit]
+        return 200, [e[1] for e in sliced]
+    finally:
+        con.close()
+
 def _lib_find_writable_folder(con: sqlite3.Connection, name: str, parent_id: int | None,
                                   actor: dict | None) -> int | None:
     if parent_id is None:
@@ -20927,6 +21212,40 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if len(segs) == 2 and numeric(segs[0]) is not None and segs[1] == "bom":
                 self._result(*projects_bom_list(int(segs[0]), res["caller"]))
+                return True
+            if len(segs) == 2 and numeric(segs[0]) is not None and segs[1] in (
+                    "archives", "queue", "file-progress", "timeline"):
+                pid = int(segs[0])
+                action = segs[1]
+
+                def int_query(key: str, default: int):
+                    if key not in params:
+                        return default
+                    raw = params[key]
+                    if not re.match(r"^-?\d{1,18}$", raw or ""):
+                        return None
+                    return int(raw)
+
+                if action == "archives":
+                    limit = int_query("limit", 100)
+                    offset = int_query("offset", 0)
+                    if limit is None or offset is None:
+                        self._error(422, "Invalid request")
+                        return True
+                    self._result(*projects_archives_list(
+                        pid, limit, offset, _project_full_actor(res["caller"])))
+                    return True
+                if action == "queue":
+                    self._result(*projects_queue_list(pid, _project_full_actor(res["caller"])))
+                    return True
+                if action == "file-progress":
+                    self._result(*projects_file_progress(pid, _project_full_actor(res["caller"])))
+                    return True
+                limit = int_query("limit", 50)
+                if limit is None:
+                    self._error(422, "Invalid request")
+                    return True
+                self._result(*projects_timeline(pid, limit, _project_full_actor(res["caller"])))
                 return True
             if len(segs) == 1 and numeric(segs[0]) is not None:
                 self._result(*projects_get(int(segs[0])))

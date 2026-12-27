@@ -224,6 +224,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: project activity** (`docs/PROJECTS.md`): project archive/queue listings
+      with owner-based scopes, file-progress run/queue resolution counters, timeline events
+      (runs, legacy archives, queue items, ordering/limit/scope); simulator +
+      `tests/test_simulator_projects_activity.py`.
 - [x] **Phase 2c: project extras** (`docs/PROJECTS.md`): templates list/from-template/
       create-template with BOM copy, BOM endpoints with archive-name visibility, add/remove
       archives + add-queue with owner-based row scoping (API keys act with owner rights),
