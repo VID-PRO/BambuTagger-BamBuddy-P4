@@ -222,7 +222,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   (attachment/inline), media-token or header gated thumbnail with ETag, ownership gates
   `archives:read|update|delete_all|own` (404 hides invisible rows, 403 own-delete mismatch);
   files under `/sdcard/bambuddy/archives/`; simulator + `tests/test_simulator_archives.py`
-  (plates/plate thumbnails/merge/search/stats/bulk upload deferred)
+  (merge/search/stats/bulk upload deferred)
 - [x] Archive tags + admin purge + delete queue guard (`GET /api/v1/archives/tags`, `PUT/DELETE
   /api/v1/archives/tags/{tag_name}`, `GET /api/v1/archives/purge/preview`, `POST
   /api/v1/archives/purge`, `GET/PUT /api/v1/archives/purge/settings`; schema stays v15 / 30
@@ -232,7 +232,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   queue items skipped, soft vs `purge_stats=true` hard delete, queue rows cascaded; delete now
   answers `409` while related queue items print and removes related queue rows on both paths;
   admin-only `archives:purge` settings persisted in `settings` (`archive_auto_purge_*`);
-  simulator + `tests/test_simulator_archives_tags_purge.py` (stats/plates/merge/search and
+  simulator + `tests/test_simulator_archives_tags_purge.py` (stats/merge/search and
   auto-purge sweeper deferred)
 - [x] G-code extraction + slicer download tokens (`GET /api/v1/archives/{id}/gcode`, `GET
   /api/v1/library/files/{id}/gcode`, `POST .../slicer-token`, `GET
@@ -331,11 +331,23 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   lower-case filename), 512 KiB cap + UTF-8 replacement, missing file/markdown messages;
   simulator + `tests/test_simulator_library_folder_lookups.py` (markdown uploads need future
   non-3MF file types)
+- [x] Archive + library plates + plate thumbnails (`GET /api/v1/archives/{id}/plates`,
+  `/archives/{id}/plate-thumbnail/{i}`, `/library/files/{id}/plates`,
+  `/library/files/{id}/plate-thumbnail/{i}`; schema stays v15 / 30 tables): plate indices from
+  numbered `Metadata/plate_<n>.gcode` else `plate_<n>.json`/`.png` fallback; name/object
+  precedence (`plater_name` -> slice_info object -> plate JSON `bbox_objects` ->
+  `model_settings` object ids / `Object <id>`); per-plate time/weight/filaments (used flags,
+  `slot_id` sort, 1-decimal rounding) and archive-only `bed_type`/`has_gcode`; early-minimal
+  shape when a readable ZIP has no plate metadata or library filename isn't `.3mf`; malformed
+  `slice_info.config` / bad filament id or `used_m` abort to full empty-plate shape; signed
+  plate-thumbnail index serving `Metadata/plate_<n>.png` via the existing media-token/header
+  ownership gate; mixed filaments, embedded presets, design overrides and build volume stay
+  empty/null; simulator + `tests/test_simulator_plates.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
-  `get_status` replies, assignment auto-configure), archive plates/plate thumbnails/merge/
-  search/stats + `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
+  `get_status` replies, assignment auto-configure), archive merge/search/stats + plate
+  mixed-filament/preset/override extras + `archive_created`/`archive_updated` WS events, queue dispatch/start/stop +
   batches/cross-model variants/history/todo (+ toasts), library variant-group queue matching,
   external folders/sweeper/non-3MF files, remaining media/print routes, printer/filament scope
   enforcement including WS event filtering

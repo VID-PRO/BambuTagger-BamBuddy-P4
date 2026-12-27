@@ -306,6 +306,13 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   (ordering, archive links/renames, deleted/unknown archives, visibility), readme selection
   priority, 512 KiB truncation, invalid UTF-8 replacement, missing disk/trashed rows,
   ownership/API-key scopes and SD-missing paths
+- `tests/test_simulator_plates.py` - archive + library multi-plate responses (gcode discovery,
+  JSON/PNG fallback, `model_settings`/`slice_info`/`plate_*.json` name/object precedence,
+  filaments sorting/rounding/used flags, thumbnails, archive-only `bed_type`/`has_gcode`),
+  early-minimal no-plate shape, non-3MF library shortcut, invalid ZIP / malformed
+  `slice_info` / bad filament id or `used_m` full-shape empty plates, malformed optional configs
+  skipped, signed plate-thumbnail indices (0/negative/missing/non-numeric), missing disk/row,
+  media-token/ownership/API-key permissions and SD-missing paths
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
@@ -319,7 +326,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*`, `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `slicer-token`, `dl`), `/api/v1/library/folders*`, `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
+| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*` (incl. `plates`, `plate-thumbnail`, `gcode`, `dl`), `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `plates`, `plate-thumbnail`, `slicer-token`, `dl`, `add-to-queue`), `/api/v1/library/folders*` (incl. `by-project`, `by-archive`, `readme`), `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
 | Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v15) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |

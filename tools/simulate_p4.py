@@ -5911,6 +5911,261 @@ def archives_update(archive_id: int, payload: object) -> tuple[int, object]:
     return archives_get(archive_id)
 
 
+def _slice_filament_used(fe: ET.Element, used_grams: float) -> bool:
+    if used_grams > 0:
+        return True
+    return any((fe.get(flag) or "").strip().lower() == "true"
+               for flag in ("directly_used", "used_for_object", "used_for_support"))
+
+
+def _signed_path_int(v: str) -> int | None:
+    if v and v.lstrip("-").isdigit() and (v[0] != "-" or len(v) > 1) and v.count("-") <= 1:
+        return int(v)
+    return None
+
+
+def _3mf_plates(content: bytes) -> dict:
+    """Core plate metadata (mirrors upstream get_archive_plates /
+    get_library_file_plates; mixed filaments, presets, design overrides and
+    build volume are not parsed). `early_minimal` marks the upstream early
+    return when a readable zip carries no plate metadata at all."""
+    result: dict = {"valid_zip": False, "has_gcode": False, "early_minimal": False, "plates": []}
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content))
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return result
+    result["valid_zip"] = True
+    gcode_files: list[str] = []
+    try:
+        names = zf.namelist()
+        gcode_files = [n for n in names if n.startswith("Metadata/plate_") and n.endswith(".gcode")]
+        result["has_gcode"] = bool(gcode_files)
+        indices: list[int] = []
+        if gcode_files:
+            for gf in gcode_files:
+                try:
+                    indices.append(int(gf[15:-6]))
+                except ValueError:
+                    pass
+        else:
+            candidates = [n for n in names if n.startswith("Metadata/plate_") and n.endswith(".json")] + \
+                         [n for n in names if n.startswith("Metadata/plate_") and n.endswith(".png")
+                          and "_small" not in n and "no_light" not in n]
+            plate_re = re.compile(r"^Metadata/plate_(\d+)\.(json|png)$")
+            seen: set[int] = set()
+            for n in candidates:
+                m = plate_re.match(n)
+                if not m:
+                    continue
+                try:
+                    idx = int(m.group(1))
+                except ValueError:
+                    continue
+                if idx in seen:
+                    continue
+                seen.add(idx)
+                indices.append(idx)
+        if not indices:
+            result["early_minimal"] = True
+            return result
+        indices = sorted(set(indices))
+
+        plate_names: dict[int, str] = {}
+        plate_object_ids: dict[int, list[str]] = {}
+        object_names: dict[str, str] = {}
+        if "Metadata/model_settings.config" in names:
+            try:
+                root = ET.fromstring(zf.read("Metadata/model_settings.config").decode("utf-8"))
+                for obj in root.findall(".//object"):
+                    oid = obj.get("id")
+                    if not oid:
+                        continue
+                    for meta in obj.findall("metadata"):
+                        if meta.get("key") == "name":
+                            nm = meta.get("value")
+                            if nm:
+                                object_names[oid] = nm
+                            break
+                for plate in root.findall(".//plate"):
+                    pid = None
+                    pname = None
+                    for meta in plate.findall("metadata"):
+                        k = meta.get("key")
+                        v = meta.get("value") or ""
+                        if k == "plater_id" and v:
+                            try:
+                                pid = int(v)
+                            except ValueError:
+                                pass
+                        elif k == "plater_name" and v:
+                            pname = v.strip()
+                    if pid is not None and pname:
+                        plate_names[pid] = pname
+                    if pid is not None:
+                        for inst in plate.findall("model_instance"):
+                            for meta in inst.findall("metadata"):
+                                if meta.get("key") == "object_id":
+                                    oid = meta.get("value")
+                                    if oid:
+                                        lst = plate_object_ids.setdefault(pid, [])
+                                        if oid not in lst:
+                                            lst.append(oid)
+            except Exception:
+                pass
+
+        plate_meta: dict[int, dict] = {}
+        if "Metadata/slice_info.config" in names:
+            # Decode/parse errors (and bad filament id/used_m conversions below)
+            # abort the whole plates payload upstream -> caught by outer except.
+            root = ET.fromstring(zf.read("Metadata/slice_info.config").decode("utf-8"))
+            for plate in root.findall(".//plate"):
+                info: dict = {"filaments": [], "prediction": None, "weight": None, "name": None,
+                              "objects": [], "bed_type": None}
+                idx = None
+                for meta in plate.findall("metadata"):
+                    k = meta.get("key")
+                    v = meta.get("value") or ""
+                    if k == "index" and v:
+                        try:
+                            idx = int(v)
+                        except ValueError:
+                            pass
+                    elif k == "prediction" and v:
+                        try:
+                            info["prediction"] = int(v)
+                        except ValueError:
+                            pass
+                    elif k == "weight" and v:
+                        try:
+                            info["weight"] = float(v)
+                        except ValueError:
+                            pass
+                    elif k == "curr_bed_type" and v:
+                        info["bed_type"] = v.strip()
+                for fe in plate.findall("filament"):
+                    fid = fe.get("id")
+                    ftype = fe.get("type", "")
+                    color = fe.get("color", "")
+                    try:
+                        used_g = float(fe.get("used_g", "0"))
+                    except (ValueError, TypeError):
+                        used_g = 0.0
+                    if _slice_filament_used(fe, used_g) and fid:
+                        slot = int(fid)
+                        used_m_raw = fe.get("used_m", "0")
+                        used_m = float(used_m_raw) if used_m_raw else 0
+                        info["filaments"].append({
+                            "slot_id": slot, "type": ftype, "color": color,
+                            "tray_info_idx": fe.get("tray_info_idx", "") or "",
+                            "used_grams": round(used_g, 1), "used_meters": float(used_m)})
+                info["filaments"].sort(key=lambda x: x["slot_id"])
+                for oe in plate.findall("object"):
+                    oname = oe.get("name")
+                    if oname and oname not in info["objects"]:
+                        info["objects"].append(oname)
+                if idx is not None:
+                    if plate_names.get(idx):
+                        info["name"] = plate_names[idx]
+                    elif info["objects"]:
+                        info["name"] = info["objects"][0]
+                    plate_meta[idx] = info
+
+        plate_json_objects: dict[int, list[str]] = {}
+        for n in names:
+            m = re.match(r"^Metadata/plate_(\d+)\.json$", n)
+            if not m:
+                continue
+            try:
+                payload = json.loads(zf.read(n).decode("utf-8"))
+                found: list[str] = []
+                for obj in payload.get("bbox_objects", []):
+                    oname = obj.get("name") if isinstance(obj, dict) else None
+                    if oname and oname not in found:
+                        found.append(oname)
+                if found:
+                    plate_json_objects[int(m.group(1))] = found
+            except Exception:
+                continue
+
+        plates = []
+        for idx in indices:
+            meta = plate_meta.get(idx, {})
+            has_thumb = f"Metadata/plate_{idx}.png" in names
+            objects = list(meta.get("objects", []))
+            if not objects:
+                objects = list(plate_json_objects.get(idx, []))
+            if not objects and plate_object_ids.get(idx):
+                objects = [object_names.get(oid, f"Object {oid}") for oid in plate_object_ids[idx]]
+            name = meta.get("name") or plate_names.get(idx) or (objects[0] if objects else None)
+            plates.append({
+                "index": idx, "name": name, "objects": objects, "object_count": len(objects),
+                "has_thumbnail": has_thumb,
+                "print_time_seconds": meta.get("prediction"),
+                "filament_used_grams": meta.get("weight"),
+                "filaments": meta.get("filaments", []),
+                "bed_type": meta.get("bed_type"),
+            })
+        result["plates"] = plates
+        return result
+    except Exception:
+        result["plates"] = []
+        return result
+    finally:
+        try:
+            zf.close()
+        except Exception:
+            pass
+
+
+def _3mf_plate_thumbnail(content: bytes, plate_index: int) -> bytes | None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            name = f"Metadata/plate_{plate_index}.png"
+            if name in zf.namelist():
+                info = zf.getinfo(name)
+                if info.file_size > 2 * 1024 * 1024:
+                    return None
+                return zf.read(info)
+    except Exception:
+        return None
+    return None
+
+
+def _plates_response(kind: str, owner_id: int, filename: str, content: bytes, archive_style: bool) -> dict:
+    parsed = _3mf_plates(content)
+    if parsed.get("early_minimal"):
+        return {"archive_id" if archive_style else "file_id": owner_id, "filename": filename,
+                "plates": [], "is_multi_plate": False, "build_volume": None}
+    prefix = f"/api/v1/archives/{owner_id}" if archive_style else f"/api/v1/library/files/{owner_id}"
+    plates = []
+    for p in parsed["plates"]:
+        item = {
+            "index": p["index"], "name": p["name"], "objects": p["objects"],
+            "object_count": p["object_count"], "has_thumbnail": p["has_thumbnail"],
+            "thumbnail_url": f"{prefix}/plate-thumbnail/{p['index']}" if p["has_thumbnail"] else None,
+            "print_time_seconds": p["print_time_seconds"],
+            "filament_used_grams": p["filament_used_grams"],
+            "filaments": p["filaments"], "mixed_filaments": [],
+        }
+        if archive_style:
+            item["bed_type"] = p["bed_type"]
+        plates.append(item)
+    out = {
+        "archive_id" if archive_style else "file_id": owner_id,
+        "filename": filename,
+        "plates": plates,
+        "is_multi_plate": len(plates) > 1,
+        "has_mixed_filaments": False,
+    }
+    if archive_style:
+        out["has_gcode"] = parsed["has_gcode"]
+    out.update({
+        "embedded_printer": None, "embedded_process": None, "design_overrides": [],
+        "design_filament_setting_overrides": [], "build_volume": None,
+    })
+    return out
+
+
 def create_slicer_download_token(resource_type: str, resource_id: int) -> str:
     """Short-lived (5 min) resource-bound download token (upstream
     create_slicer_download_token; auth_ephemeral_tokens nonce=<type>:<id>)."""
@@ -10924,6 +11179,77 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 send_binary(data, "text/plain; charset=utf-8", {"Cache-Control": "no-store"})
                 return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "plates":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                body = visible_archive(archive_id, caller, read_all)
+                if body is None:
+                    return True
+                status, res = archives_read_file(archive_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "Archive file not found")
+                    return True
+                self._result(200, _plates_response("archive", archive_id, body.get("filename") or "",
+                                                    res["bytes"], True))
+                return True
+            if len(segs) == 3 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "plate-thumbnail" \
+                    and _signed_path_int(segs[2]) is not None:
+                archive_id, plate_index = int(segs[0]), _signed_path_int(segs[2])
+                con = db_connect()
+                try:
+                    auth_on = _is_auth_enabled(con)
+                finally:
+                    con.close()
+                if not auth_on:
+                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                else:
+                    token = params.get("token", "")
+                    if token:
+                        username = verify_media_token(token)
+                        if not username:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        con = db_connect()
+                        try:
+                            user = _load_user(con, "username", username)
+                        finally:
+                            con.close()
+                        if user is None or not user["is_active"]:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        if _has_permission(user, "archives:read_all"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                        elif _has_permission(user, "archives:read_own"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                        else:
+                            self._error(403, "Missing permission: archives:read_own or archives:read_all")
+                            return True
+                    else:
+                        access = ownership("archives:read_all", "archives:read_own")
+                        if access is None:
+                            return True
+                        caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                status, res = archives_read_file(archive_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "Archive file not found")
+                    return True
+                thumb = _3mf_plate_thumbnail(res["bytes"], plate_index)
+                if thumb is None:
+                    self._error(404, f"Thumbnail for plate {plate_index} not found")
+                    return True
+                send_binary(thumb, "image/png", {})
+                return True
             if not segs:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:
@@ -11968,11 +12294,15 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             file_id = None
             kind = None
+            plate_index = None
             if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
                 file_id, kind = int(segs[0]), "get"
             elif len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] in ("download", "thumbnail",
-                                                                                         "gcode"):
+                                                                                         "gcode", "plates"):
                 file_id, kind = int(segs[0]), segs[1]
+            elif (len(segs) == 3 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "plate-thumbnail"
+                  and _signed_path_int(segs[2]) is not None):
+                file_id, kind, plate_index = int(segs[0]), "plate-thumbnail", _signed_path_int(segs[2])
             elif len(segs) == 4 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "dl":
                 file_id, kind = int(segs[0]), "dl"
             if file_id is None:
@@ -12003,7 +12333,7 @@ class Handler(BaseHTTPRequestHandler):
                     "Cache-Control": "no-store",
                 })
                 return True
-            if kind == "thumbnail":
+            if kind in ("thumbnail", "plate-thumbnail"):
                 con = db_connect()
                 try:
                     auth_on = _is_auth_enabled(con)
@@ -12055,6 +12385,35 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if kind == "get":
                 self._result(200, body)
+                return True
+            if kind == "plates":
+                status, res = library_file_read(file_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found on disk")
+                    return True
+                fname = body.get("filename") or ""
+                if not fname.lower().endswith(".3mf"):
+                    self._result(200, {"file_id": file_id, "filename": fname, "plates": [],
+                                       "is_multi_plate": False, "build_volume": None})
+                    return True
+                self._result(200, _plates_response("library", file_id, fname, res["bytes"], False))
+                return True
+            if kind == "plate-thumbnail":
+                status, res = library_file_read(file_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found on disk")
+                    return True
+                thumb = _3mf_plate_thumbnail(res["bytes"], plate_index)
+                if thumb is None:
+                    self._error(404, f"Thumbnail for plate {plate_index} not found")
+                    return True
+                send_binary(thumb, "image/png", {})
                 return True
             if kind == "gcode":
                 status, res = library_file_read(file_id, False)

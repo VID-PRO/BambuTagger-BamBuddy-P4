@@ -179,6 +179,19 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       README/readme, description, then lower-case filename, caps at 512 KiB and replaces
       invalid UTF-8; simulator + `tests/test_simulator_library_folder_lookups.py`; markdown
       uploads wait for non-3MF file types.
+- [x] **Phase 2c: archive + library plates and plate thumbnails**
+      (`GET /api/v1/archives/{id}/plates`, `/archives/{id}/plate-thumbnail/{i}`,
+      `/library/files/{id}/plates`, `/library/files/{id}/plate-thumbnail/{i}`,
+      `docs/ARCHIVES.md` + `docs/LIBRARY.md`): plate indices from numbered
+      `Metadata/plate_<n>.gcode` members else `plate_<n>.json`/`.png` fallback; names/objects
+      from `model_settings.config` (`plater_name`, `object_id` -> object name / `Object <id>`),
+      `slice_info.config` objects, `plate_<n>.json` `bbox_objects`, `"Object <id>"`; per-plate
+      predictions/weights/filaments (used flags, sorted, rounded), archive `bed_type`; early
+      minimal shape for no plate metadata / non-3MF library files; XML/UTF-8/filament
+      conversion errors abort to full empty-plate shape; signed plate-thumbnail index serving
+      `Metadata/plate_<n>.png` through the existing media-token/ownership gate; archive-only
+      `has_gcode`, no library `bed_type`; mixed filaments/presets/overrides/build volume kept as
+      empty/null; simulator + `tests/test_simulator_plates.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

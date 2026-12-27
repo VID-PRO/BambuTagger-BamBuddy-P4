@@ -203,6 +203,22 @@ bool parse_positive_id(const std::string &s, int64_t *out) {
   return true;
 }
 
+// Signed 64-bit integer strictly from decimal digits with an optional leading '-'.
+bool parse_signed_int_str(const std::string &s, int64_t *out) {
+  if (s.empty() || s.size() > 18) return false;
+  size_t i = 0;
+  if (s[0] == '-') {
+    if (s.size() == 1) return false;
+    i = 1;
+  }
+  for (size_t k = i; k < s.size(); k++) {
+    if (s[k] < '0' || s[k] > '9') return false;
+  }
+  const long long v = strtoll(s.c_str(), nullptr, 10);
+  *out = static_cast<int64_t>(v);
+  return true;
+}
+
 // ---- /api/health -----------------------------------------------------------
 
 esp_err_t health_get_handler(httpd_req_t *req) {
@@ -1991,6 +2007,79 @@ bool parse_plate_query(httpd_req_t *req, int64_t *plate_out, bool *has_plate) {
   return true;
 }
 
+cJSON *plates_minimal_json(const char *id_key, int64_t id, const std::string &filename) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, id_key, static_cast<double>(id));
+  cJSON_AddStringToObject(o, "filename", filename.c_str());
+  cJSON_AddItemToObject(o, "plates", cJSON_CreateArray());
+  cJSON_AddBoolToObject(o, "is_multi_plate", false);
+  cJSON_AddNullToObject(o, "build_volume");
+  return o;
+}
+
+cJSON *plates_result_to_json(const bamthreemf::PlatesResult &pr, const char *id_key, int64_t id,
+                             const std::string &filename, const std::string &thumb_prefix, bool archive_style) {
+  if (pr.early_minimal) return plates_minimal_json(id_key, id, filename);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, id_key, static_cast<double>(id));
+  cJSON_AddStringToObject(o, "filename", filename.c_str());
+  cJSON *plates = cJSON_CreateArray();
+  for (const auto &p : pr.plates) {
+    cJSON *po = cJSON_CreateObject();
+    cJSON_AddNumberToObject(po, "index", p.index);
+    if (p.has_name) cJSON_AddStringToObject(po, "name", p.name.c_str());
+    else cJSON_AddNullToObject(po, "name");
+    cJSON *objects = cJSON_CreateArray();
+    for (const auto &obj : p.objects) cJSON_AddItemToArray(objects, cJSON_CreateString(obj.c_str()));
+    cJSON_AddItemToObject(po, "objects", objects);
+    cJSON_AddNumberToObject(po, "object_count", static_cast<double>(p.objects.size()));
+    cJSON_AddBoolToObject(po, "has_thumbnail", p.has_thumbnail);
+    if (p.has_thumbnail) {
+      const std::string url = thumb_prefix + "/plate-thumbnail/" + std::to_string(p.index);
+      cJSON_AddStringToObject(po, "thumbnail_url", url.c_str());
+    } else {
+      cJSON_AddNullToObject(po, "thumbnail_url");
+    }
+    if (p.has_time) cJSON_AddNumberToObject(po, "print_time_seconds", static_cast<double>(p.print_time_seconds));
+    else cJSON_AddNullToObject(po, "print_time_seconds");
+    if (p.has_weight) cJSON_AddNumberToObject(po, "filament_used_grams", p.filament_used_grams);
+    else cJSON_AddNullToObject(po, "filament_used_grams");
+    cJSON *filaments = cJSON_CreateArray();
+    for (const auto &pf : p.filaments) {
+      cJSON *fo = cJSON_CreateObject();
+      cJSON_AddNumberToObject(fo, "slot_id", pf.slot_id);
+      cJSON_AddStringToObject(fo, "type", pf.type.c_str());
+      cJSON_AddStringToObject(fo, "color", pf.color.c_str());
+      cJSON_AddStringToObject(fo, "tray_info_idx", pf.tray_info_idx.c_str());
+      cJSON_AddNumberToObject(fo, "used_grams", pf.used_grams);
+      cJSON_AddNumberToObject(fo, "used_meters", pf.used_meters);
+      cJSON_AddItemToArray(filaments, fo);
+    }
+    cJSON_AddItemToObject(po, "filaments", filaments);
+    cJSON *mixed = cJSON_CreateArray();
+    cJSON_AddItemToObject(po, "mixed_filaments", mixed);
+    if (archive_style) {
+      if (p.has_bed_type) cJSON_AddStringToObject(po, "bed_type", p.bed_type.c_str());
+      else cJSON_AddNullToObject(po, "bed_type");
+    }
+    cJSON_AddItemToArray(plates, po);
+  }
+  cJSON_AddItemToObject(o, "plates", plates);
+  cJSON_AddBoolToObject(o, "is_multi_plate", pr.plates.size() > 1);
+  cJSON_AddBoolToObject(o, "has_mixed_filaments", false);
+  if (archive_style) cJSON_AddBoolToObject(o, "has_gcode", pr.has_gcode);
+  cJSON_AddNullToObject(o, "embedded_printer");
+  cJSON_AddNullToObject(o, "embedded_process");
+  cJSON *empty_over = cJSON_CreateArray();
+  cJSON_AddItemToObject(o, "design_overrides", empty_over);
+  cJSON *empty_fil = cJSON_CreateArray();
+  cJSON_AddItemToObject(o, "design_filament_setting_overrides", empty_fil);
+  cJSON_AddNullToObject(o, "build_volume");
+  return o;
+}
+
 esp_err_t archives_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
@@ -2097,6 +2186,50 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, gcode.empty() ? nullptr : reinterpret_cast<const char *>(gcode.data()), gcode.size());
+  }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "plates") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    const cJSON *fn_j = cJSON_GetObjectItemCaseSensitive(row, "filename");
+    const std::string fname = cJSON_IsString(fn_j) && fn_j->valuestring != nullptr ? fn_j->valuestring : "";
+    cJSON_Delete(row);
+    std::string bytes, filename, content_type;
+    int st = 500;
+    if (!bam_archives_read_file(id, false, &bytes, &filename, &content_type, nullptr, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "Archive file not found");
+    }
+    const bamthreemf::PlatesResult pr =
+        bamthreemf::extract_plates(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+    cJSON *resp = plates_result_to_json(pr, "archive_id", id, fname, "/api/v1/archives/" + std::to_string(id), true);
+    return send_api_result(req, resp, 200, false);
+  }
+  if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "plate-thumbnail") {
+    int64_t plate_index = 0;
+    if (!parse_signed_int_str(segs[2], &plate_index)) return send_error_json(req, 404, "Not Found");
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    std::string bytes, filename, content_type;
+    int st = 500;
+    if (!bam_archives_read_file(id, false, &bytes, &filename, &content_type, nullptr, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "Archive file not found");
+    }
+    std::vector<uint8_t> thumb;
+    if (!bamthreemf::extract_plate_thumbnail(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(),
+                                             plate_index, &thumb)) {
+      const std::string detail = "Thumbnail for plate " + std::to_string(plate_index) + " not found";
+      return send_error_json(req, 404, detail.c_str());
+    }
+    httpd_resp_set_type(req, "image/png");
+    return httpd_resp_send(req, thumb.empty() ? nullptr : reinterpret_cast<const char *>(thumb.data()), thumb.size());
   }
   if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
     OwnershipAccess access = {};
@@ -2611,6 +2744,10 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
   const bool thumbnail = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "thumbnail";
   const bool gcode = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "gcode";
   const bool dl = segs.size() == 4 && parse_positive_id(segs[0], &id) && segs[1] == "dl";
+  const bool plates = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "plates";
+  int64_t plate_thumb_index = 0;
+  const bool plate_thumb = segs.size() == 3 && parse_positive_id(segs[0], &id) &&
+                           segs[1] == "plate-thumbnail" && parse_signed_int_str(segs[2], &plate_thumb_index);
   if (dl) {
     if (!bam_auth_verify_slicer_token(segs[2].c_str(), "library", id, false)) {
       return send_error_json(req, 403, "Invalid or expired download token");
@@ -2641,10 +2778,12 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
-  if (!single && !download && !thumbnail && !gcode) return send_error_json(req, 404, "Not Found");
+  if (!single && !download && !thumbnail && !gcode && !plates && !plate_thumb) {
+    return send_error_json(req, 404, "Not Found");
+  }
   OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
-  if (thumbnail) {
+  if (thumbnail || plate_thumb) {
     if (!library_thumbnail_access(req, &access, &send_err)) return send_err;
   } else {
     if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
@@ -2702,6 +2841,39 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
       return httpd_resp_send(req, bytes.data(), bytes.size());
     }
     return send_error_json(req, 400, "Unsupported file type");
+  }
+  if (plates || plate_thumb) {
+    cJSON *prow = library_get_visible(req, id, access, &send_err);
+    if (prow == nullptr) return send_err;
+    const cJSON *fn_j = cJSON_GetObjectItemCaseSensitive(prow, "filename");
+    const std::string fname = cJSON_IsString(fn_j) && fn_j->valuestring != nullptr ? fn_j->valuestring : "";
+    cJSON_Delete(prow);
+    std::string bytes, filename, content_type;
+    int st = 500;
+    if (!bam_library_file_read(id, false, &bytes, &filename, &content_type, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Library storage not ready");
+      return send_error_json(req, 404, "File not found on disk");
+    }
+    if (plate_thumb) {
+      std::vector<uint8_t> thumb;
+      if (!bamthreemf::extract_plate_thumbnail(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(),
+                                               plate_thumb_index, &thumb)) {
+        const std::string detail = "Thumbnail for plate " + std::to_string(plate_thumb_index) + " not found";
+        return send_error_json(req, 404, detail.c_str());
+      }
+      httpd_resp_set_type(req, "image/png");
+      return httpd_resp_send(req, thumb.empty() ? nullptr : reinterpret_cast<const char *>(thumb.data()), thumb.size());
+    }
+    const std::string lower_name = archive_lower(fname);
+    if (lower_name.size() < 4 || lower_name.compare(lower_name.size() - 4, 4, ".3mf") != 0) {
+      cJSON *resp = plates_minimal_json("file_id", id, fname);
+      return send_api_result(req, resp, 200, false);
+    }
+    const bamthreemf::PlatesResult pr =
+        bamthreemf::extract_plates(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+    cJSON *resp =
+        plates_result_to_json(pr, "file_id", id, fname, "/api/v1/library/files/" + std::to_string(id), false);
+    return send_api_result(req, resp, 200, false);
   }
   cJSON *row = library_get_visible(req, id, access, &send_err);
   if (row == nullptr) return send_err;

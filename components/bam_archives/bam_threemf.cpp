@@ -1,10 +1,12 @@
 #include "bam_threemf.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 
 #include "cJSON.h"
@@ -521,5 +523,516 @@ std::vector<std::string> used_filament_types(const uint8_t *data, size_t len, in
   for (const auto &t : types) out.push_back(t);
   return out;
 }
+
+
+namespace {
+
+std::string trim_ws(const std::string &s) {
+  size_t b = 0, e = s.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) b++;
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) e--;
+  return s.substr(b, e - b);
+}
+
+bool starts_with_str(const std::string &s, const char *prefix) {
+  const size_t n = strlen(prefix);
+  return s.size() >= n && s.compare(0, n, prefix) == 0;
+}
+
+bool ends_with_str(const std::string &s, const char *suffix) {
+  const size_t n = strlen(suffix);
+  return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool all_digits(const std::string &s) {
+  if (s.empty() || s.size() > 9) return false;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+  }
+  return true;
+}
+
+int digits_to_int(const std::string &s) {
+  int v = 0;
+  for (char c : s) v = v * 10 + (c - '0');
+  return v;
+}
+
+// Finds `<tag` at or after `from` whose following character is whitespace, '>' or '/'.
+size_t find_xml_tag(const std::string &xml, const char *tag, size_t from, size_t end) {
+  const std::string needle(tag);
+  size_t pos = from;
+  while ((pos = xml.find(needle, pos)) != std::string::npos && pos < end) {
+    const size_t after = pos + needle.size();
+    if (after >= xml.size() || xml[after] == '>' || xml[after] == '/' || xml[after] == ' ' || xml[after] == '\t' ||
+        xml[after] == '\r' || xml[after] == '\n') {
+      return pos;
+    }
+    pos = after;
+  }
+  return std::string::npos;
+}
+
+bool plate_member_index(const std::string &name, int *out) {
+  const std::string prefix = "Metadata/plate_";
+  if (!starts_with_str(name, prefix.c_str()) || name.size() <= prefix.size() + 4) return false;
+  std::string digits;
+  if (ends_with_str(name, ".json") && name.size() > prefix.size() + 5) {
+    digits = name.substr(prefix.size(), name.size() - prefix.size() - 5);
+  } else if (ends_with_str(name, ".png") && name.size() > prefix.size() + 4) {
+    digits = name.substr(prefix.size(), name.size() - prefix.size() - 4);
+  } else {
+    return false;
+  }
+  if (!all_digits(digits)) return false;
+  *out = digits_to_int(digits);
+  return true;
+}
+
+// Python-compatible strict int()/float() helpers (used where upstream lets a
+// ValueError abort the whole plates payload).
+bool parse_py_int(const std::string &raw, int64_t *out) {
+  const std::string s = trim_ws(raw);
+  if (s.empty() || s.size() > 30) return false;
+  size_t i = 0;
+  if (s[i] == '+' || s[i] == '-') i++;
+  if (i == s.size()) return false;
+  for (size_t k = i; k < s.size(); k++) {
+    if (s[k] < '0' || s[k] > '9') return false;
+  }
+  *out = strtoll(s.c_str(), nullptr, 10);
+  return true;
+}
+
+bool parse_py_float(const std::string &raw, double *out) {
+  const std::string s = trim_ws(raw);
+  if (s.empty()) return false;
+  char *endp = nullptr;
+  const double v = strtod(s.c_str(), &endp);
+  if (endp == s.c_str() || endp != s.c_str() + s.size()) return false;
+  *out = v;
+  return true;
+}
+
+bool utf8_valid_strict(const std::string &s) {
+  size_t i = 0;
+  while (i < s.size()) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) {
+      i++;
+      continue;
+    }
+    size_t need = 0;
+    uint32_t cp = 0;
+    if (c >= 0xC2 && c <= 0xDF) {
+      need = 1;
+      cp = c & 0x1F;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      need = 2;
+      cp = c & 0x0F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      need = 3;
+      cp = c & 0x07;
+    } else {
+      return false;
+    }
+    if (i + need >= s.size()) return false;
+    for (size_t k = 1; k <= need; k++) {
+      const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+      if ((cc & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    if ((need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) || (need == 3 && cp < 0x10000)) return false;
+    if (cp >= 0xD800 && cp <= 0xDFFF) return false;
+    if (cp > 0x10FFFF) return false;
+    i += need + 1;
+  }
+  return true;
+}
+
+// Light well-formedness check mirroring ElementTree rejecting malformed XML
+// (upstream lets the parse error abort the whole plates payload).
+bool xml_well_formed(const std::string &xml) {
+  if (!utf8_valid_strict(xml)) return false;
+  std::vector<std::string> stack;
+  bool root_seen = false, root_closed = false;
+  size_t i = 0;
+  while (i < xml.size()) {
+    if (xml[i] != '<') {
+      const size_t lt = xml.find('<', i);
+      const size_t end = lt == std::string::npos ? xml.size() : lt;
+      if (stack.empty()) {
+        for (size_t k = i; k < end; k++) {
+          if (!std::isspace(static_cast<unsigned char>(xml[k]))) return false;
+        }
+      }
+      i = end;
+      continue;
+    }
+    if (xml.compare(i, 4, "<!--") == 0) {
+      const size_t e = xml.find("-->", i + 4);
+      if (e == std::string::npos) return false;
+      i = e + 3;
+      continue;
+    }
+    if (xml.compare(i, 9, "<![CDATA[") == 0) {
+      if (stack.empty()) return false;
+      const size_t e = xml.find("]]>", i + 9);
+      if (e == std::string::npos) return false;
+      i = e + 3;
+      continue;
+    }
+    if (xml.compare(i, 2, "<?") == 0) {
+      const size_t e = xml.find("?>", i + 2);
+      if (e == std::string::npos) return false;
+      i = e + 2;
+      continue;
+    }
+    if (xml.compare(i, 2, "<!") == 0) {
+      const size_t e = xml.find('>', i + 2);
+      if (e == std::string::npos) return false;
+      i = e + 1;
+      continue;
+    }
+    if (xml.compare(i, 2, "</") == 0) {
+      const size_t e = xml.find('>', i + 2);
+      if (e == std::string::npos) return false;
+      const std::string name = trim_ws(xml.substr(i + 2, e - (i + 2)));
+      if (stack.empty() || stack.back() != name) return false;
+      stack.pop_back();
+      if (stack.empty()) root_closed = true;
+      i = e + 1;
+      continue;
+    }
+    size_t j = i + 1;
+    char quote = 0;
+    for (; j < xml.size(); j++) {
+      const char c = xml[j];
+      if (quote != 0) {
+        if (c == quote) quote = 0;
+      } else if (c == '"' || c == '\'') {
+        quote = c;
+      } else if (c == '>') {
+        break;
+      }
+    }
+    if (j >= xml.size() || quote != 0) return false;
+    size_t ne = i + 1;
+    while (ne < j && !std::isspace(static_cast<unsigned char>(xml[ne])) && xml[ne] != '/') ne++;
+    const std::string name = xml.substr(i + 1, ne - (i + 1));
+    if (name.empty()) return false;
+    bool self_closing = false;
+    size_t k = j;
+    while (k > ne && std::isspace(static_cast<unsigned char>(xml[k - 1]))) k--;
+    if (k > ne && xml[k - 1] == '/') self_closing = true;
+    if (stack.empty()) {
+      if (root_closed || root_seen) return false;
+      root_seen = true;
+    }
+    if (!self_closing) stack.push_back(name);
+    else if (stack.empty()) root_closed = true;
+    i = j + 1;
+  }
+  return stack.empty() && root_seen && root_closed;
+}
+
+}  // namespace
+
+PlatesResult extract_plates(const uint8_t *data, size_t len) {
+  PlatesResult result;
+  if (data == nullptr || len < 22) return result;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return result;
+  result.valid_zip = true;
+
+  // Plate index discovery: numbered plate G-code members first; only when the
+  // archive holds no `Metadata/plate_*.gcode` at all falls back to plate JSON/PNG.
+  bool any_gcode_member = false;
+  std::set<int> index_set;
+  for (const auto &e : index.entries) {
+    const std::string &name = e.first;
+    if (starts_with_str(name, "Metadata/plate_") && ends_with_str(name, ".gcode")) {
+      any_gcode_member = true;
+      if (name.size() > 15 + 6) {
+        const std::string digits = name.substr(15, name.size() - 6 - 15);
+        if (all_digits(digits)) index_set.insert(digits_to_int(digits));
+      }
+    }
+  }
+  result.has_gcode = any_gcode_member;
+  if (!any_gcode_member) {
+    for (const auto &e : index.entries) {
+      int idx = 0;
+      if (plate_member_index(e.first, &idx)) index_set.insert(idx);
+    }
+  }
+  if (index_set.empty()) {
+    result.early_minimal = true;
+    return result;
+  }
+
+  // model_settings.config: custom plate names + plate -> object id assignment.
+  std::map<int, std::string> plate_names;
+  std::map<int, std::vector<std::string>> plate_object_ids;
+  std::map<std::string, std::string> object_names_by_id;
+  if (const ZipEntry *e = index.find("Metadata/model_settings.config")) {
+    std::vector<uint8_t> bytes;
+    if (extract_entry(index, *e, kMaxEntrySize, bytes)) {
+      const std::string xml = text_of(bytes);
+      size_t pos = 0;
+      while ((pos = find_xml_tag(xml, "<object", pos, xml.size())) != std::string::npos) {
+        const size_t tag_end = xml.find('>', pos);
+        if (tag_end == std::string::npos) break;
+        const std::string id = xml_attr(xml, pos, tag_end, "id");
+        size_t close = xml.find("</object>", tag_end);
+        if (close == std::string::npos) close = xml.size();
+        if (!id.empty()) {
+          size_t m = tag_end;
+          while ((m = find_xml_tag(xml, "<metadata", m, close)) != std::string::npos) {
+            const size_t me = xml.find('>', m);
+            if (me == std::string::npos || me > close) break;
+            if (xml_attr(xml, m, me, "key") == "name") {
+              const std::string val = xml_unescape(xml_attr(xml, m, me, "value"));
+              if (!val.empty()) object_names_by_id[id] = val;
+              break;
+            }
+            m = me + 1;
+          }
+        }
+        pos = tag_end + 1;
+      }
+      pos = 0;
+      while ((pos = find_xml_tag(xml, "<plate", pos, xml.size())) != std::string::npos) {
+        const size_t tag_end = xml.find('>', pos);
+        if (tag_end == std::string::npos) break;
+        size_t plate_end = xml.find("</plate>", tag_end);
+        if (plate_end == std::string::npos) plate_end = xml.size();
+        int plater_id = -1;
+        std::string plater_name;
+        size_t m = tag_end;
+        while ((m = find_xml_tag(xml, "<metadata", m, plate_end)) != std::string::npos) {
+          const size_t me = xml.find('>', m);
+          if (me == std::string::npos || me > plate_end) break;
+          const std::string k = xml_attr(xml, m, me, "key");
+          const std::string v = xml_unescape(xml_attr(xml, m, me, "value"));
+          if (k == "plater_id") {
+            int tmp = 0;
+            if (parse_int_string(trim_ws(v), &tmp)) plater_id = tmp;
+          } else if (k == "plater_name") {
+            const std::string t = trim_ws(v);
+            if (!t.empty()) plater_name = t;
+          }
+          m = me + 1;
+        }
+        if (plater_id > 0 && !plater_name.empty()) plate_names[plater_id] = plater_name;
+        if (plater_id > 0) {
+          size_t inst = tag_end;
+          while ((inst = find_xml_tag(xml, "<model_instance", inst, plate_end)) != std::string::npos) {
+            const size_t ie = xml.find('>', inst);
+            if (ie == std::string::npos || ie > plate_end) break;
+            size_t iend = xml.find("</model_instance>", ie);
+            if (iend == std::string::npos || iend > plate_end) iend = plate_end;
+            size_t mm = ie;
+            while ((mm = find_xml_tag(xml, "<metadata", mm, iend)) != std::string::npos) {
+              const size_t mme = xml.find('>', mm);
+              if (mme == std::string::npos || mme > iend) break;
+              if (xml_attr(xml, mm, mme, "key") == "object_id") {
+                const std::string oid = xml_unescape(xml_attr(xml, mm, mme, "value"));
+                if (!oid.empty()) {
+                  auto &vec = plate_object_ids[plater_id];
+                  if (std::find(vec.begin(), vec.end(), oid) == vec.end()) vec.push_back(oid);
+                }
+              }
+              mm = mme + 1;
+            }
+            inst = ie + 1;
+          }
+        }
+        pos = tag_end + 1;
+      }
+    }
+  }
+
+  // slice_info.config: per-plate metadata/filaments/objects keyed by `index`.
+  // Upstream decodes it as UTF-8, parses it with ElementTree and lets conversion
+  // errors (bad filament id / used_m) abort the whole plates payload, so any of
+  // those failures here returns the full-shape response with plates=[].
+  std::map<int, PlateInfo> slice_meta;
+  if (const ZipEntry *e = index.find("Metadata/slice_info.config")) {
+    std::vector<uint8_t> bytes;
+    if (extract_entry(index, *e, kMaxEntrySize, bytes)) {
+      const std::string xml = text_of(bytes);
+      if (!xml_well_formed(xml)) return result;
+      bool abort_plates = false;
+      size_t pos = 0;
+      while (!abort_plates && (pos = find_xml_tag(xml, "<plate", pos, xml.size())) != std::string::npos) {
+        const size_t tag_end = xml.find('>', pos);
+        if (tag_end == std::string::npos) break;
+        size_t plate_end = xml.find("</plate>", tag_end);
+        if (plate_end == std::string::npos) plate_end = xml.size();
+        int plate_index = 0;
+        bool has_index = false;
+        PlateInfo info;
+        size_t m = tag_end;
+        while ((m = find_xml_tag(xml, "<metadata", m, plate_end)) != std::string::npos) {
+          const size_t me = xml.find('>', m);
+          if (me == std::string::npos || me > plate_end) break;
+          const std::string k = xml_attr(xml, m, me, "key");
+          const std::string v = xml_unescape(xml_attr(xml, m, me, "value"));
+          if (k == "index") {
+            int64_t tmp = 0;
+            if (parse_py_int(v, &tmp)) {
+              plate_index = static_cast<int>(tmp);
+              has_index = true;
+            }
+          } else if (k == "prediction") {
+            int64_t secs = 0;
+            if (parse_py_int(v, &secs)) {
+              info.has_time = true;
+              info.print_time_seconds = secs;
+            }
+          } else if (k == "weight") {
+            double w = 0.0;
+            if (parse_py_float(v, &w)) {
+              info.has_weight = true;
+              info.filament_used_grams = w;
+            }
+          } else if (k == "curr_bed_type") {
+            if (!v.empty()) {
+              info.has_bed_type = true;
+              info.bed_type = trim_ws(v);
+            }
+          }
+          m = me + 1;
+        }
+        if (has_index) {
+          // Filaments in this plate.
+          size_t f = tag_end;
+          while ((f = find_xml_tag(xml, "<filament", f, plate_end)) != std::string::npos) {
+            const size_t fe = xml.find('>', f);
+            if (fe == std::string::npos || fe > plate_end) break;
+            const std::string id_raw = xml_attr(xml, f, fe, "id");
+            const std::string grams_raw = xml_attr(xml, f, fe, "used_g");
+            double grams = 0.0;
+            if (!parse_py_float(grams_raw, &grams)) grams = 0.0;
+            if (slice_filament_used(xml, f, fe, grams) && !id_raw.empty()) {
+              int64_t slot = 0;
+              if (!parse_py_int(id_raw, &slot)) {
+                abort_plates = true;
+                break;
+              }
+              const std::string raw_m = xml_attr(xml, f, fe, "used_m");
+              double used_m = 0.0;
+              if (!raw_m.empty() && !parse_py_float(raw_m, &used_m)) {
+                abort_plates = true;
+                break;
+              }
+              PlateFilament pf;
+              pf.slot_id = static_cast<int>(slot);
+              pf.type = xml_unescape(xml_attr(xml, f, fe, "type"));
+              pf.color = xml_unescape(xml_attr(xml, f, fe, "color"));
+              pf.tray_info_idx = xml_attr(xml, f, fe, "tray_info_idx");
+              pf.used_grams = std::round(grams * 10.0) / 10.0;
+              pf.used_meters = used_m;
+              info.filaments.push_back(pf);
+            }
+            f = fe + 1;
+          }
+          if (abort_plates) break;
+          std::sort(info.filaments.begin(), info.filaments.end(),
+                    [](const PlateFilament &a, const PlateFilament &b) { return a.slot_id < b.slot_id; });
+          // Direct <object name="..."> children.
+          size_t ob = tag_end;
+          while ((ob = find_xml_tag(xml, "<object", ob, plate_end)) != std::string::npos) {
+            const size_t oe = xml.find('>', ob);
+            if (oe == std::string::npos || oe > plate_end) break;
+            const std::string oname = xml_unescape(xml_attr(xml, ob, oe, "name"));
+            if (!oname.empty() && std::find(info.objects.begin(), info.objects.end(), oname) == info.objects.end()) {
+              info.objects.push_back(oname);
+            }
+            ob = oe + 1;
+          }
+          info.index = plate_index;
+          slice_meta[plate_index] = info;
+        }
+        pos = tag_end + 1;
+      }
+      if (abort_plates) return result;
+    }
+  }
+
+  // Metadata/plate_<n>.json bbox_objects fallback for object names.
+  std::map<int, std::vector<std::string>> plate_json_objects;
+  for (const auto &e : index.entries) {
+    int idx = 0;
+    if (!ends_with_str(e.first, ".json") || !plate_member_index(e.first, &idx)) continue;
+    std::vector<uint8_t> bytes;
+    if (!extract_entry(index, e.second, kMaxEntrySize, bytes)) continue;
+    cJSON *root = cJSON_ParseWithLength(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    if (root == nullptr) continue;
+    if (cJSON_IsObject(root)) {
+      const cJSON *bbox = cJSON_GetObjectItemCaseSensitive(root, "bbox_objects");
+      const cJSON *it = nullptr;
+      if (cJSON_IsArray(bbox)) {
+        cJSON_ArrayForEach(it, bbox) {
+          if (!cJSON_IsObject(it)) continue;
+          const cJSON *nm = cJSON_GetObjectItemCaseSensitive(it, "name");
+          if (!cJSON_IsString(nm) || nm->valuestring == nullptr || nm->valuestring[0] == '\0') continue;
+          auto &vec = plate_json_objects[idx];
+          if (std::find(vec.begin(), vec.end(), nm->valuestring) == vec.end()) vec.push_back(nm->valuestring);
+        }
+      }
+    }
+    cJSON_Delete(root);
+  }
+
+  for (int idx : index_set) {
+    PlateInfo p;
+    p.index = idx;
+    auto mit = slice_meta.find(idx);
+    if (mit != slice_meta.end()) p = mit->second;
+    const std::string thumb_name = "Metadata/plate_" + std::to_string(idx) + ".png";
+    p.has_thumbnail = index.find(thumb_name.c_str()) != nullptr;
+    if (p.objects.empty()) {
+      auto jit = plate_json_objects.find(idx);
+      if (jit != plate_json_objects.end()) p.objects = jit->second;
+    }
+    if (p.objects.empty()) {
+      auto oit = plate_object_ids.find(idx);
+      if (oit != plate_object_ids.end()) {
+        for (const auto &oid : oit->second) {
+          auto nit = object_names_by_id.find(oid);
+          p.objects.push_back(nit != object_names_by_id.end() ? nit->second : ("Object " + oid));
+        }
+      }
+    }
+    std::string name;
+    auto nit = plate_names.find(idx);
+    if (nit != plate_names.end()) name = nit->second;
+    if (name.empty() && !p.objects.empty()) name = p.objects.front();
+    if (!name.empty()) {
+      p.has_name = true;
+      p.name = name;
+    }
+    result.plates.push_back(p);
+  }
+  return result;
+}
+
+bool extract_plate_thumbnail(const uint8_t *data, size_t len, int64_t plate_index, std::vector<uint8_t> *out) {
+  if (out != nullptr) out->clear();
+  if (data == nullptr || out == nullptr || len < 22) return false;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return false;
+  const std::string name = "Metadata/plate_" + std::to_string(plate_index) + ".png";
+  const ZipEntry *e = index.find(name.c_str());
+  if (e == nullptr) return false;
+  if (e->uncomp_size == 0) return true;
+  std::vector<uint8_t> bytes;
+  if (!extract_entry(index, *e, kMaxThumbSize, bytes)) return false;
+  out->swap(bytes);
+  return true;
+}
+
 
 }  // namespace bamthreemf

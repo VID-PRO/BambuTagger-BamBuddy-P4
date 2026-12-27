@@ -2,11 +2,13 @@
 
 Subset of upstream `models/archive.py` + `schemas/archive.py` + `api/routes/archives.py`
 (print archive core, tags), `api/routes/archive_purge.py` + `services/archive_purge.py` (admin
-purge) and `utils/threemf_tools.py` (3MF metadata). Schema **v10** adds `print_archives`
+purge), `utils/threemf_tools.py` (3MF metadata) and the archive plate list / plate thumbnail
+routes. Schema **v10** adds `print_archives`
 (30 tables total with later Phase-2c slices). Firmware: `components/bam_archives/`
 (`bam_archives.cpp`, `bam_threemf.cpp` for the ZIP/XML/JSON and G-code extraction) + routes in
 `main/http_api.cpp`; files under `/sdcard/bambuddy/archives/`. Simulator mirror +
-`tests/test_simulator_archives.py` and `tests/test_simulator_archives_tags_purge.py`.
+`tests/test_simulator_archives.py`, `tests/test_simulator_archives_tags_purge.py` and
+`tests/test_simulator_plates.py`.
 
 ## Endpoints
 
@@ -30,6 +32,8 @@ purge) and `utils/threemf_tools.py` (3MF metadata). Schema **v10** adds `print_a
 | `GET` | `/api/v1/archives/{id}/dl/{token}/{filename}` | slicer token only (no auth headers) | Verifies the token is unexpired and bound to `archive:<id>` (multi-use within TTL, `single_use=false`), else `403 Invalid or expired download token` (checked before archive lookup). Active archive missing -> `404 Archive not found`; stored file missing -> `404 File not found`. Serves the 3MF bytes with `Content-Type: application/vnd.ms-package.3dmanufacturing-3dmodel+xml`, `Content-Disposition: attachment; filename="<archive.filename>"`, `Cache-Control: no-store`; the URL `{filename}` segment is cosmetic |
 | `GET` | `/api/v1/archives/{id}/download` | `archives:read_all` / `archives:read_own` | Stored 3MF bytes, `Content-Type: application/vnd.ms-package.3dmanufacturing-3dmodel+xml`, `Content-Disposition: attachment` (or `inline` with `?inline=true`). Missing file on disk: `404 File not found` |
 | `GET` | `/api/v1/archives/{id}/thumbnail` | media token (`?token=`) or header ownership | Auth disabled: anonymous allowed. Auth enabled: `?token=` must be a media token resolved to an active local user holding `archives:read_all` (all) or `archives:read_own` (owner check); missing/invalid/API-key-minted/deactivated -> `401 Valid media token required. Obtain one from POST /api/v1/auth/media-token`; neither permission -> `403 Missing permission: archives:read_own or archives:read_all`. No `?token=`: normal header ownership gate. Response `image/png`, `Cache-Control: no-cache, must-revalidate`, `ETag: "<mtime>"`; `404 Thumbnail not found` / `404 Thumbnail file not found`; invisible rows `404 Archive not found` |
+| `GET` | `/api/v1/archives/{id}/plates` | `archives:read_all` / `archives:read_own` | Visible active archive (`404 Archive not found`), stored file on disk (`404 Archive file not found`; missing SD -> `503 Archive storage not ready`). Plate indices come from numeric `Metadata/plate_<n>.gcode` members; only when the ZIP holds no `Metadata/plate_*.gcode` at all fall back to `Metadata/plate_<n>.json` / `.png` (non-numeric names ignored). Returns `{archive_id, filename, plates, is_multi_plate, has_mixed_filaments, has_gcode, embedded_printer, embedded_process, design_overrides, design_filament_setting_overrides, build_volume}`. Each plate: `{index, name, objects, object_count, has_thumbnail, thumbnail_url, print_time_seconds, filament_used_grams, filaments: [{slot_id, type, color, tray_info_idx, used_grams, used_meters}], mixed_filaments, bed_type}`. Name precedence: `model_settings.config` `plater_name` (trimmed non-empty) -> first `slice_info.config` object -> first fallback object (`plate_<n>.json` `bbox_objects[].name`, else `model_settings.config` plate `object_id`s mapped through object `name` or `Object <id>`) -> `null`. Filaments: `used_g > 0` or a `directly_used`/`used_for_object`/`used_for_support` attribute equal to `true` (case/whitespace-insensitive), sorted by `slot_id`, `used_grams` rounded to 1 decimal, `used_m` (0 when empty/absent). A readable ZIP with no plate metadata at all returns the early-minimal shape `{archive_id, filename, plates: [], is_multi_plate: false, build_volume: null}`; unreadable ZIP returns the full shape with `plates: []`. Decode/XML-parse errors in `slice_info.config`, or non-numeric used filament `id` / non-numeric non-empty `used_m`, abort the plates payload to the full shape with `plates: []` (`has_gcode` still reflects gcode members); malformed `model_settings.config` / `plate_<n>.json` are skipped. Core fields only: `mixed_filaments` is always `[]`, `has_mixed_filaments` `false`, `embedded_printer`/`embedded_process`/`build_volume` `null`, `design_overrides`/`design_filament_setting_overrides` `[]` |
+| `GET` | `/api/v1/archives/{id}/plate-thumbnail/{plate_index}` | media token (`?token=`) or header ownership | Same media-token/ownership gate as `/thumbnail` (`401 Valid media token required...` for bad/absent-invalid token, `403 Missing permission: archives:read_own or archives:read_all`, `404 Archive not found` for invisible rows). `plate_index` is any signed integer (0/negative -> `404 Thumbnail for plate <n> not found`, non-integer path -> `404 Not Found`). Reads `Metadata/plate_<n>.png` verbatim as `image/png`; missing entry, invalid ZIP or non-PNG member -> `404 Thumbnail for plate <n> not found`; missing file on disk -> `404 Archive file not found` |
 
 Ownership gate details: `*_all` is tried first (admin, auth off, API keys whose scope flag maps
 the permission), then `*_own` with the per-row `created_by_id == caller.user_id` check. Only a
@@ -127,7 +131,7 @@ when absent from the 3MF; `created_at` is ISO with `T`.
 
 `/archives/upload-bulk`, `/merge*`, `/last-per-printer`, `/no-3mf-warning`, `/slim`, `/prints`,
 `/search*`, `/analysis/failures`, `/compare`, `/export*`, `/stats*` (depends on the print-log
-table), `/{id}/plates`, `/{id}/plate-thumbnail/{i}`, `/{id}/runs*`, `/{id}/timelapse*`,
+table), `/{id}/runs*`, `/{id}/timelapse*`,
 `/similar`, `/{id}/duplicates`, `/{id}/delete-impact`, `/{id}/file/{name}`,
 `/{id}/printer-media`, `/{id}/media*`, `/recalculate-costs`,
 `/backfill-hashes`, background auto-purge sweeper (settings persist only), per-printer scope
@@ -136,3 +140,10 @@ for `purge_stats=true` (no print-log table yet). Archive writes emit no realtime
 yet (upstream `archive_created`/`archive_updated` stay for the WS event slice).
 `created_by_username`, `project_name`, `started_at`/`completed_at` in responses, run/cost
 aggregates remain `null`/default.
+
+Plate metadata extras not yet computed: `mixed_filaments` per plate / `has_mixed_filaments`
+(always `[]`/`false`), embedded preset names (`embedded_printer`, `embedded_process`), design
+overrides (`design_overrides`, `design_filament_setting_overrides`) and `build_volume` (all
+`null`/`[]`). The readme/plate extraction shares the same tolerant ZIP reader; plate
+`slice_info.config` adds an XML well-formedness + UTF-8 check to match upstream's abort to
+`plates: []` on malformed files.

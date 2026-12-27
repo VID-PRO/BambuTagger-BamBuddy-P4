@@ -65,4 +65,43 @@ int default_multi_plate_id(const uint8_t *data, size_t len);
 // slice_info -> empty.
 std::vector<std::string> used_filament_types(const uint8_t *data, size_t len, int plate_id);
 
+// Plate metadata for GET /{archives|library/files}/{id}/plates: plate indices
+// come from `Metadata/plate_<n>.gcode` members, else from `Metadata/plate_<n>`
+// `.json`/`.png` members; per-plate names/objects follow upstream
+// (model_settings.config plater_name/object_id, slice_info objects, plate JSON
+// bbox_objects, "Object <id>" fallback). Core fields only: mixed filaments,
+// embedded presets, design overrides and build volume are not parsed.
+struct PlateFilament {
+  int slot_id = 0;
+  std::string type, color, tray_info_idx;
+  double used_grams = 0.0;
+  double used_meters = 0.0;
+};
+struct PlateInfo {
+  int index = 0;
+  bool has_name = false;
+  std::string name;
+  std::vector<std::string> objects;
+  bool has_thumbnail = false;
+  bool has_time = false;
+  int64_t print_time_seconds = 0;
+  bool has_weight = false;
+  double filament_used_grams = 0.0;
+  std::vector<PlateFilament> filaments;
+  bool has_bed_type = false;
+  std::string bed_type;
+};
+struct PlatesResult {
+  bool has_gcode = false;
+  bool valid_zip = false;
+  // True when the zip opened but holds no plate G-code/JSON/PNG metadata:
+  // upstream returns only {id, filename, plates: [], is_multi_plate,
+  // build_volume} in that case (invalid zips return the full shape).
+  bool early_minimal = false;
+  std::vector<PlateInfo> plates;
+};
+PlatesResult extract_plates(const uint8_t *data, size_t len);
+// Reads `Metadata/plate_<plate_index>.png` verbatim (2 MiB cap).
+bool extract_plate_thumbnail(const uint8_t *data, size_t len, int64_t plate_index, std::vector<uint8_t> *out);
+
 }  // namespace bamthreemf
