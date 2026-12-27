@@ -53,6 +53,11 @@ cJSON *bam_queue_bulk_update_json(const cJSON *body, const bam_queue_actor_t *ac
 // POST /api/v1/queue/duplicate (#3441): clone each visible, duplicable job at
 // the end of the queue; returns {created_ids, skipped_count}.
 cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *actor, int *status);
+// Resume after failure: acknowledge failed/aborted gate rows (and restore the
+// exact previous-success skipped rows for one printer); model variant targets
+// active printers of the normalized model and only acknowledges.
+cJSON *bam_queue_resume_printer_json(int64_t printer_id, int *status);
+cJSON *bam_queue_resume_model_json(const char *model, int *status);
 cJSON *bam_queue_delete_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
 cJSON *bam_queue_cancel_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
 cJSON *bam_queue_reorder_json(const cJSON *body, int *status);

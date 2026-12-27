@@ -2710,6 +2710,25 @@ esp_err_t queue_reorder_handler(httpd_req_t *req) {
 esp_err_t queue_post_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/queue");
   if (segs.size() == 1 && segs[0] == "reorder") return queue_reorder_handler(req);
+  if (segs.size() == 3 && segs[0] == "printer" && segs[2] == "resume") {
+    int64_t printer_id = 0;
+    if (!parse_signed_int_str(segs[1], &printer_id)) return send_error_json(req, 404, "Not Found");
+    static const char *const perms[] = {"queue:update_all"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_queue_resume_printer_json(printer_id, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() == 3 && segs[0] == "model" && segs[2] == "resume") {
+    static const char *const perms[] = {"queue:update_all"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    const std::string model = url_decode_path(segs[1]);
+    int status = 500;
+    cJSON *resp = bam_queue_resume_model_json(model.c_str(), &status);
+    return send_api_result(req, resp, status, false);
+  }
   int64_t id = 0;
   if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "cancel")) {
     return send_error_json(req, 404, "Not Found");

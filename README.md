@@ -394,6 +394,13 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   printer/ams_mapping/skip_filament_check, held-job `manual_start` reset and review forcing,
   `created_ids` + `skipped_count` over unique ids; simulator +
   `tests/test_simulator_queue_duplicate.py` (batches, variants, budgets, announcements deferred)
+- [x] Queue after-failure resume (`POST /api/v1/queue/printer/{id}/resume`,
+  `POST /api/v1/queue/model/{model}/resume`; schema stays v15 / 30 tables): `queue:update_all`
+  gate, printer existence/404, acknowledgements of `failed`/`aborted` rows with
+  `gate_acknowledged=0`, exact `Previous print failed or was aborted` skipped rows restored to
+  pending with cleared error/completed_at, URL-decoded normalized model lookup across active
+  printers (`{acknowledged, restored}` / `{acknowledged, printers}`), idempotent zero counts;
+  simulator + `tests/test_simulator_queue_resume.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

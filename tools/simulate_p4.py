@@ -10291,6 +10291,47 @@ def queue_duplicate(payload: object, actor: dict | None) -> tuple[int, object]:
     return 200, {"created_ids": created, "skipped_count": len(unique_ids) - len(created)}
 
 
+def queue_resume_printer(printer_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if con.execute("SELECT 1 FROM printers WHERE id = ?", (printer_id,)).fetchone() is None:
+            return 404, {"detail": "Printer not found"}
+        ack = con.execute(
+            "UPDATE print_queue SET gate_acknowledged = 1 WHERE printer_id = ? AND "
+            "status IN ('failed', 'aborted') AND gate_acknowledged = 0", (printer_id,)).rowcount
+        restored = con.execute(
+            "UPDATE print_queue SET status = 'pending', error_message = NULL, completed_at = NULL "
+            "WHERE printer_id = ? AND status = 'skipped' AND "
+            "error_message = 'Previous print failed or was aborted'", (printer_id,)).rowcount
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"acknowledged": int(ack), "restored": int(restored)}
+
+
+def queue_resume_model(model: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    raw = model if isinstance(model, str) else ""
+    norm = _queue_normalize_model(raw) or raw
+    con = db_connect()
+    try:
+        ids = [int(r["id"]) for r in con.execute(
+            "SELECT id FROM printers WHERE lower(model) = lower(?) AND is_active = 1 ORDER BY id",
+            (norm,)).fetchall()]
+        acknowledged = 0
+        for pid in ids:
+            acknowledged += con.execute(
+                "UPDATE print_queue SET gate_acknowledged = 1 WHERE printer_id = ? AND "
+                "status IN ('failed', 'aborted') AND gate_acknowledged = 0", (pid,)).rowcount
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"acknowledged": int(acknowledged), "printers": len(ids)}
+
+
 def queue_delete(item_id: int, actor: dict, can_modify_all: bool) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -13555,6 +13596,23 @@ class Handler(BaseHTTPRequestHandler):
                 if payload is None:
                     return True
                 self._result(*queue_reorder(payload))
+                return True
+            if len(segs) == 3 and segs[0] == "printer" and segs[2] == "resume":
+                if not re.fullmatch(r"-?\d{1,18}", segs[1]):
+                    self._error(404, "Not Found")
+                    return True
+                res = self._authorize(("queue:update_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*queue_resume_printer(int(segs[1])))
+                return True
+            if len(segs) == 3 and segs[0] == "model" and segs[2] == "resume":
+                res = self._authorize(("queue:update_all",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*queue_resume_model(unquote(segs[1])))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "cancel":
                 item_id = int(segs[0])

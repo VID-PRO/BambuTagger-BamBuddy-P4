@@ -2107,6 +2107,98 @@ cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *acto
   return o;
 }
 
+
+cJSON *bam_queue_resume_printer_json(int64_t printer_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  bool exists = false;
+  if (!printer_lookup_locked(db, printer_id, nullptr, &exists) || !exists) {
+    return status_error(404, "Printer not found", status);
+  }
+  int acknowledged = 0, restored = 0;
+  if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "UPDATE print_queue SET gate_acknowledged = 1 WHERE printer_id = ?1 AND "
+                           "status IN ('failed', 'aborted') AND gate_acknowledged = 0;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, printer_id);
+      if (sqlite3_step(st) == SQLITE_DONE) acknowledged = sqlite3_changes(db);
+      sqlite3_finalize(st);
+    }
+    if (sqlite3_prepare_v2(db,
+                           "UPDATE print_queue SET status = 'pending', error_message = NULL, completed_at = NULL "
+                           "WHERE printer_id = ?1 AND status = 'skipped' AND "
+                           "error_message = 'Previous print failed or was aborted';",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, printer_id);
+      if (sqlite3_step(st) == SQLITE_DONE) restored = sqlite3_changes(db);
+      sqlite3_finalize(st);
+    }
+    if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+      sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+      return status_error(500, "Failed to resume queue", status);
+    }
+  } else {
+    return status_error(500, "Failed to resume queue", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "acknowledged", acknowledged);
+  cJSON_AddNumberToObject(o, "restored", restored);
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_queue_resume_model_json(const char *model, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string raw = model != nullptr ? std::string(model) : std::string();
+  std::string norm = normalize_model_name(raw);
+  if (norm.empty()) norm = raw;
+  std::vector<int64_t> ids;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT id FROM printers WHERE lower(model) = lower(?1) AND is_active = 1 ORDER BY id;",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(st, 1, norm.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(st, 0));
+    sqlite3_finalize(st);
+  }
+  int acknowledged = 0;
+  if (!ids.empty()) {
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK) {
+      for (int64_t pid : ids) {
+        if (sqlite3_prepare_v2(db,
+                               "UPDATE print_queue SET gate_acknowledged = 1 WHERE printer_id = ?1 AND "
+                               "status IN ('failed', 'aborted') AND gate_acknowledged = 0;",
+                               -1, &st, nullptr) == SQLITE_OK) {
+          sqlite3_bind_int64(st, 1, pid);
+          if (sqlite3_step(st) == SQLITE_DONE) acknowledged += sqlite3_changes(db);
+          sqlite3_finalize(st);
+        }
+      }
+      if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        return status_error(500, "Failed to resume queue", status);
+      }
+    } else {
+      return status_error(500, "Failed to resume queue", status);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "acknowledged", acknowledged);
+  cJSON_AddNumberToObject(o, "printers", static_cast<double>(ids.size()));
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
 cJSON *bam_queue_delete_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);

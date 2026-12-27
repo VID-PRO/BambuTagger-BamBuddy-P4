@@ -232,6 +232,12 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       consecutive max(position)+1 placement, model-target clones dropping scheduler-picked
       printer/ams mapping/skip flag, held-job `manual_start` reset and review-related
       `manual_start` forcing; simulator + `tests/test_simulator_queue_duplicate.py`.
+- [x] **Phase 2c: queue resume after failure** (`POST /api/v1/queue/printer/{id}/resume`,
+      `POST /api/v1/queue/model/{model}/resume`, `docs/QUEUE.md`): `queue:update_all` gate,
+      printer existence 404, `gate_acknowledged` ack of failed/aborted rows, exact
+      previous-success skipped-to-pending restore (printer route only), URL-decoded normalized
+      model lookup over active printers, `{acknowledged, restored}` / `{acknowledged, printers}`
+      responses; simulator + `tests/test_simulator_queue_resume.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

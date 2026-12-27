@@ -306,6 +306,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   (ordering, archive links/renames, deleted/unknown archives, visibility), readme selection
   priority, 512 KiB truncation, invalid UTF-8 replacement, missing disk/trashed rows,
   ownership/API-key scopes and SD-missing paths
+- `tests/test_simulator_queue_resume.py` - printer/model resume gate acknowledgement and
+  exact skipped-item restoration, inactive/other-model printers untouched, URL-encoded model
+  lookup and normalization, malformed/unknown printer paths, permission/API-key gates and
+  SD-missing paths
 - `tests/test_simulator_queue_duplicate.py` - `POST /api/v1/queue/duplicate` validation
   (missing/empty/>500/non-int/extra fields), dedupe + unknown ids, duplicable statuses and
   cleanup-without-archive skip, consecutive positions at queue end, full field copy with
