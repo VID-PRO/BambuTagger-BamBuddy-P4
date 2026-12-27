@@ -40,7 +40,9 @@ import os
 import re
 import secrets
 import shutil
+import smtplib
 import socket
+import ssl
 import sqlite3
 import struct
 import threading
@@ -48,6 +50,8 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
@@ -832,6 +836,19 @@ CREATE INDEX IF NOT EXISTS ix_budget_reservations_status ON budget_reservations 
 CREATE INDEX IF NOT EXISTS ix_budget_reservations_source_id ON budget_reservations (source_id);
 INSERT INTO bam_meta (key, value) VALUES ('schema_version', '25')
   ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 25 THEN '25' ELSE value END;
+-- Phase 1e rest: email OTP login codes (upstream UserOTPCode), schema_version -> '26'
+CREATE TABLE IF NOT EXISTS user_otp_codes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  code_hash VARCHAR(255) NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  used BOOLEAN NOT NULL DEFAULT 0,
+  expires_at DATETIME NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_user_otp_codes_user_id ON user_otp_codes (user_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '26')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 26 THEN '26' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -898,6 +915,8 @@ def init_db() -> None:
     try:
         con.executescript(SETTINGS_SCHEMA)
         con.executescript(AUTH_SCHEMA)
+        _mfa_reset_cache()
+        _mfa_migrate_legacy(con)
         library_cols = {r["name"] for r in con.execute("PRAGMA table_info(library_files)")}
         if "fs_modified_at" not in library_cols:
             con.execute("ALTER TABLE library_files ADD COLUMN fs_modified_at DATETIME")
@@ -1378,7 +1397,7 @@ def auth_advanced_status() -> dict:
     try:
         return {
             "advanced_auth_enabled": _setting_bool(con, "advanced_auth_enabled", False),
-            "smtp_configured": bool((_setting_get(con, "smtp_host") or "").strip()),
+            "smtp_configured": get_smtp_settings(con) is not None,
             "local_login_enabled": _setting_bool(con, "local_login_enabled", True),
             "autologin_provider_id": None,
             "autologin_remember": False,
@@ -1556,8 +1575,10 @@ def auth_login(payload: object, client_ip: str) -> tuple[int, dict, bool]:
         con.execute("DELETE FROM auth_rate_limit_events WHERE username = ? AND event_type = ?", (ip_bucket, "login_ip"))
         con.commit()
         totp_row = _totp_row(con, user["id"])
-        if totp_row is not None and totp_row["enabled"]:
-            # TOTP 2FA: issue a single-use pre-auth token instead of a JWT.
+        totp_enabled = bool(totp_row is not None and totp_row["enabled"])
+        email_enabled = _email_2fa_enabled(con, user["id"]) and bool(user.get("email"))
+        if totp_enabled or email_enabled:
+            # TOTP / email OTP 2FA: issue a single-use pre-auth token instead of a JWT.
             con.execute("DELETE FROM auth_ephemeral_tokens WHERE token_type = 'pre_auth' AND expires_at < datetime('now')")
             pre_token = secrets.token_urlsafe(32)
             con.execute(
@@ -1566,13 +1587,20 @@ def auth_login(payload: object, client_ip: str) -> tuple[int, dict, bool]:
                 (pre_token, user["username"], _utc_from_epoch(_now() + 300)),
             )
             con.commit()
+            methods: list[str] = []
+            if totp_enabled:
+                methods.append("totp")
+            if email_enabled:
+                methods.append("email")
+            if totp_enabled:
+                methods.append("backup")
             body = {
                 "access_token": None,
                 "token_type": "bearer",
                 "user": None,
                 "requires_2fa": True,
                 "pre_auth_token": pre_token,
-                "two_fa_methods": ["totp", "backup"],
+                "two_fa_methods": methods,
             }
             return 200, body, False
         expire_minutes = _session_max_minutes(con)
@@ -3381,8 +3409,12 @@ def _totp_row(con: sqlite3.Connection, user_id: int) -> dict | None:
                 hashes = [h for h in parsed if isinstance(h, str)]
         except json.JSONDecodeError:
             hashes = []
+    try:
+        secret = mfa_decrypt(str(row["secret"]))
+    except RuntimeError:
+        secret = ""
     return {
-        "secret": row["secret"],
+        "secret": secret,
         "enabled": bool(row["is_enabled"]),
         "hashes": hashes,
         "counter": None if row["last_totp_counter"] is None else int(row["last_totp_counter"]),
@@ -3396,7 +3428,7 @@ def _store_totp(con: sqlite3.Connection, user_id: int, row: dict) -> None:
         "ON CONFLICT(user_id) DO UPDATE SET secret=excluded.secret, is_enabled=excluded.is_enabled, "
         "backup_codes_json=excluded.backup_codes_json, last_totp_counter=excluded.last_totp_counter, "
         "updated_at=CURRENT_TIMESTAMP",
-        (user_id, row["secret"], 1 if row["enabled"] else 0,
+        (user_id, mfa_encrypt(row["secret"]), 1 if row["enabled"] else 0,
          json.dumps(row["hashes"], separators=(",", ":")), row["counter"]),
     )
 
@@ -3445,7 +3477,7 @@ def auth_2fa_status(authorization: str | None) -> tuple[int, dict, bool]:
         row = _totp_row(con, user["id"])
         return 200, {
             "totp_enabled": bool(row and row["enabled"]),
-            "email_otp_enabled": False,
+            "email_otp_enabled": _email_2fa_enabled(con, user["id"]),
             "backup_codes_remaining": len(row["hashes"]) if row else 0,
         }, False
     finally:
@@ -3664,10 +3696,30 @@ def auth_2fa_verify(payload: object, challenge: str | None = None) -> tuple[int,
             return cur.rowcount == 1
 
         if method == "email":
-            _record_rate_limit(con, bucket, TWO_FA_EVENT)
-            return 401, {"detail": "No valid OTP code found. Request a new one."}, False
+            otp = con.execute(
+                "SELECT id, code_hash, attempts FROM user_otp_codes WHERE user_id = ? AND used = 0 "
+                "AND expires_at > datetime('now') ORDER BY created_at DESC, id DESC LIMIT 1",
+                (user["id"],),
+            ).fetchone()
+            if otp is None:
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 401, {"detail": "No valid OTP code found. Request a new one."}, False
+            if int(otp["attempts"]) >= EMAIL_OTP_MAX_ATTEMPTS:
+                con.execute("UPDATE user_otp_codes SET used = 1 WHERE id = ?", (otp["id"],))
+                con.commit()
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 401, {"detail": "OTP code has been invalidated after too many attempts"}, False
+            if not password_hash_verify(code, otp["code_hash"]):
+                con.execute("UPDATE user_otp_codes SET attempts = attempts + 1 WHERE id = ?", (otp["id"],))
+                con.commit()
+                _record_rate_limit(con, bucket, TWO_FA_EVENT)
+                return 401, {"detail": "Invalid OTP code"}, False
+            con.execute("UPDATE user_otp_codes SET used = 1 WHERE id = ?", (otp["id"],))
+            con.commit()
+            if not consume_token():
+                return 401, {"detail": "Invalid or expired pre-auth token"}, False
 
-        if method == "totp":
+        elif method == "totp":
             rec = _totp_row(con, user["id"])
             if rec is None or not rec["enabled"]:
                 _record_rate_limit(con, bucket, TWO_FA_EVENT)
@@ -3732,9 +3784,13 @@ def auth_2fa_admin_disable(authorization: str | None, user_id: int, payload: obj
         target = con.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
         if target is None:
             return 404, {"detail": "User not found"}, False
-        had_2fa = con.execute("SELECT 1 FROM user_totp WHERE user_id = ? AND is_enabled = 1",
-                              (user_id,)).fetchone() is not None
+        had_totp = con.execute("SELECT 1 FROM user_totp WHERE user_id = ? AND is_enabled = 1",
+                               (user_id,)).fetchone() is not None
+        had_email = _email_2fa_enabled(con, user_id)
+        had_2fa = had_totp or had_email
         con.execute("DELETE FROM user_totp WHERE user_id = ?", (user_id,))
+        con.execute("DELETE FROM user_otp_codes WHERE user_id = ?", (user_id,))
+        _set_setting(con, f"user_{user_id}_email_2fa_enabled", "false")
         con.execute(
             "UPDATE users SET password_changed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             (user_id,))
@@ -3921,6 +3977,846 @@ def auth_ws_token(authorization: str | None, x_api_key: str | None = None) -> tu
 
 def auth_media_token(authorization: str | None, x_api_key: str | None = None) -> tuple[int, dict, bool]:
     return _mint_token_response(False, authorization, x_api_key)
+
+
+# ---- Phase-1e rest: SMTP, password reset, email OTP, TOTP encryption -------
+
+_FERNET_PREFIX = "fernet:"
+_MFA_KEY_FILE_NAME = ".mfa_encryption_key"
+EMAIL_OTP_MAX_SENDS = 3
+EMAIL_OTP_SEND_WINDOW_SECONDS = 10 * 60
+EMAIL_OTP_TTL_SECONDS = 10 * 60
+EMAIL_OTP_MAX_ATTEMPTS = 5
+PWD_RESET_SEND_WINDOW_SECONDS = 15 * 60
+PWD_RESET_MAX_SENDS = 3
+PWD_RESET_MAX_IP_SENDS = 10
+PWD_RESET_TTL_SECONDS = 3600
+_SMTP_DESTINATIONS = ("smtp_host", "smtp_port", "smtp_security")
+
+
+def _mfa_reset_cache() -> None:
+    STATE.pop("mfa_fernet", None)
+    STATE.pop("mfa_fernet_loaded", None)
+    STATE.pop("mfa_key_source", None)
+
+
+def _validate_fernet_key(key: str) -> bool:
+    try:
+        decoded = base64.urlsafe_b64decode(key.encode("ascii"))
+    except (ValueError, UnicodeEncodeError):
+        return False
+    return len(decoded) == 32
+
+
+def _mfa_get_fernet():
+    """Returns (Fernet | None, source) following upstream core/encryption.py."""
+    if STATE.get("mfa_fernet_loaded"):
+        return STATE.get("mfa_fernet"), str(STATE.get("mfa_key_source", "none"))
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError:
+        STATE["mfa_fernet_loaded"] = True
+        STATE["mfa_fernet"] = None
+        STATE["mfa_key_source"] = "none"
+        return None, "none"
+
+    env_key = os.environ.get("MFA_ENCRYPTION_KEY", "").strip()
+    if env_key and _validate_fernet_key(env_key):
+        f = Fernet(env_key.encode("ascii"))
+        STATE.update(mfa_fernet=f, mfa_fernet_loaded=True, mfa_key_source="env")
+        return f, "env"
+
+    key_path = Path(SIM_DATA) / _MFA_KEY_FILE_NAME
+    source = "none"
+    f = None
+    if key_path.exists():
+        try:
+            file_key = key_path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            file_key = ""
+        if _validate_fernet_key(file_key):
+            f = Fernet(file_key.encode("ascii"))
+            source = "file"
+    else:
+        try:
+            new_key = Fernet.generate_key().decode("ascii")
+            Path(SIM_DATA).mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, new_key.encode("ascii"))
+            finally:
+                os.close(fd)
+            f = Fernet(new_key.encode("ascii"))
+            source = "generated"
+        except FileExistsError:
+            try:
+                file_key = key_path.read_text(encoding="ascii").strip()
+                if _validate_fernet_key(file_key):
+                    f = Fernet(file_key.encode("ascii"))
+                    source = "file"
+            except OSError:
+                pass
+        except OSError:
+            pass
+    STATE.update(mfa_fernet=f, mfa_fernet_loaded=True, mfa_key_source=source)
+    return f, source
+
+
+def mfa_encrypt(plaintext: str) -> str:
+    if not plaintext or plaintext.startswith(_FERNET_PREFIX):
+        return plaintext
+    f, _ = _mfa_get_fernet()
+    if f is None:
+        return plaintext
+    return _FERNET_PREFIX + f.encrypt(plaintext.encode("utf-8")).decode("ascii")
+
+
+def mfa_decrypt(value: str) -> str:
+    if not value.startswith(_FERNET_PREFIX):
+        return value
+    f, _ = _mfa_get_fernet()
+    if f is None:
+        raise RuntimeError("MFA encryption key is not configured")
+    try:
+        from cryptography.fernet import InvalidToken
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("MFA encryption unavailable") from exc
+    try:
+        return f.decrypt(value[len(_FERNET_PREFIX):].encode("ascii")).decode("utf-8")
+    except (InvalidToken, ValueError, UnicodeError) as exc:
+        raise RuntimeError("MFA secret was encrypted under a different key") from exc
+
+
+def _mfa_migrate_legacy(con: sqlite3.Connection) -> None:
+    """Re-encrypt legacy plaintext TOTP (and OIDC) secrets, like upstream."""
+    errors = 0
+    try:
+        rows = con.execute(
+            "SELECT id, secret FROM user_totp WHERE secret NOT LIKE 'fernet:%'"
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    for row in rows:
+        try:
+            encrypted = mfa_encrypt(str(row["secret"]))
+            if encrypted.startswith(_FERNET_PREFIX):
+                con.execute("UPDATE user_totp SET secret = ? WHERE id = ?", (encrypted, int(row["id"])))
+        except Exception:  # noqa: BLE001 - migration is best-effort
+            errors += 1
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "oidc_providers" in tables:
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(oidc_providers)")}
+        secret_col = "client_secret" if "client_secret" in cols else ("_client_secret_enc" if "_client_secret_enc" in cols else None)
+        if secret_col:
+            try:
+                oidc_rows = con.execute(
+                    f"SELECT id, {secret_col} AS secret FROM oidc_providers WHERE {secret_col} NOT LIKE 'fernet:%'"
+                ).fetchall()
+            except sqlite3.Error:
+                oidc_rows = []
+            for row in oidc_rows:
+                try:
+                    encrypted = mfa_encrypt(str(row["secret"] or ""))
+                    if encrypted.startswith(_FERNET_PREFIX):
+                        con.execute(f"UPDATE oidc_providers SET {secret_col} = ? WHERE id = ?",
+                                    (encrypted, int(row["id"])))
+                except Exception:  # noqa: BLE001
+                    errors += 1
+    STATE["mfa_migration_error_count"] = errors
+    try:
+        con.commit()
+    except sqlite3.Error:
+        pass
+
+
+def encryption_status() -> dict:
+    f, source = _mfa_get_fernet()
+    key_configured = f is not None
+    con = db_connect()
+    try:
+        legacy = {"oidc_providers": 0, "user_totp": 0}
+        encrypted = {"oidc_providers": 0, "user_totp": 0}
+        row = con.execute(
+            "SELECT COALESCE(SUM(CASE WHEN secret NOT LIKE 'fernet:%' THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN secret LIKE 'fernet:%' THEN 1 ELSE 0 END), 0) FROM user_totp"
+        ).fetchone()
+        legacy["user_totp"] = int(row[0] or 0)
+        encrypted["user_totp"] = int(row[1] or 0)
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "oidc_providers" in tables:
+            cols = {r["name"] for r in con.execute("PRAGMA table_info(oidc_providers)")}
+            secret_col = "client_secret" if "client_secret" in cols else ("_client_secret_enc" if "_client_secret_enc" in cols else None)
+            if secret_col:
+                orow = con.execute(
+                    f"SELECT COALESCE(SUM(CASE WHEN {secret_col} NOT LIKE 'fernet:%' THEN 1 ELSE 0 END), 0), "
+                    f"COALESCE(SUM(CASE WHEN {secret_col} LIKE 'fernet:%' THEN 1 ELSE 0 END), 0) FROM oidc_providers"
+                ).fetchone()
+                legacy["oidc_providers"] = int(orow[0] or 0)
+                encrypted["oidc_providers"] = int(orow[1] or 0)
+        decryption_broken = False
+        total_encrypted = encrypted["oidc_providers"] + encrypted["user_totp"]
+        if not key_configured and total_encrypted > 0:
+            decryption_broken = True
+        elif key_configured and total_encrypted > 0:
+            sample = None
+            if encrypted["user_totp"] > 0:
+                srow = con.execute("SELECT secret FROM user_totp WHERE secret LIKE 'fernet:%' LIMIT 1").fetchone()
+                sample = srow[0] if srow is not None else None
+            if sample is not None:
+                try:
+                    mfa_decrypt(str(sample))
+                except RuntimeError:
+                    decryption_broken = True
+    finally:
+        con.close()
+    return {
+        "key_configured": key_configured,
+        "key_source": source,
+        "legacy_plaintext_rows": legacy,
+        "encrypted_rows": encrypted,
+        "decryption_broken": decryption_broken,
+        "migration_error_count": int(STATE.get("mfa_migration_error_count", 0)),
+    }
+
+
+def _email_2fa_enabled(con: sqlite3.Connection, user_id: int) -> bool:
+    return _setting_bool(con, f"user_{user_id}_email_2fa_enabled", False)
+
+
+def _rate_count(con: sqlite3.Connection, bucket: str, event_type: str, window_seconds: int) -> int:
+    row = con.execute(
+        "SELECT count(*) FROM auth_rate_limit_events WHERE username = ? AND event_type = ? "
+        "AND occurred_at > datetime('now', ?)",
+        (bucket, event_type, f"-{int(window_seconds)} seconds"),
+    ).fetchone()
+    return int(row[0])
+
+
+def _record_event(con: sqlite3.Connection, bucket: str, event_type: str) -> None:
+    con.execute(
+        "INSERT INTO auth_rate_limit_events (username, event_type, occurred_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+        (bucket, event_type),
+    )
+
+
+def get_smtp_settings(con: sqlite3.Connection) -> dict | None:
+    keys = ("smtp_host", "smtp_port", "smtp_username", "smtp_password", "smtp_use_tls",
+            "smtp_security", "smtp_auth_enabled", "smtp_from_email", "smtp_from_name")
+    placeholders = ",".join("?" for _ in keys)
+    rows = con.execute(f"SELECT key, value FROM settings WHERE key IN ({placeholders})", keys).fetchall()
+    values = {r["key"]: str(r["value"]) for r in rows}
+    if not all(values.get(k) for k in ("smtp_host", "smtp_port", "smtp_from_email")):
+        return None
+    security = values.get("smtp_security", "").strip()
+    if security not in ("starttls", "ssl", "none"):
+        security = "starttls" if values.get("smtp_use_tls", "true").lower() == "true" else "ssl"
+    try:
+        port = int(values["smtp_port"])
+    except ValueError:
+        return None
+    return {
+        "smtp_host": values["smtp_host"].strip(),
+        "smtp_port": port,
+        "smtp_username": values.get("smtp_username") or None,
+        "smtp_password": values.get("smtp_password") or None,
+        "smtp_security": security,
+        "smtp_auth_enabled": values.get("smtp_auth_enabled", "true").lower() == "true",
+        "smtp_from_email": values["smtp_from_email"].strip(),
+        "smtp_from_name": values.get("smtp_from_name") or "BamBuddy",
+    }
+
+
+def parse_smtp_payload(payload: object) -> dict:
+    """Validate SMTPSettings (Pydantic subset); raises _ValidationError(422)."""
+    if not isinstance(payload, dict):
+        raise _ValidationError(422)
+    host = payload.get("smtp_host")
+    port = payload.get("smtp_port")
+    from_email = payload.get("smtp_from_email")
+    if not isinstance(host, str) or not isinstance(from_email, str):
+        raise _ValidationError(422)
+    if not _is_int(port):
+        raise _ValidationError(422)
+    username = payload.get("smtp_username")
+    password = payload.get("smtp_password")
+    if username is not None and not isinstance(username, str):
+        raise _ValidationError(422)
+    if password is not None and not isinstance(password, str):
+        raise _ValidationError(422)
+    security = payload.get("smtp_security", "starttls")
+    if security is None:
+        security = "starttls"
+    if not isinstance(security, str) or security not in ("starttls", "ssl", "none"):
+        raise _ValidationError(422)
+    auth_enabled = payload.get("smtp_auth_enabled", True)
+    if not isinstance(auth_enabled, bool):
+        raise _ValidationError(422)
+    from_name = payload.get("smtp_from_name", "BamBuddy")
+    if from_name is None:
+        from_name = "BamBuddy"
+    if not isinstance(from_name, str):
+        raise _ValidationError(422)
+    use_tls = payload.get("smtp_use_tls")
+    if use_tls is not None and not isinstance(use_tls, bool):
+        raise _ValidationError(422)
+    return {
+        "smtp_host": host.strip(),
+        "smtp_port": int(port),
+        "smtp_username": username.strip() if isinstance(username, str) and username.strip() else None,
+        "smtp_password": password if isinstance(password, str) and password else None,
+        "smtp_security": security,
+        "smtp_auth_enabled": auth_enabled,
+        "smtp_from_email": from_email.strip(),
+        "smtp_from_name": from_name,
+    }
+
+
+def send_email(smtp_settings: dict, to_email: str, subject: str, body_text: str,
+               body_html: str | None = None) -> None:
+    msg = EmailMessage()
+    msg["From"] = formataddr((smtp_settings.get("smtp_from_name") or "BamBuddy",
+                              smtp_settings["smtp_from_email"]))
+    msg["To"] = to_email
+    msg["Subject"] = subject
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    domain = smtp_settings["smtp_from_email"].rpartition("@")[2] or "bambuddy.local"
+    msg["Message-ID"] = make_msgid(domain=domain)
+    msg.set_content(body_text)
+    if body_html:
+        msg.add_alternative(body_html, subtype="html")
+    host = smtp_settings["smtp_host"]
+    port = int(smtp_settings["smtp_port"])
+    security = smtp_settings.get("smtp_security", "starttls")
+    timeout = 10
+    client = None
+    try:
+        if security == "ssl":
+            client = smtplib.SMTP_SSL(host, port, timeout=timeout, context=ssl.create_default_context())
+        else:
+            client = smtplib.SMTP(host, port, timeout=timeout)
+            client.ehlo_or_helo_if_needed()
+            if security == "starttls":
+                client.starttls(context=ssl.create_default_context())
+                client.ehlo()
+        if smtp_settings.get("smtp_auth_enabled") and smtp_settings.get("smtp_username"):
+            client.login(smtp_settings["smtp_username"], smtp_settings.get("smtp_password") or "")
+        client.send_message(msg)
+    finally:
+        if client is not None:
+            try:
+                client.quit()
+            except Exception:  # noqa: BLE001 - best-effort close
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def _external_login_url(con: sqlite3.Connection) -> str:
+    external_url = (_setting_get(con, "external_url") or "").strip().rstrip("/")
+    if not external_url:
+        external_url = os.environ.get("APP_URL", "http://localhost:5173").rstrip("/")
+    return external_url + "/login"
+
+
+def _password_reset_email(username: str, reset_url: str) -> tuple[str, str, str]:
+    subject = "BamBuddy - Password Reset Request"
+    text_body = (
+        "A password reset was requested for your BamBuddy account.\n\n"
+        f"Username: {username}\n\n"
+        "Click the link below to set a new password (valid for 1 hour):\n"
+        f"{reset_url}\n\n"
+        "If you did not request this reset, you can safely ignore this email.\n\n"
+        "Best regards,\nBamBuddy Team\n"
+    )
+    html_body = (
+        "<!DOCTYPE html><html><body style=\"font-family: Arial, sans-serif;\">"
+        "<h1>Password Reset Request</h1>"
+        f"<p>A password reset was requested for your BamBuddy account (<strong>{html.escape(username)}</strong>).</p>"
+        "<p>Click the button below to set a new password. This link is valid for <strong>1 hour</strong>.</p>"
+        f"<p><a href=\"{html.escape(reset_url)}\">Reset Password</a></p>"
+        "</body></html>"
+    )
+    return subject, text_body, html_body
+
+
+def _store_smtp_settings(con: sqlite3.Connection, settings: dict) -> None:
+    _set_setting(con, "smtp_host", settings["smtp_host"])
+    _set_setting(con, "smtp_port", str(settings["smtp_port"]))
+    _set_setting(con, "smtp_security", settings["smtp_security"])
+    _set_setting(con, "smtp_auth_enabled", "true" if settings["smtp_auth_enabled"] else "false")
+    _set_setting(con, "smtp_from_email", settings["smtp_from_email"])
+    _set_setting(con, "smtp_from_name", settings["smtp_from_name"])
+    if settings.get("smtp_username"):
+        _set_setting(con, "smtp_username", settings["smtp_username"])
+    if settings.get("smtp_password"):
+        _set_setting(con, "smtp_password", settings["smtp_password"])
+
+
+def auth_smtp_get() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        settings = get_smtp_settings(con)
+        if settings is None:
+            return 200, None
+        out = dict(settings)
+        out["smtp_password"] = None
+        out["smtp_use_tls"] = None
+        return 200, out
+    finally:
+        con.close()
+
+
+def auth_smtp_set(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        settings = parse_smtp_payload(payload)
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+    con = db_connect()
+    try:
+        stored = get_smtp_settings(con)
+        drop_password = False
+        password_error: str | None = None
+        if stored and stored.get("smtp_password") and not settings.get("smtp_password"):
+            moved = [f for f in _SMTP_DESTINATIONS
+                     if str(settings.get(f) if settings.get(f) is not None else "") !=
+                        str(stored.get(f) if stored.get(f) is not None else "")]
+            if moved and settings.get("smtp_auth_enabled"):
+                password_error = "Enter the SMTP password again: " + ", ".join(moved) + " changed"
+            drop_password = bool(moved)
+        if password_error:
+            return 400, {"detail": password_error}
+        _store_smtp_settings(con, settings)
+        if drop_password:
+            _set_setting(con, "smtp_password", "")
+        con.commit()
+        return 200, {"message": "SMTP settings saved successfully"}
+    finally:
+        con.close()
+
+
+def auth_smtp_test(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    recipient = payload.get("test_recipient")
+    if not isinstance(recipient, str):
+        return 422, {"detail": "Invalid request"}
+    smtp_payload = payload.get("smtp")
+    con = db_connect()
+    try:
+        stored = get_smtp_settings(con)
+        if smtp_payload is not None:
+            try:
+                settings = parse_smtp_payload(smtp_payload)
+            except _ValidationError as exc:
+                return exc.status, {"detail": exc.detail}
+            if settings.get("smtp_auth_enabled") and not settings.get("smtp_password") and stored and stored.get("smtp_password"):
+                moved = [f for f in _SMTP_DESTINATIONS
+                         if str(settings.get(f) if settings.get(f) is not None else "") !=
+                            str(stored.get(f) if stored.get(f) is not None else "")]
+                if moved:
+                    return 200, {"success": False,
+                                 "message": "Enter the SMTP password again: " + ", ".join(moved) + " changed"}
+                settings["smtp_password"] = stored["smtp_password"]
+        else:
+            settings = stored
+        if settings is None:
+            return 200, {"success": False, "message": "SMTP settings not configured. Save SMTP settings first."}
+        try:
+            send_email(settings, recipient, "BamBuddy SMTP Test",
+                       "This is a test email from BamBuddy. If you received this, your SMTP settings are working correctly!",
+                       "<p>This is a test email from <strong>BamBuddy</strong>.</p>"
+                       "<p>If you received this, your SMTP settings are working correctly!</p>")
+            return 200, {"success": True, "message": "Test email sent successfully"}
+        except Exception:  # noqa: BLE001 - upstream maps any send failure to success=false
+            return 200, {"success": False, "message": "Failed to send test email"}
+    finally:
+        con.close()
+
+
+def auth_advanced_toggle(authorization: str | None, enable: bool) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    if not user["is_admin"]:
+        return 403, {"detail": "Only admins can enable advanced authentication" if enable
+                     else "Only admins can disable advanced authentication"}, False
+    con = db_connect()
+    try:
+        if enable and get_smtp_settings(con) is None:
+            return 400, {"detail": "SMTP settings must be configured before enabling advanced authentication"}, False
+        _set_setting(con, "advanced_auth_enabled", "true" if enable else "false")
+        con.commit()
+    finally:
+        con.close()
+    return 200, {
+        "message": "Advanced authentication enabled successfully" if enable
+        else "Advanced authentication disabled successfully",
+        "advanced_auth_enabled": enable,
+    }, False
+
+
+def _get_user_by_email(con: sqlite3.Connection, email_addr: str) -> dict | None:
+    row = con.execute("SELECT username FROM users WHERE lower(email) = lower(?) LIMIT 1", (email_addr,)).fetchone()
+    if row is None:
+        return None
+    return _load_user(con, "username", row["username"])
+
+
+def _issue_password_reset(con: sqlite3.Connection, user: dict) -> str:
+    con.execute(
+        "DELETE FROM auth_ephemeral_tokens WHERE token_type = 'password_reset' AND username = ?",
+        (user["username"],),
+    )
+    token = secrets.token_urlsafe(32)
+    con.execute(
+        "INSERT INTO auth_ephemeral_tokens (token, token_type, username, expires_at, created_at) "
+        "VALUES (?, 'password_reset', ?, ?, CURRENT_TIMESTAMP)",
+        (token, user["username"], _utc_from_epoch(_now() + PWD_RESET_TTL_SECONDS)),
+    )
+    return token
+
+
+def auth_forgot_password(payload: object, client_ip: str) -> tuple[int, dict]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    email_addr = payload.get("email")
+    if not isinstance(email_addr, str) or len(email_addr) > 254:
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        if not _setting_bool(con, "local_login_enabled", True):
+            return 403, {"detail": "Local login is disabled \u2014 use SSO instead."}
+        if not _setting_bool(con, "advanced_auth_enabled", False):
+            return 400, {"detail": "Advanced authentication is not enabled"}
+        identifier = email_addr.strip().lower()
+        too_many = "Too many password reset requests. Please wait 15 minutes."
+        if _rate_count(con, identifier, "password_reset_send", PWD_RESET_SEND_WINDOW_SECONDS) >= PWD_RESET_MAX_SENDS:
+            return 429, {"detail": too_many}
+        ip_bucket = (client_ip or "unknown").lower()
+        if _rate_count(con, ip_bucket, "password_reset_ip", PWD_RESET_SEND_WINDOW_SECONDS) >= PWD_RESET_MAX_IP_SENDS:
+            return 429, {"detail": too_many}
+        _record_event(con, ip_bucket, "password_reset_ip")
+        con.commit()
+        settings = get_smtp_settings(con)
+        if settings is None:
+            return 500, {"detail": "Email service is not configured"}
+        user = _get_user_by_email(con, email_addr)
+        if user and user["is_active"] and user["auth_source"] not in ("ldap", "oidc"):
+            try:
+                _record_event(con, identifier, "password_reset_send")
+                con.commit()
+                token = _issue_password_reset(con, user)
+                con.commit()
+                login_url = _external_login_url(con)
+                reset_url = f"{login_url}#reset_token={token}"
+                subject, text_body, html_body = _password_reset_email(user["username"], reset_url)
+                try:
+                    send_email(settings, user["email"], subject, text_body, html_body)
+                except Exception:  # noqa: BLE001 - never reveal delivery details
+                    con.execute(
+                        "DELETE FROM auth_ephemeral_tokens WHERE token = ? AND token_type = 'password_reset'",
+                        (token,),
+                    )
+                    con.commit()
+            except Exception:  # noqa: BLE001
+                pass
+        return 200, {"message": "If the email address is associated with an account, a password reset email has been sent."}
+    finally:
+        con.close()
+
+
+def auth_forgot_password_confirm(payload: object) -> tuple[int, dict]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    token = payload.get("token")
+    new_password = payload.get("new_password")
+    if not isinstance(token, str) or len(token) > 128 or not isinstance(new_password, str):
+        return 422, {"detail": "Invalid request"}
+    if len(new_password) < 8 or len(new_password) > 256:
+        return 422, {"detail": "Invalid request"}
+    problem = _password_complexity_error(new_password)
+    if problem:
+        return 422, {"detail": problem}
+    con = db_connect()
+    try:
+        row = con.execute(
+            "SELECT username, expires_at, created_at FROM auth_ephemeral_tokens "
+            "WHERE token = ? AND token_type = 'password_reset' LIMIT 1",
+            (token,),
+        ).fetchone()
+        if row is None:
+            return 400, {"detail": "Invalid or expired password reset token"}
+        con.execute("DELETE FROM auth_ephemeral_tokens WHERE token = ? AND token_type = 'password_reset'", (token,))
+        con.commit()
+        username = str(row["username"] or "")
+        expires = _dt_epoch(row["expires_at"])
+        if expires is None or expires < _now() or _token_outlived_its_session(con, username, row["created_at"]):
+            return 400, {"detail": "Invalid or expired password reset token"}
+        user = _load_user(con, "username", username)
+        if not user or not user["is_active"] or user["auth_source"] in ("ldap", "oidc"):
+            return 400, {"detail": "Invalid or expired password reset token"}
+        con.execute(
+            "UPDATE users SET password_hash = ?, password_changed_at = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE username = ?",
+            (password_hash_create(new_password), _utc_from_epoch(_now()), username),
+        )
+        _drop_pending_tokens(con, username)
+        con.commit()
+    finally:
+        con.close()
+    ws_close_all(4401)
+    return 200, {"message": "Password has been reset successfully."}
+
+
+def auth_reset_password(authorization: str | None, payload: object) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    if not isinstance(payload, dict) or not _is_int(payload.get("user_id")):
+        return 422, {"detail": "Invalid request"}, False
+    if not user["is_admin"]:
+        return 403, {"detail": "Only admins can reset user passwords"}, False
+    con = db_connect()
+    try:
+        if not _setting_bool(con, "advanced_auth_enabled", False):
+            return 400, {"detail": "Advanced authentication is not enabled"}, False
+        settings = get_smtp_settings(con)
+        if settings is None:
+            return 500, {"detail": "Email service is not configured"}, False
+        target = con.execute(
+            "SELECT id, username, email, auth_source FROM users WHERE id = ?", (int(payload["user_id"]),)
+        ).fetchone()
+        if target is None:
+            return 404, {"detail": "User not found"}, False
+        if target["auth_source"] in ("ldap", "oidc"):
+            return 400, {"detail": "Cannot reset password for LDAP/OIDC users \u2014 authentication is managed by their provider"}, False
+        if not target["email"]:
+            return 400, {"detail": "User does not have an email address configured"}, False
+        target_user = _load_user(con, "username", target["username"])
+        token = _issue_password_reset(con, target_user)
+        con.commit()
+        login_url = _external_login_url(con)
+        reset_url = f"{login_url}#reset_token={token}"
+        subject, text_body, html_body = _password_reset_email(target_user["username"], reset_url)
+        try:
+            send_email(settings, target_user["email"], subject, text_body, html_body)
+        except Exception:  # noqa: BLE001
+            con.execute("DELETE FROM auth_ephemeral_tokens WHERE token = ? AND token_type = 'password_reset'", (token,))
+            con.commit()
+            return 500, {"detail": "Failed to send password reset link. Check server logs."}, False
+        return 200, {"message": f"Password reset link sent to {target_user['email']}"}, False
+    finally:
+        con.close()
+
+
+def _create_pre_auth_token(con: sqlite3.Connection, username: str, challenge_id: str | None) -> str:
+    con.execute("DELETE FROM auth_ephemeral_tokens WHERE token_type = 'pre_auth' AND expires_at < datetime('now')")
+    token = secrets.token_urlsafe(32)
+    con.execute(
+        "INSERT INTO auth_ephemeral_tokens (token, token_type, username, challenge_id, expires_at, created_at) "
+        "VALUES (?, 'pre_auth', ?, ?, ?, CURRENT_TIMESTAMP)",
+        (token, username, challenge_id or None, _utc_from_epoch(_now() + 300)),
+    )
+    con.commit()
+    return token
+
+
+def auth_2fa_email_enable(authorization: str | None) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    con = db_connect()
+    try:
+        bucket = user["username"].lower()
+        if _rate_count(con, bucket, "email_send", EMAIL_OTP_SEND_WINDOW_SECONDS) >= EMAIL_OTP_MAX_SENDS:
+            return 429, {"detail": "Too many OTP email requests. Please wait 10 minutes."}, False
+        if not user.get("email"):
+            return 400, {"detail": "You must have an email address configured to enable email OTP 2FA"}, False
+        settings = get_smtp_settings(con)
+        if settings is None:
+            return 500, {"detail": "Email service is not configured"}, False
+        con.execute(
+            "DELETE FROM auth_ephemeral_tokens WHERE token_type = 'email_otp_setup' AND username = ?",
+            (user["username"],),
+        )
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        code_hash = password_hash_create(code)
+        setup_token = secrets.token_urlsafe(32)
+        con.execute(
+            "INSERT INTO auth_ephemeral_tokens (token, token_type, username, nonce, expires_at, created_at) "
+            "VALUES (?, 'email_otp_setup', ?, ?, ?, CURRENT_TIMESTAMP)",
+            (setup_token, user["username"], code_hash, _utc_from_epoch(_now() + EMAIL_OTP_TTL_SECONDS)),
+        )
+        con.commit()
+        try:
+            send_email(
+                settings, user["email"], "Verify your Bambuddy email address for 2FA",
+                f"Your Bambuddy email 2FA setup code is: {code}\n\n"
+                "Enter this code to confirm email-based two-factor authentication.\n"
+                "The code expires in 10 minutes.",
+                "<p>To enable <strong>email-based two-factor authentication</strong> on your Bambuddy account, "
+                "enter the code below:</p>"
+                f"<h2 style='letter-spacing:4px'>{code}</h2>"
+                "<p>The code expires in <strong>10 minutes</strong>. "
+                "If you did not request this, you can safely ignore this email.</p>",
+            )
+            _record_event(con, bucket, "email_send")
+            con.commit()
+        except Exception:  # noqa: BLE001
+            con.execute("DELETE FROM auth_ephemeral_tokens WHERE token = ?", (setup_token,))
+            con.commit()
+            return 500, {"detail": "Failed to send verification email"}, False
+        return 200, {"message": "Verification code sent to your email address", "setup_token": setup_token}, False
+    finally:
+        con.close()
+
+
+def auth_2fa_email_enable_confirm(authorization: str | None, payload: object) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}, False
+    setup_token = payload.get("setup_token")
+    code_raw = payload.get("code")
+    if not isinstance(setup_token, str) or len(setup_token) > 128 or not isinstance(code_raw, str):
+        return 422, {"detail": "Invalid request"}, False
+    code = code_raw.strip()
+    if len(code) != 6 or not code.isdigit():
+        return 422, {"detail": "Invalid request"}, False
+    bucket = user["username"].lower()
+    con = db_connect()
+    try:
+        if _rate_limited(con, bucket, TWO_FA_EVENT, MAX_TWO_FA_ATTEMPTS):
+            return 429, {"detail": "Too many failed attempts. Please try again later."}, False
+        row = con.execute(
+            "SELECT token, nonce, created_at FROM auth_ephemeral_tokens WHERE token = ? "
+            "AND token_type = 'email_otp_setup' AND username = ? AND expires_at > datetime('now') LIMIT 1",
+            (setup_token, user["username"]),
+        ).fetchone()
+        if row is None or _token_outlived_its_session(con, user["username"], row["created_at"]):
+            return 400, {"detail": "Invalid or expired setup token"}, False
+        if not password_hash_verify(code, str(row["nonce"] or "")):
+            _record_rate_limit(con, bucket, TWO_FA_EVENT)
+            return 400, {"detail": "Invalid verification code"}, False
+        con.execute("DELETE FROM auth_ephemeral_tokens WHERE token = ?", (setup_token,))
+        _clear_two_fa_events(con, bucket)
+        _set_setting(con, f"user_{user['id']}_email_2fa_enabled", "true")
+        con.commit()
+        return 200, {"message": "Email OTP 2FA enabled"}, False
+    finally:
+        con.close()
+
+
+def auth_2fa_email_disable(authorization: str | None, payload: object) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    user, err = _require_jwt_user(authorization)
+    if err:
+        return _2fa_err(err)
+    if not isinstance(payload, dict) or not isinstance(payload.get("password"), str) or len(payload["password"]) > 256:
+        return 422, {"detail": "Invalid request"}, False
+    bucket = user["username"].lower()
+    con = db_connect()
+    try:
+        if _rate_limited(con, bucket, TWO_FA_EVENT, MAX_TWO_FA_ATTEMPTS):
+            return 429, {"detail": "Too many failed attempts. Please try again later."}, False
+        if user.get("password_hash") and not password_hash_verify(payload["password"], user["password_hash"]):
+            _record_rate_limit(con, bucket, TWO_FA_EVENT)
+            return 401, {"detail": "Invalid password"}, False
+        _set_setting(con, f"user_{user['id']}_email_2fa_enabled", "false")
+        con.commit()
+        return 200, {"message": "Email OTP 2FA disabled"}, False
+    finally:
+        con.close()
+
+
+def auth_2fa_email_send(payload: object, challenge: str | None = None) -> tuple[int, dict, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    if not isinstance(payload, dict) or not isinstance(payload.get("pre_auth_token"), str)             or not payload["pre_auth_token"] or len(payload["pre_auth_token"]) > 128:
+        return 422, {"detail": "Invalid request"}, False
+    pre_token = payload["pre_auth_token"]
+    challenge = challenge or ""
+    con = db_connect()
+    try:
+        row = con.execute(
+            "SELECT username, challenge_id, created_at FROM auth_ephemeral_tokens WHERE token = ? "
+            "AND token_type = 'pre_auth' AND expires_at > datetime('now') LIMIT 1",
+            (pre_token,),
+        ).fetchone()
+        if row is None or not row["username"]:
+            return 401, {"detail": "Invalid or expired pre-auth token"}, False
+        stored_challenge = row["challenge_id"]
+        if stored_challenge is not None and stored_challenge != challenge:
+            return 401, {"detail": "Invalid or expired pre-auth token"}, False
+        username = str(row["username"])
+        if _token_outlived_its_session(con, username, row["created_at"]):
+            return 401, {"detail": "Invalid or expired pre-auth token"}, False
+        bucket = username.lower()
+        if _rate_count(con, bucket, "email_send", EMAIL_OTP_SEND_WINDOW_SECONDS) >= EMAIL_OTP_MAX_SENDS:
+            return 429, {"detail": "Too many OTP email requests. Please wait 10 minutes."}, False
+        user = _load_user(con, "username", username)
+        if user is None or not user["is_active"]:
+            return 401, {"detail": "User not found or inactive"}, False
+        if not user.get("email"):
+            return 400, {"detail": "User has no email address configured"}, False
+        settings = get_smtp_settings(con)
+        if settings is None:
+            return 500, {"detail": "Email service is not configured"}, False
+        con.execute("UPDATE user_otp_codes SET used = 1 WHERE user_id = ? AND used = 0", (user["id"],))
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        con.execute(
+            "INSERT INTO user_otp_codes (user_id, code_hash, attempts, used, expires_at, created_at) "
+            "VALUES (?, ?, 0, 0, ?, CURRENT_TIMESTAMP)",
+            (user["id"], password_hash_create(code), _utc_from_epoch(_now() + EMAIL_OTP_TTL_SECONDS)),
+        )
+        con.commit()
+        try:
+            send_email(
+                settings, user["email"], "Your Bambuddy verification code",
+                f"Your Bambuddy login code is: {code}\n\n"
+                "This code expires in 10 minutes and can only be used once.",
+                "<p>Your <strong>Bambuddy</strong> login verification code is:</p>"
+                f"<h2 style='letter-spacing:4px'>{code}</h2>"
+                "<p>This code expires in <strong>10 minutes</strong> and can only be used once.</p>"
+                "<p>If you did not request this code, you can safely ignore this email.</p>",
+            )
+        except Exception:  # noqa: BLE001
+            return 500, {"detail": "Failed to send OTP email"}, False
+        _record_event(con, bucket, "email_send")
+        cur = con.execute(
+            "DELETE FROM auth_ephemeral_tokens WHERE token = ? AND token_type = 'pre_auth' "
+            "AND expires_at > datetime('now') AND (challenge_id IS NULL OR challenge_id = ?)",
+            (pre_token, challenge),
+        )
+        if cur.rowcount != 1:
+            con.commit()
+            return 401, {"detail": "Invalid or expired pre-auth token"}, False
+        fresh = _create_pre_auth_token(con, username, stored_challenge)
+        con.commit()
+        return 200, {"message": "Code sent to your email address", "pre_auth_token": fresh}, False
+    finally:
+        con.close()
 
 
 # ---- Phase-2 domain: printers, locations, spools ---------------------------
@@ -19176,6 +20072,20 @@ class Handler(BaseHTTPRequestHandler):
                 status, body, www = auth_2fa_status(auth)
                 self._json(status, body, www)
                 return True
+            if path == "/api/v1/auth/smtp":
+                res = self._authorize(("settings:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*auth_smtp_get())
+                return True
+            if path == "/api/v1/auth/encryption-status":
+                res = self._authorize(("settings:update",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._json(200, encryption_status())
+                return True
             if path == "/api/v1/auth/advanced-auth/status":
                 self._json(200, auth_advanced_status())
                 return True
@@ -19224,6 +20134,74 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if path == "/api/v1/auth/media-token":
                 status, body, www = auth_media_token(auth, self.headers.get("X-API-Key"))
+                self._json(status, body, www)
+                return True
+            if path == "/api/v1/auth/smtp/test":
+                res = self._authorize(("settings:update",), require_admin=True)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                status, body = auth_smtp_test(payload)
+                self._json(status, body)
+                return True
+            if path == "/api/v1/auth/smtp":
+                res = self._authorize(("settings:update",), require_admin=True)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                status, body = auth_smtp_set(payload)
+                self._json(status, body)
+                return True
+            if path in ("/api/v1/auth/advanced-auth/enable", "/api/v1/auth/advanced-auth/disable"):
+                status, body, www = auth_advanced_toggle(auth, path.endswith("/enable"))
+                self._json(status, body, www)
+                return True
+            if path == "/api/v1/auth/2fa/email/enable":
+                status, body, www = auth_2fa_email_enable(auth)
+                self._json(status, body, www)
+                return True
+            if path in ("/api/v1/auth/forgot-password", "/api/v1/auth/forgot-password/confirm",
+                        "/api/v1/auth/reset-password",
+                        "/api/v1/auth/2fa/email/enable/confirm", "/api/v1/auth/2fa/email/disable",
+                        "/api/v1/auth/2fa/email/send"):
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                if path == "/api/v1/auth/forgot-password":
+                    status, body = auth_forgot_password(payload, self.client_address[0])
+                    self._json(status, body)
+                    return True
+                if path == "/api/v1/auth/forgot-password/confirm":
+                    status, body = auth_forgot_password_confirm(payload)
+                    self._json(status, body)
+                    return True
+                if path == "/api/v1/auth/reset-password":
+                    status, body, www = auth_reset_password(auth, payload)
+                    self._json(status, body, www)
+                    return True
+                if path == "/api/v1/auth/2fa/email/enable/confirm":
+                    status, body, www = auth_2fa_email_enable_confirm(auth, payload)
+                    self._json(status, body, www)
+                    return True
+                if path == "/api/v1/auth/2fa/email/disable":
+                    status, body, www = auth_2fa_email_disable(auth, payload)
+                    self._json(status, body, www)
+                    return True
+                challenge = ""
+                for part in self.headers.get("Cookie", "").split(";"):
+                    key, _, value = part.strip().partition("=")
+                    if key == "2fa_challenge":
+                        challenge = value.strip()
+                status, body, www = auth_2fa_email_send(payload, challenge)
                 self._json(status, body, www)
                 return True
             if path == "/api/v1/auth/2fa/verify":

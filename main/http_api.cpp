@@ -479,6 +479,139 @@ esp_err_t auth_2fa_verify_post_handler(httpd_req_t *req) {
   return send_auth_result(req, resp, status, www);
 }
 
+// ---- Phase-1e rest: SMTP, password reset, email OTP ------------------------
+
+esp_err_t auth_smtp_get_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_smtp_get_json(&status);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_encryption_status_get_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_encryption_status_json(&status);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_smtp_set_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_smtp_set_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_smtp_test_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_smtp_test_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_advanced_auth_post_handler(httpd_req_t *req) {
+  const std::string path = request_path(req);
+  const bool enable = path.size() >= 7 && path.compare(path.size() - 7, 7, "/enable") == 0;
+  const std::string auth = get_header(req, "Authorization");
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_advanced_toggle_json(auth.c_str(), enable, &status, &www);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_forgot_password_handler(httpd_req_t *req) {
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  const std::string ip = peer_ip(req);
+  int status = 500;
+  cJSON *resp = bam_auth_forgot_password_json(doc, ip.c_str(), &status);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_forgot_password_confirm_handler(httpd_req_t *req) {
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_forgot_password_confirm_json(doc, &status);
+  cJSON_Delete(doc);
+  if (status == 200) bam_ws_close_all(4401);  // password change ends open sessions
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_reset_password_handler(httpd_req_t *req) {
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  const std::string auth = get_header(req, "Authorization");
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_reset_password_json(auth.c_str(), doc, &status, &www);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_2fa_email_enable_post_handler(httpd_req_t *req) {
+  const std::string auth = get_header(req, "Authorization");
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_2fa_email_enable_json(auth.c_str(), &status, &www);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_2fa_email_enable_confirm_post_handler(httpd_req_t *req) {
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  const std::string auth = get_header(req, "Authorization");
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_2fa_email_enable_confirm_json(auth.c_str(), doc, &status, &www);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_2fa_email_disable_post_handler(httpd_req_t *req) {
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  const std::string auth = get_header(req, "Authorization");
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_2fa_email_disable_json(auth.c_str(), doc, &status, &www);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_2fa_email_send_post_handler(httpd_req_t *req) {
+  cJSON *doc = nullptr;
+  esp_err_t send_err = ESP_OK;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  const std::string cookie_header = get_header(req, "Cookie");
+  const std::string challenge = bamauth::cookie_value(cookie_header.c_str(), "2fa_challenge");
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_2fa_email_send_json(doc, challenge.c_str(), &status, &www);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, www);
+}
+
 esp_err_t auth_me_get_handler(httpd_req_t *req) {
   int status = 500;
   bool www_auth = false;
@@ -6451,7 +6584,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.server_port = BAM_HTTP_PORT;
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 240;  // 180+ routes incl. exact + wildcard aliases
+  cfg.max_uri_handlers = 260;  // 200+ routes incl. exact + wildcard aliases
   cfg.max_open_sockets = 10;  // HTTP + up to 8 realtime /api/v1/ws clients
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
@@ -6492,6 +6625,22 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
                auth_2fa_totp_regenerate_post_handler);
   register_uri(s_httpd, "/api/v1/auth/2fa/verify", HTTP_POST, auth_2fa_verify_post_handler);
   register_uri(s_httpd, "/api/v1/auth/2fa/admin/*", HTTP_DELETE, auth_2fa_admin_disable_handler);
+  // Phase-1e rest: SMTP, password reset, email OTP and TOTP encryption status.
+  register_uri(s_httpd, "/api/v1/auth/smtp", HTTP_GET, auth_smtp_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/smtp", HTTP_POST, auth_smtp_set_handler);
+  register_uri(s_httpd, "/api/v1/auth/smtp/test", HTTP_POST, auth_smtp_test_handler);
+  register_uri(s_httpd, "/api/v1/auth/advanced-auth/enable", HTTP_POST, auth_advanced_auth_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/advanced-auth/disable", HTTP_POST, auth_advanced_auth_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/encryption-status", HTTP_GET, auth_encryption_status_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/forgot-password", HTTP_POST, auth_forgot_password_handler);
+  register_uri(s_httpd, "/api/v1/auth/forgot-password/confirm", HTTP_POST,
+               auth_forgot_password_confirm_handler);
+  register_uri(s_httpd, "/api/v1/auth/reset-password", HTTP_POST, auth_reset_password_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/email/enable", HTTP_POST, auth_2fa_email_enable_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/email/enable/confirm", HTTP_POST,
+               auth_2fa_email_enable_confirm_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/email/disable", HTTP_POST, auth_2fa_email_disable_post_handler);
+  register_uri(s_httpd, "/api/v1/auth/2fa/email/send", HTTP_POST, auth_2fa_email_send_post_handler);
 
   // Phase-2 domain APIs: printers + inventory locations/spools.
   register_uri(s_httpd, "/api/v1/printers", HTTP_GET, printers_list_handler);

@@ -21,7 +21,10 @@
     "path": "/api/v1/auth/ldap/status",
     "auth": "none",
     "expect_status": 200,
-    "expect_values": {"ldap_enabled": false, "ldap_configured": false}
+    "expect_values": {
+      "ldap_enabled": false,
+      "ldap_configured": false
+    }
   },
   {
     "name": "auth_oidc_public_providers_empty",
@@ -39,7 +42,10 @@
     "path": "/api/v1/auth/status",
     "auth": "none",
     "expect_status": 200,
-    "expect_values": {"auth_enabled": true, "requires_setup": false}
+    "expect_values": {
+      "auth_enabled": true,
+      "requires_setup": false
+    }
   },
   {
     "name": "auth_login",
@@ -47,11 +53,22 @@
     "method": "POST",
     "path": "/api/v1/auth/login",
     "auth": "none",
-    "payload": {"username": "admin", "password": "Admin123!"},
+    "payload": {
+      "username": "admin",
+      "password": "Admin123!"
+    },
     "expect_status": 200,
-    "expect_values": {"token_type": "bearer", "requires_2fa": false},
-    "expect_keys": ["access_token", "user"],
-    "save": {"token": "access_token"}
+    "expect_values": {
+      "token_type": "bearer",
+      "requires_2fa": false
+    },
+    "expect_keys": [
+      "access_token",
+      "user"
+    ],
+    "save": {
+      "token": "access_token"
+    }
   },
   {
     "name": "auth_me",
@@ -60,9 +77,20 @@
     "path": "/api/v1/auth/me",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_values": {"username": "admin", "is_admin": true},
-    "expect_keys": ["id", "email", "role", "is_active", "groups", "permissions",
-                    "filament_policies", "created_at"]
+    "expect_values": {
+      "username": "admin",
+      "is_admin": true
+    },
+    "expect_keys": [
+      "id",
+      "email",
+      "role",
+      "is_active",
+      "groups",
+      "permissions",
+      "filament_policies",
+      "created_at"
+    ]
   },
   {
     "name": "auth_oidc_all_providers_empty",
@@ -80,7 +108,9 @@
     "path": "/api/v1/auth/ws-token",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_keys": ["token"]
+    "expect_keys": [
+      "token"
+    ]
   },
   {
     "name": "auth_media_token",
@@ -89,7 +119,9 @@
     "path": "/api/v1/auth/media-token",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_keys": ["token"]
+    "expect_keys": [
+      "token"
+    ]
   },
   {
     "name": "settings_get",
@@ -98,8 +130,13 @@
     "path": "/api/v1/settings",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_keys": ["auto_archive", "default_filament_cost", "currency",
-                    "energy_tracking_mode", "language"]
+    "expect_keys": [
+      "auto_archive",
+      "default_filament_cost",
+      "currency",
+      "energy_tracking_mode",
+      "language"
+    ]
   },
   {
     "name": "printers_list_empty",
@@ -116,12 +153,27 @@
     "method": "POST",
     "path": "/api/v1/printers",
     "auth": "bearer",
-    "payload": {"name": "Conformance Printer", "serial_number": "00CF000001",
-                "ip_address": "192.168.88.101", "access_code": "12345678", "model": "X1C"},
+    "payload": {
+      "name": "Conformance Printer",
+      "serial_number": "00CF000001",
+      "ip_address": "192.168.88.101",
+      "access_code": "12345678",
+      "model": "X1C"
+    },
     "expect_status": 200,
-    "expect_values": {"name": "Conformance Printer", "is_active": true},
-    "expect_keys": ["id", "serial_number", "created_at", "updated_at"],
-    "save": {"printer_id": "id"}
+    "expect_values": {
+      "name": "Conformance Printer",
+      "is_active": true
+    },
+    "expect_keys": [
+      "id",
+      "serial_number",
+      "created_at",
+      "updated_at"
+    ],
+    "save": {
+      "printer_id": "id"
+    }
   },
   {
     "name": "printer_get",
@@ -130,7 +182,10 @@
     "path": "/api/v1/printers/{printer_id}",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_values": {"id": "{printer_id}", "name": "Conformance Printer"}
+    "expect_values": {
+      "id": "{printer_id}",
+      "name": "Conformance Printer"
+    }
   },
   {
     "name": "printer_status_stub",
@@ -139,10 +194,22 @@
     "path": "/api/v1/printers/{printer_id}/status",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_values": {"id": "{printer_id}", "name": "Conformance Printer",
-                      "connected": false, "state": null, "ams_exists": false,
-                      "awaiting_plate_clear": false, "tray_now": 255},
-    "expect_keys": ["ams", "hms_errors", "vt_tray", "stg_cur", "print_options"]
+    "expect_values": {
+      "id": "{printer_id}",
+      "name": "Conformance Printer",
+      "connected": false,
+      "state": null,
+      "ams_exists": false,
+      "awaiting_plate_clear": false,
+      "tray_now": 255
+    },
+    "expect_keys": [
+      "ams",
+      "hms_errors",
+      "vt_tray",
+      "stg_cur",
+      "print_options"
+    ]
   },
   {
     "name": "printer_ams_labels_empty",
@@ -179,7 +246,10 @@
     "auth": "bearer",
     "expect_status": 200,
     "expect_object_length": 2,
-    "expect_keys": ["inventory_remain_g", "slot_materials"]
+    "expect_keys": [
+      "inventory_remain_g",
+      "slot_materials"
+    ]
   },
   {
     "name": "printer_camera_stream_token",
@@ -188,7 +258,9 @@
     "path": "/api/v1/printers/camera/stream-token",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_keys": ["token"]
+    "expect_keys": [
+      "token"
+    ]
   },
   {
     "name": "printer_locations_list",
@@ -251,10 +323,18 @@
     "path": "/api/v1/archives/stats",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_values": {"total_prints": 0, "successful_prints": 0, "failed_prints": 0,
-                      "energy_data_warming_up": false},
-    "expect_keys": ["prints_by_filament_type", "prints_by_printer", "printer_names",
-                    "time_accuracy_by_printer"]
+    "expect_values": {
+      "total_prints": 0,
+      "successful_prints": 0,
+      "failed_prints": 0,
+      "energy_data_warming_up": false
+    },
+    "expect_keys": [
+      "prints_by_filament_type",
+      "prints_by_printer",
+      "printer_names",
+      "time_accuracy_by_printer"
+    ]
   },
   {
     "name": "queue_list_empty",
@@ -272,8 +352,14 @@
     "path": "/api/v1/queue/history",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_values": {"total": 0},
-    "expect_keys": ["items", "total", "locations"]
+    "expect_values": {
+      "total": 0
+    },
+    "expect_keys": [
+      "items",
+      "total",
+      "locations"
+    ]
   },
   {
     "name": "library_stats_empty",
@@ -282,8 +368,16 @@
     "path": "/api/v1/library/stats",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_values": {"total_files": 0, "total_folders": 0, "total_prints": 0},
-    "expect_keys": ["total_size_bytes", "files_by_type", "disk_free_bytes"]
+    "expect_values": {
+      "total_files": 0,
+      "total_folders": 0,
+      "total_prints": 0
+    },
+    "expect_keys": [
+      "total_size_bytes",
+      "files_by_type",
+      "disk_free_bytes"
+    ]
   },
   {
     "name": "library_folders_empty",
@@ -328,8 +422,13 @@
     "path": "/api/v1/maintenance/summary",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_values": {"total_due": 0, "total_warning": 0},
-    "expect_keys": ["printers_with_issues"]
+    "expect_values": {
+      "total_due": 0,
+      "total_warning": 0
+    },
+    "expect_keys": [
+      "printers_with_issues"
+    ]
   },
   {
     "name": "finance_balance",
@@ -338,7 +437,76 @@
     "path": "/api/v1/finance/me/balance",
     "auth": "bearer",
     "expect_status": 200,
-    "expect_values": {"balance": 0, "currency": "USD"},
-    "expect_keys": ["user_id", "updated_at"]
+    "expect_values": {
+      "balance": 0,
+      "currency": "USD"
+    },
+    "expect_keys": [
+      "user_id",
+      "updated_at"
+    ]
+  },
+  {
+    "name": "auth_smtp_get_unconfigured",
+    "upstream_route": "GET /api/v1/auth/smtp",
+    "method": "GET",
+    "path": "/api/v1/auth/smtp",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_type": "null"
+  },
+  {
+    "name": "auth_advanced_enable_without_smtp",
+    "upstream_route": "POST /api/v1/auth/advanced-auth/enable",
+    "method": "POST",
+    "path": "/api/v1/auth/advanced-auth/enable",
+    "auth": "bearer",
+    "expect_status": 400,
+    "expect_values": {
+      "detail": "SMTP settings must be configured before enabling advanced authentication"
+    }
+  },
+  {
+    "name": "auth_forgot_password_advanced_off",
+    "upstream_route": "POST /api/v1/auth/forgot-password",
+    "method": "POST",
+    "path": "/api/v1/auth/forgot-password",
+    "auth": "none",
+    "payload": {
+      "email": "nobody@example.test"
+    },
+    "expect_status": 400,
+    "expect_values": {
+      "detail": "Advanced authentication is not enabled"
+    }
+  },
+  {
+    "name": "auth_2fa_email_enable_without_email",
+    "upstream_route": "POST /api/v1/auth/2fa/email/enable",
+    "method": "POST",
+    "path": "/api/v1/auth/2fa/email/enable",
+    "auth": "bearer",
+    "expect_status": 400,
+    "expect_values": {
+      "detail": "You must have an email address configured to enable email OTP 2FA"
+    }
+  },
+  {
+    "name": "auth_encryption_status_default",
+    "upstream_route": "GET /api/v1/auth/encryption-status",
+    "method": "GET",
+    "path": "/api/v1/auth/encryption-status",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_keys": [
+      "key_source",
+      "migration_error_count"
+    ],
+    "expect_values": {
+      "key_configured": true,
+      "legacy_plaintext_rows.user_totp": 0,
+      "encrypted_rows.user_totp": 0,
+      "decryption_broken": false
+    }
   }
 ]

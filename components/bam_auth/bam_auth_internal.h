@@ -53,6 +53,21 @@ extern bool s_initialized;
 extern std::string s_jwt_secret;
 extern int64_t s_clock_floor;
 
+// At-rest encryption (bam_auth_crypto.cpp; upstream core/encryption.py).
+void mfa_init(const char *data_dir);
+bool mfa_available();
+std::string mfa_key_source();
+int mfa_migration_error_count();
+std::string mfa_encrypt(const std::string &plaintext);
+bool mfa_decrypt(const std::string &value, std::string &out);
+void mfa_migrate_legacy_locked();
+
+// Email OTP helpers shared with bam_auth_totp.cpp (bam_auth_email.cpp).
+bool email_2fa_enabled_locked(int64_t user_id);
+bool set_email_2fa_enabled_locked(int64_t user_id, bool enabled);
+// 0 = ok, 1 = no valid code, 2 = invalidated after too many attempts, 3 = wrong code.
+int verify_email_otp_locked(int64_t user_id, const std::string &code);
+
 struct DbLock {
   DbLock() { bam_storage_lock(); }
   ~DbLock() { bam_storage_unlock(); }

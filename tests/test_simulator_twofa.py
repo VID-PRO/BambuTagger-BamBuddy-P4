@@ -351,7 +351,7 @@ class TwoFAFlowTests(TwoFATestCase):
         # Need a fresh code for the current step (+1).
         con = db = sim.db_connect()
         try:
-            secret = con.execute("SELECT secret FROM user_totp WHERE user_id = 1").fetchone()["secret"]
+            secret = sim._totp_row(con, 1)["secret"]
         finally:
             con.close()
         code = self.next_code(secret)

@@ -161,7 +161,7 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   `2fa_challenge` cookie; verify exchanges it for a normal JWT; schema v4 (`user_totp`)
 - [x] Simulator mirrors the TOTP flow (`tests/test_simulator_twofa.py`, RFC 6238 vectors)
 
-### Phase 1e host slice (TOTP QR PNG & opaque ws/media tokens) — done (details: [docs/AUTH.md](docs/AUTH.md))
+### Phase 1e host slice (TOTP QR PNG, opaque ws/media tokens & auth email flows) — done (details: [docs/AUTH.md](docs/AUTH.md))
 
 - [x] `/api/v1/auth/2fa/totp/setup` returns `qr_code_b64` as base64 PNG (native byte-mode QR
   encoder `components/bam_auth/bam_qr.cpp`: ECC M, versions 1..12, 6 px/module, 2-module quiet
@@ -172,6 +172,12 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Verification helpers (`bam_auth_verify_ws_token`, `bam_auth_verify_media_token`,
   `bam_auth_ws_principal_may_connect`) ready for the Phase-2c `/api/v1/ws` and media routes;
   simulator + `tests/test_simulator_tokens.py` and QR checks in `test_simulator_twofa.py`
+- [x] Phase-1e rest: SMTP settings + test (`/auth/smtp`, `/auth/smtp/test`, lwIP/mbedTLS SMTP
+  client), advanced-auth enable/disable, forgot/reset-password single-use links with rate
+  limits, email OTP 2FA (`/2fa/email/*`, `method=email` verify, `user_otp_codes`), admin 2FA
+  reset clearing both factors, TOTP secret Fernet-compatible encryption at rest
+  (`.mfa_encryption_key`, boot migration) and `/auth/encryption-status`; schema v26 / 43
+  tables; simulator + `tests/test_simulator_auth_email.py`; LDAP/OIDC SSO flows remain open
 
 ### Phase 2a (printers & core inventory) — done (details: [docs/DOMAIN.md](docs/DOMAIN.md))
 
@@ -603,7 +609,8 @@ batches implemented; library-file sources since the library slice)
   owner scope resolution, `/api/v1/printers` + `/api/v1/printer-locations` filtering and
   write guards, `access_code` visibility, printer-delete cleanup; simulator +
   `tests/test_simulator_printer_scope.py`
-- [x] External library folders + scan (schema v25 / 42 tables adds `library_files.fs_modified_at`):
+- [x] External library folders + scan (schema v25 adds `library_files.fs_modified_at`; 43 tables
+  since v26 adds `user_otp_codes`):
   `/api/v1/library/folders/external` validation and `/api/v1/library/folders/{id}/scan`
   recursive sync (thumbnails/metadata, hidden filtering, fs mtimes, cleanup, queue/variant
   release); simulator + `tests/test_simulator_library_external_folders.py`; firmware keeps the

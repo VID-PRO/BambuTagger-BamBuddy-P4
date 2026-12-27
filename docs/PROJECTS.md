@@ -2,8 +2,8 @@
 
 Subset of upstream `models/project.py`, `models/project_bom.py`,
 `schemas/project.py` and `api/routes/projects.py` backed by schema **v23**
-(`projects`, `project_bom_items`; the database is now 42 tables after finance
-v24, `docs/STORAGE.md`).
+(`projects`, `project_bom_items`; the database is now 43 tables after finance
+v24 and auth v26, `docs/STORAGE.md`).
 Firmware logic lives in `components/bam_projects/` (`bam_projects.cpp`);
 simulator mirrors it in `tools/simulate_p4.py`; tests:
 `tests/test_simulator_projects.py`.

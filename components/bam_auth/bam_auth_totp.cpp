@@ -69,7 +69,11 @@ bool load_totp_locked(int64_t user_id, TotpRow &out) {
     out.exists = true;
     out.enabled = sqlite3_column_int(st, 1) != 0;
     const unsigned char *s = sqlite3_column_text(st, 0);
-    if (s != nullptr) out.secret.assign(reinterpret_cast<const char *>(s), static_cast<size_t>(sqlite3_column_bytes(st, 0)));
+    if (s != nullptr) {
+      const std::string stored(reinterpret_cast<const char *>(s), static_cast<size_t>(sqlite3_column_bytes(st, 0)));
+      std::string plain;
+      if (mfa_decrypt(stored, plain)) out.secret = plain;
+    }
     if (sqlite3_column_type(st, 2) != SQLITE_NULL) {
       const unsigned char *j = sqlite3_column_text(st, 2);
       const int n = sqlite3_column_bytes(st, 2);
@@ -117,8 +121,9 @@ bool totp_store_locked(int64_t user_id, const TotpRow &row) {
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
   const std::string hashes_json = hashes_to_json(row.backup_hashes);
+  const std::string stored_secret = mfa_encrypt(row.secret);
   sqlite3_bind_int64(st, 1, user_id);
-  sqlite3_bind_text(st, 2, row.secret.c_str(), static_cast<int>(row.secret.size()), SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 2, stored_secret.c_str(), static_cast<int>(stored_secret.size()), SQLITE_TRANSIENT);
   sqlite3_bind_int(st, 3, row.enabled ? 1 : 0);
   sqlite3_bind_text(st, 4, hashes_json.c_str(), static_cast<int>(hashes_json.size()), SQLITE_TRANSIENT);
   if (row.has_counter) {
@@ -314,8 +319,13 @@ cJSON *bam_auth_2fa_status_json(const char *authorization, int *status, bool *ww
   }
   cJSON *obj = cJSON_CreateObject();
   if (obj == nullptr) return nullptr;
+  bool email_enabled = false;
+  {
+    DbLock lock;
+    email_enabled = email_2fa_enabled_locked(user.id);
+  }
   cJSON_AddBoolToObject(obj, "totp_enabled", totp_enabled);
-  cJSON_AddBoolToObject(obj, "email_otp_enabled", false);
+  cJSON_AddBoolToObject(obj, "email_otp_enabled", email_enabled);
   cJSON_AddNumberToObject(obj, "backup_codes_remaining", static_cast<double>(backup_count));
   if (status != nullptr) *status = 200;
   return obj;
@@ -361,7 +371,8 @@ cJSON *bam_auth_2fa_admin_disable_json(const char *authorization, int64_t user_i
     }
     TotpRow totp;
     load_totp_locked(user_id, totp);
-    had_2fa = totp.exists && totp.enabled;
+    const bool had_email = email_2fa_enabled_locked(user_id);
+    had_2fa = (totp.exists && totp.enabled) || had_email;
     sqlite3 *db = bam_storage_db();
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, "DELETE FROM user_totp WHERE user_id = ?1;", -1, &st, nullptr) == SQLITE_OK) {
@@ -369,6 +380,12 @@ cJSON *bam_auth_2fa_admin_disable_json(const char *authorization, int64_t user_i
       sqlite3_step(st);
       sqlite3_finalize(st);
     }
+    if (sqlite3_prepare_v2(db, "DELETE FROM user_otp_codes WHERE user_id = ?1;", -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, user_id);
+      sqlite3_step(st);
+      sqlite3_finalize(st);
+    }
+    set_email_2fa_enabled_locked(user_id, false);
     if (sqlite3_prepare_v2(db,
                            "UPDATE users SET password_changed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
                            "WHERE id = ?1;",
@@ -715,13 +732,25 @@ cJSON *bam_auth_2fa_verify_json(const cJSON *body, const char *challenge_cookie,
   }
 
   if (method == "email") {
-    // Email OTP is not implemented: no valid OTP code exists (upstream answer).
-    DbLock lock;
-    record_rate_limit_locked(bucket, kTwoFaEvent);
-    return error_body(401, "No valid OTP code found. Request a new one.", status, www_auth, false);
-  }
-
-  if (method == "totp") {
+    int otp_result = 0;
+    {
+      DbLock lock;
+      otp_result = verify_email_otp_locked(user.id, code);
+      if (otp_result == 1) record_rate_limit_locked(bucket, kTwoFaEvent);
+      if (otp_result == 2 || otp_result == 3) record_rate_limit_locked(bucket, kTwoFaEvent);
+    }
+    if (otp_result == 1) {
+      return error_body(401, "No valid OTP code found. Request a new one.", status, www_auth, false);
+    }
+    if (otp_result == 2) {
+      return error_body(401, "OTP code has been invalidated after too many attempts", status, www_auth, false);
+    }
+    if (otp_result == 3) return error_body(401, "Invalid OTP code", status, www_auth, false);
+    if (otp_result != 0) return error_body(500, "OTP verification failed", status, www_auth, false);
+    if (!consume_pre_auth_token(pre_token, challenge)) {
+      return error_body(401, "Invalid or expired pre-auth token", status, www_auth, false);
+    }
+  } else if (method == "totp") {
     {
       DbLock lock;
       TotpRow rec;

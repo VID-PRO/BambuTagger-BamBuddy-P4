@@ -7,8 +7,8 @@ Subset of upstream `api/routes/print_log.py` + `schemas/print_log.py` backed by 
 `print_batches` + `print_batch_plates`, schema **v22** adds `print_queue_variants`, and
 schema **v23** adds `projects` + `project_bom_items`, and schema **v24** adds the finance
 tables `cost_centers`, `cost_center_members`, `user_wallets`, `wallet_transactions`,
-`budget_reservations`, and schema **v25** adds `library_files.fs_modified_at` for external
-library file mtimes (42 tables, `docs/STORAGE.md`).
+`budget_reservations`, schema **v25** adds `library_files.fs_modified_at` for external
+library file mtimes, and schema **v26** adds `user_otp_codes` (43 tables, `docs/STORAGE.md`).
 Firmware logic lives in `components/bam_archives/` (`bam_print_log_*` helpers) and
 `main/http_api.cpp`; simulator functions mirror them in `tools/simulate_p4.py`.
 Tests: `tests/test_simulator_print_log.py`.

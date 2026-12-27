@@ -90,6 +90,7 @@ class SpaApiCompatTestCase(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/v1/auth/oidc/providers/all",
                                   token=self.admin_token), (200, []))
         self.set_settings(advanced_auth_enabled="true", smtp_host="smtp.example.test",
+                          smtp_port="587", smtp_from_email="bambuddy@example.test",
                           local_login_enabled="false", ldap_enabled="true",
                           ldap_server_url="ldap://ldap.example.test")
         self.assertEqual(self.req("GET", "/api/v1/auth/advanced-auth/status"), (200, {

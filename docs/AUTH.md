@@ -249,16 +249,14 @@ with `401 Could not validate credentials`).
   version for the same URI) and URIs longer than 287 bytes (very long usernames after
   percent-encoding) exceed version 12-M, leaving `qr_code_b64` empty. The extra field
   `otpauth_uri` is always returned as a fallback.
-- **SPA compatibility defaults:** `GET /api/v1/auth/advanced-auth/status` returns
-  `{advanced_auth_enabled, smtp_configured, local_login_enabled, autologin_provider_id: null,
-  autologin_remember: false}` from the settings table; `GET /api/v1/auth/ldap/status` returns
-  `{ldap_enabled, ldap_configured}` (from `ldap_enabled`/`ldap_server_url`); and
-  `GET /api/v1/auth/oidc/providers` / `/oidc/providers/all` (the latter gated by
-  `settings:read`) return `[]` while no OIDC providers are configured. These keep the SPA
-  login/settings pages error-free without implementing the external login flows.
-- **Email OTP / OIDC / LDAP / WebAuthn** are not implemented; `email_otp_enabled` is always
-  `false` and `/auth/2fa/verify` with `method=email` answers as above.
-- `/auth/2fa/email/*`, `/auth/oidc/*` are not ported.
+- **SPA compatibility defaults:** `GET /api/v1/auth/advanced-auth/status` reports
+  `advanced_auth_enabled`, `smtp_configured` (full SMTP settings present), `local_login_enabled`
+  and the OIDC autologin fields (`null`/`false` until the OIDC slice); `GET
+  /api/v1/auth/ldap/status` returns `{ldap_enabled, ldap_configured}` (from
+  `ldap_enabled`/`ldap_server_url`); and `GET /api/v1/auth/oidc/providers` /
+  `/oidc/providers/all` (the latter gated by `settings:read`) still return `[]`.
+- **LDAP / OIDC / WebAuthn** are not implemented (LDAP/OIDC routes other than the status
+  stubs remain unported). Email OTP 2FA is implemented, see the Phase-1e-rest section below.
 - **Admin 2FA reset** (`DELETE /api/v1/auth/2fa/admin/{user_id}`) requires an admin JWT with
   `users:update` (`403` otherwise; API keys are refused by the admin gate) and re-authenticates
   the admin with their own local password in the optional JSON body (`401 Admin password
@@ -269,11 +267,67 @@ with `401 Could not validate credentials`).
   response reports `had_2fa` (TOTP enabled before the call). Deviation: because socket clients
   do not track a user id yet, the firmware/simulator close all WS clients with 4401 instead of
   only the target user's sockets.
-- `user_totp.secret` is stored as plain base32 (no `MFA_ENCRYPTION_KEY`; at-rest encryption is
-  a future hardening item, see STORAGE.md). Backup codes are hashed like passwords.
+- `user_totp.secret` is encrypted at rest with a Fernet-compatible token (`fernet:` prefix,
+  AES-128-CBC + HMAC-SHA256) using `<data_dir>/.mfa_encryption_key`; legacy plaintext rows are
+  re-encrypted on boot. Backup codes are hashed like passwords. See the Phase-1e-rest section.
 - The simulator runs `init_db()` with the same schema and identical TOTP/cookie logic
   (`tests/test_simulator_twofa.py` pins RFC 6238 vectors, the replay guard, backup-code
   consumption, cookie binding, the verify rate limit and the QR encoder/PNG pixels).
+
+## Phase 1e rest: SMTP, password reset, email OTP & secret encryption
+
+Implemented natively in `components/bam_auth/bam_auth_email.cpp` and
+`bam_auth_crypto.cpp` with simulator parity (`tests/test_simulator_auth_email.py`):
+
+- **SMTP settings** (`GET/POST /api/v1/auth/smtp`, `POST /api/v1/auth/smtp/test`): stored as
+  `smtp_host`, `smtp_port`, `smtp_security` (`starttls`/`ssl`/`none`), `smtp_auth_enabled`,
+  `smtp_from_email`, `smtp_from_name`, optional `smtp_username`/`smtp_password` in `settings`.
+  GET is `settings:read` and never returns the password (`smtp_password: null`); POST/test
+  require `settings:update` + admin. An empty password keeps the stored one only while
+  `smtp_host`/`smtp_port`/`smtp_security` are unchanged (`400 Enter the SMTP password again:
+  ... changed`; with auth disabled the stored password is dropped). Test mail uses the form
+  settings over saved ones and answers `{success, message}` (`success:false` on any SMTP
+  error). The firmware speaks SMTP over lwIP sockets with mbedTLS STARTTLS/SSL and the ESP-IDF
+  certificate bundle; the simulator uses `smtplib`.
+- **Advanced auth mode** (`POST /api/v1/auth/advanced-auth/enable|disable`): admin JWT only;
+  enabling requires complete SMTP settings (`400 SMTP settings must be configured before
+  enabling advanced authentication`). Sets `advanced_auth_enabled`, which enables email-based
+  login lookup and the reset flows. User creation/update under advanced auth still rejects
+  email-OTP/auto-password provisioning.
+- **Password reset links** (`POST /api/v1/auth/forgot-password`,
+  `/forgot-password/confirm`, admin `POST /api/v1/auth/reset-password`): advanced auth must be
+  on (`400`), local login enabled (`403`), SMTP configured (`500`); forgot-password is always
+  `200` with the generic enumeration-safe message and applies per-email (3/15 min) and per-IP
+  (10/15 min) rate limits (`429`). Links are `{external_url|APP_URL}/login#reset_token=<token>`
+  with a 1-hour single-use token in `auth_ephemeral_tokens` (`password_reset`). Confirm
+  validates password complexity (422), consumes the token even when expired, rejects
+  LDAP/OIDC/inactive users, sets `password_changed_at`, drops pending tokens and closes WS
+  clients (4401). The admin reset route emails the link and never sees the password; errors:
+  `403` non-admin, `400` advanced off/LDAP-OIDC/no email, `404` unknown user, `500` mail
+  failure.
+- **Email OTP 2FA** (`POST /auth/2fa/email/enable`, `/enable/confirm`, `/disable`,
+  `/2fa/email/send`, plus `method=email` on `/2fa/verify`): enable emails a 6-digit setup code
+  (PBKDF2-hashed in `auth_ephemeral_tokens.nonce`, 10-minute `setup_token`, 3 sends/10 min
+  per user), confirm checks the code without burning the token until it matches (2FA attempt
+  bucket 5/15 min) and stores `user_<id>_email_2fa_enabled=true` in `settings`; disable
+  re-authenticates with the account password (local accounts). Login returns
+  `requires_2fa: true` with `email` in `two_fa_methods`; `/2fa/email/send` takes the
+  pre-auth token + `2fa_challenge` cookie (peek, rate-limit 3/10 min, send email, consume old
+  token, issue a fresh bound token). Codes live PBKDF2-hashed in the new `user_otp_codes`
+  table (10-minute TTL, max 5 attempts), one active code per user. `/2fa/verify` with
+  `method=email` checks the code, consumes the pre-auth token and returns a JWT. Admin 2FA
+  reset (`DELETE /auth/2fa/admin/{id}`) also clears email OTP state and `had_2fa` covers either
+  factor.
+- **Secret encryption at rest** (`GET /api/v1/auth/encryption-status`, `settings:update`):
+  `user_totp.secret` (and OIDC client secrets once that table exists) is stored as
+  `fernet:<token>`, a Fernet-compatible AES-128-CBC + HMAC-SHA256 token. The key is loaded
+  from `<data_dir>/.mfa_encryption_key` (URL-safe base64 of 32 bytes; generated when absent,
+  never overwritten when invalid/corrupt). Legacy plaintext rows are re-encrypted at boot;
+  `encryption-status` reports `key_configured`, `key_source` (`generated`/`file`/`none`),
+  legacy vs encrypted row counts, a sample-decrypt `decryption_broken` flag and
+  `migration_error_count`. The simulator honours `MFA_ENCRYPTION_KEY` before the key file
+  (upstream priority) and uses `cryptography.fernet`; the firmware mirrors the token format
+  with mbedTLS.
 
 ## Phase 1e: opaque websocket/media tokens
 
@@ -393,7 +447,7 @@ loss. To keep JWTs, `password_changed_at` and rate limits consistent:
 - Datetimes in SQLite are UTC (`CURRENT_TIMESTAMP` format `YYYY-MM-DD HH:MM:SS`); `/me`
   returns `created_at` with `T` (upstream `isoformat()` style).
 
-## Storage schema (schema v3)
+## Storage schema (schema v26)
 
 `components/bam_auth` creates these upstream-compatible tables (see `docs/STORAGE.md`):
 
@@ -410,7 +464,10 @@ loss. To keep JWTs, `password_changed_at` and rate limits consistent:
   can_update_energy_cost, can_send_notifications, printer_ids, enabled, last_used, created_at,
   expires_at`
 - `user_totp` — `id, user_id (UNIQUE), secret, is_enabled, backup_codes_json,
-  last_totp_counter, created_at, updated_at` (schema v4; TOTP 2FA, see the TOTP section)
+  last_totp_counter, created_at, updated_at` (schema v4; TOTP 2FA, secret encrypted with the
+  `fernet:` prefix since schema v26)
+- `user_otp_codes` — `id, user_id, code_hash, attempts, used, expires_at, created_at`
+  (schema v26; email OTP login codes)
 - `auth_ephemeral_tokens` — revoked `jti` rows, single-use `pre_auth` challenge rows
   (`challenge_id`, 5-minute expiry), and reusable `websocket` / `media` tokens (60-minute
   expiry; `api_key_id` + `nonce` key-prefix binding, `created_at` = JWT `iat` for user tokens)
@@ -427,11 +484,10 @@ not in the public `/api/v1/settings` subset.
 
 ## Not ported yet / known deviations
 
-- **Email OTP**, forgot/reset-password, SMTP, LDAP/OIDC, long-lived camera-stream tokens, the
-  `/api/v1/ws` endpoint and the media-serving routes (the ws/media token minters and
+- **LDAP/OIDC**, long-lived camera-stream tokens, user notification channels, the
+  `/api/v1/ws` endpoint and the remaining media-serving routes (the ws/media token minters and
   verification helpers are implemented, see Phase 1e above) and the remaining auth sub-routes
-  are deferred to later phases (`login` reports `requires_2fa: true` only for TOTP; see the TOTP
-  section above).
+  are deferred to later phases.
 - `advanced_auth_enabled=true` is rejected by user creation/update/e-mail removal with
   `400 ... not supported yet` / upstream email-required messages; the email-OTP/auto-generated
   password flow is not implemented.
@@ -495,4 +551,6 @@ not in the public `/api/v1/settings` subset.
   manual (see `docs/STORAGE.md`).
 - A database look-up failure fails closed (401/403/503, never an unauthenticated allow).
 - Secrets (JWT secret file, API-key hashes) live on FATFS without POSIX file permissions;
-  at-rest encryption with a device key is listed in `docs/STORAGE.md` as a future hardening step.
+  `user_totp.secret` is encrypted at rest with `.mfa_encryption_key` since the Phase-1e-rest
+  slice (see above); SMTP passwords and API-key hashes remain protected by the SD card's
+  physical access boundary.

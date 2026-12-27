@@ -115,6 +115,8 @@ class ConformanceHarnessTestCase(unittest.TestCase):
                 self.assertIsInstance(body_json, list, name)
             elif fixture.get("expect_type") == "object":
                 self.assertIsInstance(body_json, dict, name)
+            elif fixture.get("expect_type") == "null":
+                self.assertIsNone(body_json, name)
             if "expect_array_length" in fixture:
                 self.assertIsInstance(body_json, list, name)
                 self.assertEqual(len(body_json), fixture["expect_array_length"], name)

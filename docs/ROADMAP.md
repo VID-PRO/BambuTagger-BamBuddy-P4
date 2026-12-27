@@ -68,9 +68,18 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
         helpers for the Phase-2c `/api/v1/ws` + media routes
       - simulator + `tests/test_simulator_tokens.py`, QR/PNG checks in
         `tests/test_simulator_twofa.py`; host-verified C++ QR matrix/pixels against python-qrcode
-- [ ] Auth/identity follow-ups (Phase 1e rest): email OTP 2FA, forgot/reset password, SMTP,
-      LDAP/OIDC, long-lived tokens, advanced-auth mode, `user_totp.secret` encryption at rest.
-- [ ] More `/api/v1/*` routes/models from `upstream/routes.json` and an API conformance
+- [x] **Phase-1e rest: SMTP, password reset, email OTP, advanced auth, secret encryption**
+      (contract in `docs/AUTH.md`): `/auth/smtp` GET/POST + `/auth/smtp/test` (Fernet-locked
+      credentials, destination-bound password retention, lwIP/mbedTLS SMTP client),
+      `/auth/advanced-auth/enable|disable`, `/auth/forgot-password` + `/confirm` + admin
+      `/auth/reset-password` single-use 1 h link tokens with per-email/per-IP rate limits,
+      `/auth/2fa/email/*` enable/confirm/disable/send + `method=email` verify with hashed
+      10-minute codes (`user_otp_codes`, schema v26 / 43 tables), admin 2FA reset clearing both
+      factors, TOTP secret Fernet-compatible encryption at rest (`.mfa_encryption_key`, boot
+      migration) and `/auth/encryption-status`; simulator parity + `tests/test_simulator_auth_email.py`
+- [ ] Auth/identity follow-ups still open: LDAP/OIDC providers and SSO flows, long-lived
+      camera tokens, background auth/token pruning tasks.
+ from `upstream/routes.json` and an API conformance
       harness against upstream fixtures (simulator covers health/settings/auth/admin APIs).
 - [ ] Native host-side C++ tests for storage/auth logic (current host tests cover the Python
       simulator contract; firmware logic verified by ESP-IDF build + hardware bring-up).
@@ -664,7 +673,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v25 / 42 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v26 / 43 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and
@@ -677,6 +686,5 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
    status/telemetry endpoints, assignment auto-configure, live queue scheduler/dispatch/
    start/stop against real printers, camera/WLED/drying/plate detection, background sweepers
    and notifications, server-side slicing/geometry previews/STL/PDF thumbnails and remaining
-   library/printer media routes; Phase 1e rest: email OTP, password reset, SMTP/LDAP/OIDC,
-   `user_totp.secret` encryption.
+   library/printer media routes; Phase 1e rest still open: LDAP/OIDC flows.
 4. Add API conformance fixtures and CI artifact upload for the P4 firmware.

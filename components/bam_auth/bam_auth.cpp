@@ -279,8 +279,19 @@ bool create_auth_schema_locked() {
       "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
       "CREATE UNIQUE INDEX IF NOT EXISTS ix_user_totp_user_id ON user_totp (user_id);",
 
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '4') "
-      "ON CONFLICT(key) DO UPDATE SET value='4';",
+      // Phase-1e rest: email OTP login codes (upstream models/user_otp_code.py).
+      "CREATE TABLE IF NOT EXISTS user_otp_codes ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+      "user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE, "
+      "code_hash VARCHAR(255) NOT NULL, "
+      "attempts INTEGER NOT NULL DEFAULT 0, "
+      "used BOOLEAN NOT NULL DEFAULT 0, "
+      "expires_at DATETIME NOT NULL, "
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+      "CREATE INDEX IF NOT EXISTS ix_user_otp_codes_user_id ON user_otp_codes (user_id);",
+
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '26') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 26 THEN '26' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return false;
@@ -339,8 +350,9 @@ esp_err_t bam_auth_init(const char *data_dir) {
   }
   s_clock_floor = std::max(floor, now_utc());
 
-  // 2. Secret file load/generate (file I/O outside the DB lock).
+  // 2. Secret files load/generate (file I/O outside the DB lock).
   load_or_create_jwt_secret(data_dir);
+  mfa_init(data_dir);
 
   // 3. Schema + default groups + permission catalog + clock floor + prune.
   bool ok = false;
@@ -349,6 +361,7 @@ esp_err_t bam_auth_init(const char *data_dir) {
     ok = create_auth_schema_locked();
     if (ok) ok = seed_default_groups_locked();
     if (ok) ok = permissions_catalog_init();
+    if (ok) mfa_migrate_legacy_locked();
     if (ok) {
       const int64_t cur = now_utc();
       if (cur > floor) ok = meta_set_locked(kClockFloorKey, std::to_string(cur)) && ok;
@@ -693,20 +706,22 @@ cJSON *bam_auth_login_json(const cJSON *request, const char *client_ip, int *sta
     return error_body(401, "Incorrect username or password", status, www_auth, true);
   }
 
-  // TOTP 2FA check (mirrors upstream /auth/login: rate-limit buckets for the
-  // password step are cleared first, then a pre-auth token is issued instead
-  // of an access token when the user has a confirmed authenticator).
+  // TOTP / email OTP 2FA check (mirrors upstream /auth/login: rate-limit
+  // buckets for the password step are cleared first, then a pre-auth token is
+  // issued instead of an access token when the user has a confirmed factor).
   bool totp_required = false;
+  bool email_required = false;
   int expire_minutes = kAccessTokenMinutes;
   {
     DbLock lock;
     clear_rate_limit_events_locked(user_bucket, "login_attempt");
     clear_rate_limit_events_locked(ip_bucket, "login_ip");
     totp_required = totp_enabled_for_user_locked(user.id);
-    if (!totp_required) expire_minutes = session_max_minutes_locked();
+    email_required = email_2fa_enabled_locked(user.id) && user.has_email && !user.email.empty();
+    if (!totp_required && !email_required) expire_minutes = session_max_minutes_locked();
     touch_clock_locked();
   }
-  if (totp_required) {
+  if (totp_required || email_required) {
     std::string pre_token;
     {
       DbLock lock;
@@ -739,8 +754,9 @@ cJSON *bam_auth_login_json(const cJSON *request, const char *client_ip, int *sta
     cJSON_AddBoolToObject(obj, "requires_2fa", true);
     cJSON_AddStringToObject(obj, "pre_auth_token", pre_token.c_str());
     cJSON *methods = cJSON_AddArrayToObject(obj, "two_fa_methods");
-    cJSON_AddItemToArray(methods, cJSON_CreateString("totp"));
-    cJSON_AddItemToArray(methods, cJSON_CreateString("backup"));
+    if (totp_required) cJSON_AddItemToArray(methods, cJSON_CreateString("totp"));
+    if (email_required) cJSON_AddItemToArray(methods, cJSON_CreateString("email"));
+    if (totp_required) cJSON_AddItemToArray(methods, cJSON_CreateString("backup"));
     if (status != nullptr) *status = 200;
     return obj;
   }

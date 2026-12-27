@@ -8,8 +8,8 @@ managed folders (tree, CRUD, ownership/shared access), tags, variant groups, sta
 move/delete, trash bin + admin purge and queue sources (`library_file_id`). Schema **v15** adds `library_files` (v12),
 `library_folders` (v13), `library_tags` + `library_file_tags` (v14) and `file_variant_groups` +
 the `library_files.variant_*` columns (v15) (30 tables total at that slice); schema **v25**
-adds `library_files.fs_modified_at` (external file mtime, no new tables; 42 tables total with
-the later project/finance slices). Firmware:
+adds `library_files.fs_modified_at` (external file mtime, no new tables; 43 tables total
+after the later project/finance/auth slices, schema v26 adds `user_otp_codes`). Firmware:
 `components/bam_library/bam_library.cpp` (reuses `bam_threemf.cpp` from
 `components/bam_archives`) + routes in `main/http_api.cpp`; uploaded files live under
 `/sdcard/bambuddy/library/library_<16 hex>.3mf` (+ `.png` thumbnail). Simulator mirror +

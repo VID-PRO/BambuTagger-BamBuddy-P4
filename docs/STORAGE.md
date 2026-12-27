@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v25, 42 tables, upstream-compatible; see
+Schema created on first open (schema v26, 43 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -106,6 +106,16 @@ CREATE TABLE IF NOT EXISTS api_keys (
 );
 
 -- Phase 1d: TOTP 2FA, schema_version -> '4'
+-- Phase 1e rest: email OTP login codes (schema v26)
+CREATE TABLE IF NOT EXISTS user_otp_codes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  code_hash VARCHAR(255) NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  used BOOLEAN NOT NULL DEFAULT 0, expires_at DATETIME NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_user_otp_codes_user_id ON user_otp_codes (user_id);
+
 CREATE TABLE IF NOT EXISTS user_totp (
   id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
   secret VARCHAR(64) NOT NULL, is_enabled BOOLEAN DEFAULT 0, backup_codes_json TEXT,
@@ -499,9 +509,13 @@ The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/p
 relations); the domain contract and deviations are in [DOMAIN.md](DOMAIN.md). `filaments` rows
 are standalone (no filament-preset links yet); `spool_assignment` holds one spool per
 `(printer_id, ams_id, tray_id)` slot; `printer_locations` only adds styled entries for the
-free-text `printers.location` values (ungrouped printers keep `location = NULL`). `secret` in
-`user_totp` is stored as plain base32 today (MFA encryption key deferred); backup codes are
-stored as passlib hashes in `backup_codes_json`.
+free-text `printers.location` values (ungrouped printers keep `location = NULL`).
+`user_totp.secret` is stored Fernet-encrypted (`fernet:` prefix, AES-128-CBC + HMAC-SHA256)
+with the key in `/sdcard/bambuddy/.mfa_encryption_key` (URL-safe base64 of 32 bytes, generated
+on first boot and never overwritten when invalid); legacy plaintext rows are re-encrypted at
+boot and `GET /api/v1/auth/encryption-status` reports the state. Backup codes are stored as
+passlib hashes in `backup_codes_json`. SMTP settings/password live in the `settings` table
+(auth state flags likewise); `user_<id>_email_2fa_enabled` enables email OTP per user.
 
 Upstream system groups (**Administrators**, **Operators**, **Viewers**) are seeded from
 `components/bam_auth/default_groups.json`; the permission catalog/categories and the API-key

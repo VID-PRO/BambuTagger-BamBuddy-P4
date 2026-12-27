@@ -73,7 +73,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
 `hmac`, `struct`); no packages to install. It mirrors the firmware contract:
 
 - `GET /api/health` — same JSON schema as `main/http_api.cpp` (`status`, `service`, `board`,
-  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v25 / 42 tables,
+  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v26 / 43 tables,
   `network`, `uptime_ms`)
 - `GET/PUT/PATCH /api/v1/settings` — SQLite-backed settings subset, **permission-gated when
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
@@ -91,6 +91,14 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   response carries `qr_code_b64` as base64 of an 8-bit grayscale PNG (6 px/module, 2-module
   quiet zone, native byte-mode ECC-M QR versions 1..12) plus the extra `otpauth_uri` field;
   `qr_code_b64` is empty only when the URI exceeds 287 bytes.
+- **SMTP, password reset, email OTP & encryption** (Phase 1e rest) — `GET/POST
+  /api/v1/auth/smtp`, `POST /api/v1/auth/smtp/test` (real `smtplib` delivery, e.g. to a local
+  fake SMTP server), `POST /api/v1/auth/advanced-auth/enable|disable`, `POST
+  /api/v1/auth/forgot-password`, `/forgot-password/confirm`, admin `/auth/reset-password`,
+  `POST /api/v1/auth/2fa/email/enable|enable/confirm|disable|send` (+ `method=email` on
+  `/2fa/verify`) and `GET /api/v1/auth/encryption-status`. TOTP secrets are Fernet-encrypted
+  at rest using `.mfa_encryption_key` (or `MFA_ENCRYPTION_KEY` in the simulator), with legacy
+  plaintext migration on `init_db()`; see [AUTH.md](AUTH.md).
 - **Opaque ws/media tokens** (Phase 1e) — `POST /api/v1/auth/ws-token` (gate
   `websocket:connect`; API keys need `can_read_status`) and `POST /api/v1/auth/media-token`
   (any authenticated user/valid API key), both returning `{"token": "<32-char url-safe>"}`.
@@ -231,7 +239,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   card (printers, storage locations, spools, filament catalog, AMS assignments and printer
   locations).
 
-The simulator DB (`.sim/bambuddy.db`) uses the same schema v25 as the firmware (42 tables), the
+The simulator DB (`.sim/bambuddy.db`) uses the same schema v26 as the firmware (43 tables), the
 seeded system groups (`components/bam_auth/default_groups.json`), the permission catalog and
 API-key scope map (`components/bam_auth/permissions.json`) and the JWT secret in
 `.sim/.jwt_secret`. Everything under `.sim/` is git-ignored.
@@ -289,6 +297,11 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_twofa.py` — RFC 6238 vectors, TOTP setup/enable/login challenge/verify,
   replay guard, backup-code consumption/regeneration, cookie binding, 2FA rate limit, QR
   encoder reference vectors and PNG pixel layout
+- `tests/test_simulator_auth_email.py` — SMTP settings/validation/password retention and
+  test delivery against a local fake SMTP server, advanced-auth admin gate, forgot/reset
+  password link flow (single-use, expiry, LDAP exclusion, rate limits), email OTP
+  enable/login/verify/disable + attempt/send limits, admin 2FA reset, TOTP Fernet encryption
+  + legacy migration + `decryption_broken`, `/auth/encryption-status`
 - `tests/test_simulator_tokens.py` — ws/media token minting (auth off, JWT, API key), 60-minute
   expiry/reuse/type isolation, permission gates, API-key prefix binding, outlived sessions,
   password-change token drops and `principal_may_connect` rechecks
@@ -570,13 +583,15 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 | Simulated | Real implementation |
 | --- | --- |
 | `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*` (incl. `plates`, `plate-thumbnail`, `gcode`, `dl`), `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `plates`, `plate-thumbnail`, `slicer-token`, `dl`, `add-to-queue`), `/api/v1/library/folders*` (incl. `by-project`, `by-archive`, `readme`), `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
-| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v25) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
-| `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
+| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v26) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
+| `.sim/.jwt_secret`, `.sim/.mfa_encryption_key`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, `/sdcard/bambuddy/.mfa_encryption_key`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
 | Upstream Bambuddy React SPA branded by `scripts/apply_spa_branding.py` and built by `scripts/build_spa.py` (`/` + history fallback; `--spa-dir`/`--no-spa`) | Copy `.upstream/bambuddy/static/*` to `/sdcard/bambuddy/static/` on the P4 (built-in placeholder otherwise) |
 | Built-in status preview (`/__preview__`, `?demo=1` fills in the demo admin) | Built-in placeholder page when the SPA is not installed |
 | SD layout list (demo data) | Data directories created on microSD at boot |
 | TOTP QR PNG (`qr_code_b64`) | `components/bam_auth/bam_qr.cpp` (pure C++ byte-mode ECC-M encoder) + ROM miniz PNG writer, base64; simulator has the identical encoder |
+| Fernet-compatible TOTP/OIDC secret encryption (`cryptography.fernet`) | `components/bam_auth/bam_auth_crypto.cpp` (mbedTLS AES-128-CBC + HMAC-SHA256, `.mfa_encryption_key`) |
+| `smtplib` SMTP delivery | `components/bam_auth/bam_auth_email.cpp` lwIP sockets + mbedTLS STARTTLS/SSL + ESP-IDF cert bundle |
 | Printers without MQTT/FTPS connection test; assignment responses report `configured=false` / `printer_offline=true` | Phase 2c adds the MQTT/FTPS client and live slot configuration |
 
 The simulator intentionally does **not** fake every upstream route; it verifies all ported

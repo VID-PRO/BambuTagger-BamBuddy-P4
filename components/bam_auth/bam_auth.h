@@ -65,6 +65,24 @@ cJSON *bam_auth_2fa_totp_regenerate_json(const char *authorization, const cJSON 
 // cookie (empty when absent).
 cJSON *bam_auth_2fa_verify_json(const cJSON *body, const char *challenge_cookie, int *status, bool *www_auth);
 
+// ---- Phase-1e rest: SMTP, advanced auth, password reset, email OTP ---------
+// Router-level permission gates live in main/http_api.cpp (settings:read for
+// GET /auth/smtp, settings:update + admin for SMTP writes/tests, settings:update
+// for /auth/encryption-status), matching upstream auth.py dependencies.
+cJSON *bam_auth_smtp_get_json(int *status);
+cJSON *bam_auth_smtp_set_json(const cJSON *body, int *status);
+cJSON *bam_auth_smtp_test_json(const cJSON *body, int *status);
+cJSON *bam_auth_advanced_toggle_json(const char *authorization, bool enable, int *status, bool *www_auth);
+cJSON *bam_auth_encryption_status_json(int *status);
+cJSON *bam_auth_forgot_password_json(const cJSON *body, const char *client_ip, int *status);
+cJSON *bam_auth_forgot_password_confirm_json(const cJSON *body, int *status);
+cJSON *bam_auth_reset_password_json(const char *authorization, const cJSON *body, int *status, bool *www_auth);
+cJSON *bam_auth_2fa_email_enable_json(const char *authorization, int *status, bool *www_auth);
+cJSON *bam_auth_2fa_email_enable_confirm_json(const char *authorization, const cJSON *body, int *status,
+                                              bool *www_auth);
+cJSON *bam_auth_2fa_email_disable_json(const char *authorization, const cJSON *body, int *status, bool *www_auth);
+cJSON *bam_auth_2fa_email_send_json(const cJSON *body, const char *challenge_cookie, int *status, bool *www_auth);
+
 // GET /api/v1/auth/me. `authorization` is the raw header value ("Bearer ..."),
 // `x_api_key` the optional X-API-Key header.
 cJSON *bam_auth_me_json(const char *authorization, const char *x_api_key, int *status, bool *www_auth);
