@@ -224,6 +224,14 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: queue duplicate** (`POST /api/v1/queue/duplicate`, `docs/QUEUE.md`):
+      `queue:create` gate, 1..500 integer ids deduped preserving order, visibility (queue
+      read-all / read-own + ownership), duplicable statuses, active archive/library and
+      read/reprint permission checks, clone via SQL SELECT copying file/target/printer/
+      options/mappings/overrides/label with fresh pending run, cleared schedule/run fields,
+      consecutive max(position)+1 placement, model-target clones dropping scheduler-picked
+      printer/ams mapping/skip flag, held-job `manual_start` reset and review-related
+      `manual_start` forcing; simulator + `tests/test_simulator_queue_duplicate.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

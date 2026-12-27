@@ -26,6 +26,8 @@ typedef struct {
   bool can_library_read_all;
   bool can_start_unreviewed;
   bool can_queue_update_all;
+  bool can_queue_read_all;
+  bool can_queue_read_own;
   bool can_clear_plate;
 } bam_queue_actor_t;
 
@@ -48,6 +50,9 @@ cJSON *bam_queue_update_json(int64_t item_id, const cJSON *body, const bam_queue
 // pre-checked clears_plate permission 403, printer_id null clears & drops
 // printer-resolved values, manual_start false needs start permission).
 cJSON *bam_queue_bulk_update_json(const cJSON *body, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
+// POST /api/v1/queue/duplicate (#3441): clone each visible, duplicable job at
+// the end of the queue; returns {created_ids, skipped_count}.
+cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *actor, int *status);
 cJSON *bam_queue_delete_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
 cJSON *bam_queue_cancel_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status);
 cJSON *bam_queue_reorder_json(const cJSON *body, int *status);

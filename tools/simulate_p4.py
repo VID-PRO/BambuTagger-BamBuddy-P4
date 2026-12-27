@@ -10208,6 +10208,89 @@ def queue_bulk_update(payload: object, actor: dict | None, can_modify_all: bool)
     return 200, {"updated_count": updated, "skipped_count": skipped + mismatched, "message": msg}
 
 
+def queue_duplicate(payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    ids = payload.get("item_ids")
+    if not isinstance(ids, list) or not (1 <= len(ids) <= 500) or not all(_q_is_int(x) for x in ids):
+        return 422, {"detail": "Invalid request"}
+    unique_ids = list(dict.fromkeys(int(x) for x in ids))
+    auth = bool(actor and actor.get("auth_enabled"))
+    can_read_all = not auth or bool(actor.get("can_queue_read_all"))
+    can_read_own = not auth or bool(actor.get("can_queue_read_own")) or bool(actor.get("can_queue_read_all"))
+    uid = _queue_actor_user(actor)
+    con = db_connect()
+    try:
+        pos_row = con.execute("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM print_queue").fetchone()
+        position = int(pos_row["p"])
+        created: list[int] = []
+        duplicable = ("pending", "printing", "completed", "failed", "cancelled", "skipped")
+        for item_id in unique_ids:
+            row = con.execute(f"{_QUEUE_SELECT} WHERE q.id = ?", (item_id,)).fetchone()
+            if row is None:
+                continue
+            if not can_read_all and not (can_read_own and _queue_actor_owns(actor, row)):
+                continue
+            if (row["status"] or "pending") not in duplicable:
+                continue
+            if row["cleanup_library_after_dispatch"] and row["archive_id"] is None:
+                continue
+            allowed = True
+            if row["archive_id"] is not None:
+                ar = con.execute("SELECT created_by_id, deleted_at FROM print_archives WHERE id = ?",
+                                 (row["archive_id"],)).fetchone()
+                if ar is None or ar["deleted_at"] is not None:
+                    allowed = False
+                elif auth:
+                    owns = uid > 0 and ar["created_by_id"] is not None and ar["created_by_id"] == uid
+                    if not actor.get("can_archive_read_all") and not owns:
+                        allowed = False
+                    if allowed and not (actor.get("can_archive_reprint_all")
+                                        or (owns and actor.get("can_archive_reprint_own"))):
+                        allowed = False
+            for lfid in (row["library_file_id"],):
+                if not allowed or lfid is None:
+                    continue
+                lf = con.execute("SELECT created_by_id, deleted_at FROM library_files WHERE id = ?", (lfid,)).fetchone()
+                if lf is None or lf["deleted_at"] is not None:
+                    allowed = False
+                elif auth and not actor.get("can_library_read_all") and not (
+                        uid > 0 and lf["created_by_id"] is not None and lf["created_by_id"] == uid):
+                    allowed = False
+            if not allowed:
+                continue
+            manual_start = bool(row["manual_start"])
+            if row["filament_short"] or row["waiting_reason"]:
+                manual_start = False
+            if _queue_review_required(actor):
+                manual_start = True
+            model_target = row["target_model"] is not None
+            cur = con.execute(
+                "INSERT INTO print_queue (printer_id, target_model, target_location, required_filament_types, waiting_reason, "
+                "archive_id, library_file_id, cost_center_id, estimated_cost, project_id, batch_id, position, scheduled_time, "
+                "manual_start, require_previous_success, auto_off_after, skip_filament_check, ams_mapping, slicer_ams_mapping, filament_overrides, "
+                "plate_id, print_time_seconds, been_jumped, gcode_injection, dispatch_attempts, cleanup_library_after_dispatch, "
+                "bed_levelling, flow_cali, vibration_cali, layer_inspect, timelapse, use_ams, nozzle_offset_cali, confirm_outcome, "
+                "clears_plate, preheat_override, preheat_chamber_target_override, preheat_note, label, status, started_at, "
+                "completed_at, error_message, created_by_id) "
+                "SELECT CASE WHEN target_model IS NOT NULL THEN NULL ELSE printer_id END, target_model, target_location, "
+                "required_filament_types, NULL, archive_id, library_file_id, cost_center_id, estimated_cost, project_id, NULL, ?, NULL, ?, "
+                "require_previous_success, auto_off_after, CASE WHEN target_model IS NOT NULL THEN 0 ELSE skip_filament_check END, CASE WHEN target_model IS NOT NULL THEN NULL ELSE ams_mapping END, "
+                "slicer_ams_mapping, filament_overrides, plate_id, print_time_seconds, 0, gcode_injection, 0, "
+                "cleanup_library_after_dispatch, bed_levelling, flow_cali, vibration_cali, layer_inspect, timelapse, use_ams, "
+                "nozzle_offset_cali, confirm_outcome, clears_plate, preheat_override, preheat_chamber_target_override, preheat_note, "
+                "label, 'pending', NULL, NULL, NULL, ? FROM print_queue WHERE id = ?",
+                (position, 1 if manual_start else 0, uid if uid > 0 else None, item_id))
+            created.append(int(cur.lastrowid))
+            position += 1
+        con.commit()
+    finally:
+        con.close()
+    return 200, {"created_ids": created, "skipped_count": len(unique_ids) - len(created)}
+
+
 def queue_delete(item_id: int, actor: dict, can_modify_all: bool) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -13349,6 +13432,8 @@ class Handler(BaseHTTPRequestHandler):
                 "can_library_read_all": caller_can("library:read_all"),
                 "can_start_unreviewed": caller_can("queue:start_unreviewed"),
                 "can_queue_update_all": caller_can("queue:update_all"),
+                "can_queue_read_all": caller_can("queue:read_all"),
+                "can_queue_read_own": caller_can("queue:read_own"),
                 "can_clear_plate": caller_can("printers:clear_plate"),
             }
 
@@ -13449,6 +13534,17 @@ class Handler(BaseHTTPRequestHandler):
                 if payload is None:
                     return True
                 self._result(*queue_create(payload, build_actor(caller)))
+                return True
+            if segs == ["duplicate"]:
+                res = self._authorize(("queue:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                caller = res["caller"]
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*queue_duplicate(payload, build_actor(caller)))
                 return True
             if segs == ["reorder"]:
                 res = self._authorize(("queue:update_all",))

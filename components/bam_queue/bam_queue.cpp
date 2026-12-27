@@ -1973,6 +1973,140 @@ cJSON *bam_queue_bulk_update_json(const cJSON *body, const bam_queue_actor_t *ac
   return o;
 }
 
+
+cJSON *bam_queue_duplicate_json(const cJSON *body, const bam_queue_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *ids = field(body, "item_ids");
+  if (ids == nullptr || !cJSON_IsArray(ids)) return status_error(422, "Invalid request", status);
+  const int n_ids = cJSON_GetArraySize(ids);
+  if (n_ids < 1 || n_ids > 500) return status_error(422, "Invalid request", status);
+  std::vector<int64_t> unique_ids;
+  std::set<int64_t> seen;
+  const cJSON *el = nullptr;
+  cJSON_ArrayForEach(el, ids) {
+    if (!is_int_json(el)) return status_error(422, "Invalid request", status);
+    const int64_t v = static_cast<int64_t>(el->valuedouble);
+    if (seen.insert(v).second) unique_ids.push_back(v);
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const bool auth = actor != nullptr && actor->auth_enabled;
+  const bool can_read_all = !auth || actor->can_queue_read_all;
+  const bool can_read_own = !auth || actor->can_queue_read_own || actor->can_queue_read_all;
+  const int64_t uid = actor_user_id(actor);
+  std::vector<int64_t> created;
+  bool db_ok = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
+  if (db_ok) {
+    sqlite3_stmt *pos_st = nullptr;
+    int64_t position = 0;
+    if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(position), -1) + 1 FROM print_queue;", -1, &pos_st, nullptr) == SQLITE_OK) {
+      if (sqlite3_step(pos_st) == SQLITE_ROW) position = sqlite3_column_int64(pos_st, 0);
+      sqlite3_finalize(pos_st);
+    }
+    for (int64_t id : unique_ids) {
+      QueueRow q;
+      if (!fetch_queue_locked(db, id, &q)) continue;
+      if (!can_read_all && !(can_read_own && actor_owns(actor, q.has_created_by, q.created_by_id))) continue;
+      if (q.status != "pending" && q.status != "printing" && q.status != "completed" && q.status != "failed" &&
+          q.status != "cancelled" && q.status != "skipped") continue;
+      bool cleanup = false;
+      {
+        sqlite3_stmt *cs = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT cleanup_library_after_dispatch FROM print_queue WHERE id = ?1;", -1, &cs, nullptr) == SQLITE_OK) {
+          sqlite3_bind_int64(cs, 1, id);
+          if (sqlite3_step(cs) == SQLITE_ROW) cleanup = sqlite3_column_int(cs, 0) != 0;
+          sqlite3_finalize(cs);
+        }
+      }
+      if (cleanup && !q.has_archive) continue;
+      bool allowed = true;
+      if (q.has_archive) {
+        sqlite3_stmt *as = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT created_by_id, deleted_at FROM print_archives WHERE id = ?1;", -1, &as, nullptr) != SQLITE_OK) allowed = false;
+        else {
+          sqlite3_bind_int64(as, 1, q.archive_id);
+          bool found = false, deleted = false, has_owner = false; int64_t owner = 0;
+          if (sqlite3_step(as) == SQLITE_ROW) {
+            found = true;
+            deleted = sqlite3_column_type(as, 1) != SQLITE_NULL;
+            has_owner = sqlite3_column_type(as, 0) != SQLITE_NULL;
+            owner = sqlite3_column_int64(as, 0);
+          }
+          sqlite3_finalize(as);
+          if (!found || deleted) allowed = false;
+          else if (auth) {
+            const bool owns = uid > 0 && has_owner && owner == uid;
+            if (!actor->can_archive_read_all && !owns) allowed = false;
+            if (allowed && !(actor->can_archive_reprint_all || (owns && actor->can_archive_reprint_own))) allowed = false;
+          }
+        }
+      } else if (q.has_library_file) {
+        sqlite3_stmt *ls = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT created_by_id, deleted_at FROM library_files WHERE id = ?1;", -1, &ls, nullptr) != SQLITE_OK) allowed = false;
+        else {
+          sqlite3_bind_int64(ls, 1, q.library_file_id);
+          bool found = false, deleted = false, has_owner = false; int64_t owner = 0;
+          if (sqlite3_step(ls) == SQLITE_ROW) {
+            found = true;
+            deleted = sqlite3_column_type(ls, 1) != SQLITE_NULL;
+            has_owner = sqlite3_column_type(ls, 0) != SQLITE_NULL;
+            owner = sqlite3_column_int64(ls, 0);
+          }
+          sqlite3_finalize(ls);
+          if (!found || deleted) allowed = false;
+          else if (auth && !actor->can_library_read_all && !(uid > 0 && has_owner && owner == uid)) allowed = false;
+        }
+      }
+      if (!allowed) continue;
+      bool manual_start = q.manual_start;
+      if (q.filament_short || q.has_waiting) manual_start = false;
+      if (review_required_for(actor)) manual_start = true;
+      const char *sql =
+          "INSERT INTO print_queue (printer_id, target_model, target_location, required_filament_types, waiting_reason, "
+          "archive_id, library_file_id, cost_center_id, estimated_cost, project_id, batch_id, position, scheduled_time, "
+          "manual_start, require_previous_success, auto_off_after, skip_filament_check, ams_mapping, slicer_ams_mapping, filament_overrides, "
+          "plate_id, print_time_seconds, been_jumped, gcode_injection, dispatch_attempts, cleanup_library_after_dispatch, "
+          "bed_levelling, flow_cali, vibration_cali, layer_inspect, timelapse, use_ams, nozzle_offset_cali, confirm_outcome, "
+          "clears_plate, preheat_override, preheat_chamber_target_override, preheat_note, label, status, started_at, "
+          "completed_at, error_message, created_by_id) "
+          "SELECT CASE WHEN target_model IS NOT NULL THEN NULL ELSE printer_id END, target_model, target_location, "
+          "required_filament_types, NULL, archive_id, library_file_id, cost_center_id, estimated_cost, project_id, NULL, ?, NULL, ?, "
+          "require_previous_success, auto_off_after, CASE WHEN target_model IS NOT NULL THEN 0 ELSE skip_filament_check END, CASE WHEN target_model IS NOT NULL THEN NULL ELSE ams_mapping END, "
+          "slicer_ams_mapping, filament_overrides, plate_id, print_time_seconds, 0, gcode_injection, 0, "
+          "cleanup_library_after_dispatch, bed_levelling, flow_cali, vibration_cali, layer_inspect, timelapse, use_ams, "
+          "nozzle_offset_cali, confirm_outcome, clears_plate, preheat_override, preheat_chamber_target_override, preheat_note, "
+          "label, 'pending', NULL, NULL, NULL, ? FROM print_queue WHERE id = ?;";
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) { db_ok = false; break; }
+      sqlite3_bind_int64(st, 1, position);
+      sqlite3_bind_int(st, 2, manual_start ? 1 : 0);
+      if (uid > 0) sqlite3_bind_int64(st, 3, uid); else sqlite3_bind_null(st, 3);
+      sqlite3_bind_int64(st, 4, id);
+      const bool inserted = sqlite3_step(st) == SQLITE_DONE;
+      sqlite3_finalize(st);
+      if (!inserted) { db_ok = false; break; }
+      created.push_back(sqlite3_last_insert_rowid(db));
+      position++;
+    }
+  }
+  if (db_ok) db_ok = sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
+  if (!db_ok) {
+    sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    return status_error(500, "Failed to duplicate queue items", status);
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON *arr = cJSON_CreateArray();
+  for (int64_t cid : created) cJSON_AddItemToArray(arr, cJSON_CreateNumber(static_cast<double>(cid)));
+  cJSON_AddItemToObject(o, "created_ids", arr);
+  cJSON_AddNumberToObject(o, "skipped_count", static_cast<double>(unique_ids.size() - created.size()));
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
 cJSON *bam_queue_delete_json(int64_t item_id, const bam_queue_actor_t *actor, bool can_modify_all, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);

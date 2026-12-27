@@ -384,6 +384,16 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   row updates, exact `Updated N items[, skipped ...]` message/count response; simulator +
   `tests/test_simulator_queue_bulk.py` (queue duplicate/batches/variants/todo/history,
   realtime queue toasts and billing storage deferred)
+- [x] Queue duplicate (`POST /api/v1/queue/duplicate`; schema stays v15 / 30 tables):
+  `queue:create` gate, 1..500 integer `item_ids` (extra fields ignored, deduped in order),
+  visibility via queue read-all/read-own ownership, duplicable statuses (`pending`, `printing`,
+  `completed`, `failed`, `cancelled`, `skipped`), active archive/library + read/reprint
+  permission checks, skipped cleanup-without-archive rows, SQL clone at max(position)+1 with
+  copied file/target/printer/print-options/mappings/overrides/label, fresh `pending` run with
+  cleared schedule/run/error fields, model-target jobs dropping scheduler-picked
+  printer/ams_mapping/skip_filament_check, held-job `manual_start` reset and review forcing,
+  `created_ids` + `skipped_count` over unique ids; simulator +
+  `tests/test_simulator_queue_duplicate.py` (batches, variants, budgets, announcements deferred)
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

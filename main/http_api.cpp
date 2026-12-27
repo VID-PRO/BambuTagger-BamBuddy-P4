@@ -2548,6 +2548,8 @@ void queue_actor_from(const std::string &authorization, const std::string &api_k
   actor->can_library_read_all = request_caller_can(authorization, api_key, "library:read_all");
   actor->can_start_unreviewed = request_caller_can(authorization, api_key, "queue:start_unreviewed");
   actor->can_queue_update_all = request_caller_can(authorization, api_key, "queue:update_all");
+  actor->can_queue_read_all = request_caller_can(authorization, api_key, "queue:read_all");
+  actor->can_queue_read_own = request_caller_can(authorization, api_key, "queue:read_own");
   actor->can_clear_plate = request_caller_can(authorization, api_key, "printers:clear_plate");
 }
 
@@ -2563,6 +2565,8 @@ void queue_actor_from_access(httpd_req_t *req, const OwnershipAccess &access, ba
   const std::string api_key = get_header(req, "X-API-Key");
   actor->can_start_unreviewed = request_caller_can(authorization, api_key, "queue:start_unreviewed");
   actor->can_queue_update_all = request_caller_can(authorization, api_key, "queue:update_all");
+  actor->can_queue_read_all = request_caller_can(authorization, api_key, "queue:read_all");
+  actor->can_queue_read_own = request_caller_can(authorization, api_key, "queue:read_own");
   actor->can_clear_plate = request_caller_can(authorization, api_key, "printers:clear_plate");
 }
 
@@ -2673,6 +2677,21 @@ esp_err_t queue_delete_handler(httpd_req_t *req) {
   queue_actor_from_access(req, access, &actor);
   int status = 500;
   cJSON *resp = bam_queue_delete_json(id, &actor, access.read_all, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t queue_duplicate_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"queue:create"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_queue_actor_t actor = {};
+  queue_actor_from(get_header(req, "Authorization"), get_header(req, "X-API-Key"), caller, &actor);
+  int status = 500;
+  cJSON *resp = bam_queue_duplicate_json(doc, &actor, &status);
+  cJSON_Delete(doc);
   return send_api_result(req, resp, status, false);
 }
 
@@ -3841,6 +3860,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/queue", HTTP_POST, queue_create_handler);
   register_uri(s_httpd, "/api/v1/queue/", HTTP_POST, queue_create_handler);
   register_uri(s_httpd, "/api/v1/queue/reorder", HTTP_POST, queue_reorder_handler);
+  register_uri(s_httpd, "/api/v1/queue/duplicate", HTTP_POST, queue_duplicate_handler);
   register_uri(s_httpd, "/api/v1/queue/*", HTTP_GET, queue_get_handler);
   register_uri(s_httpd, "/api/v1/queue/*", HTTP_POST, queue_post_handler);
   register_uri(s_httpd, "/api/v1/queue/*", HTTP_PATCH, queue_patch_handler);
