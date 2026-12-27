@@ -137,6 +137,14 @@ PlatesResult extract_plates(const uint8_t *data, size_t len);
 // Reads `Metadata/plate_<plate_index>.png` verbatim (2 MiB cap).
 bool extract_plate_thumbnail(const uint8_t *data, size_t len, int64_t plate_index, std::vector<uint8_t> *out);
 
+// GET /archives/{id}/plate-preview: slicer plate image heuristic mirroring
+// upstream: plate number from the first `<plate>`'s `<metadata key="index"
+// value="N">` in Metadata/slice_info.config (invalid/missing -> 1); candidates
+// Metadata/plate_<n>.png, Metadata/plate_1.png, Metadata/thumbnail.png, then
+// any Metadata/plate_*.png without "_small" in ZIP order.
+enum class PlatePreviewResult { kOk, kInvalidZip, kNotFound };
+PlatePreviewResult extract_plate_preview(const uint8_t *data, size_t len, std::vector<uint8_t> *out);
+
 // GET /archives/{id}/capabilities: mesh presence in any *.model member
 // (contains <mesh or <vertex), any *.gcode member, project-settings build
 // volume (default 256 each side) and filament colors (used slice_info

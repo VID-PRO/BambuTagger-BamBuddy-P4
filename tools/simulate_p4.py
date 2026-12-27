@@ -8935,6 +8935,34 @@ def archives_runs(archive_id: int) -> tuple[int, object]:
     return 200, {"items": items, "total": len(items), "deleted_archive_ids": []}
 
 
+def _3mf_plate_preview(content: bytes) -> tuple[int, object]:
+    try:
+        with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
+            names = zf.namelist()
+            plate_num = 1
+            if "Metadata/slice_info.config" in names:
+                try:
+                    root = ET.fromstring(zf.read("Metadata/slice_info.config").decode("utf-8"))
+                    elem = root.find(".//plate/metadata[@key='index']")
+                    if elem is not None:
+                        plate_num = int(elem.get("value", "1"))
+                except Exception:
+                    pass
+            for path in (f"Metadata/plate_{plate_num}.png", "Metadata/plate_1.png",
+                         "Metadata/thumbnail.png"):
+                if path in names:
+                    return 200, zf.read(path)
+            for name in names:
+                if (name.startswith("Metadata/plate_") and name.endswith(".png")
+                        and "_small" not in name):
+                    return 200, zf.read(name)
+            return 404, {"detail": "No plate preview found in 3MF file"}
+    except zipfile.BadZipFile:
+        return 400, {"detail": "Invalid 3MF file"}
+    except Exception as exc:
+        return 500, {"detail": f"Error extracting plate preview: {exc}"}
+
+
 def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -14800,6 +14828,54 @@ class Handler(BaseHTTPRequestHandler):
                     "Cache-Control": "no-cache, must-revalidate",
                     "ETag": f'"{res["mtime"]}"',
                 })
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "plate-preview":
+                archive_id = int(segs[0])
+                con = db_connect()
+                try:
+                    auth_on = _is_auth_enabled(con)
+                finally:
+                    con.close()
+                if not auth_on:
+                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                else:
+                    token = params.get("token", "")
+                    if token:
+                        username = verify_media_token(token)
+                        if not username:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        con = db_connect()
+                        try:
+                            user = _load_user(con, "username", username)
+                        finally:
+                            con.close()
+                        if user is None or not user["is_active"]:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        if _has_permission(user, "archives:read_all"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                        elif _has_permission(user, "archives:read_own"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                        else:
+                            self._error(403, "Missing permission: archives:read_own or archives:read_all")
+                            return True
+                    else:
+                        access = ownership("archives:read_all", "archives:read_own")
+                        if access is None:
+                            return True
+                        caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                status, res = archives_read_file(archive_id, False)
+                if status != 200:
+                    self._result(status, res) if status == 503 else self._error(404, "File not found")
+                    return True
+                status, body = _3mf_plate_preview(res["bytes"])
+                if status != 200:
+                    self._result(status, body)
+                    return True
+                send_binary(body, "image/png", {})
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "timelapse":
                 archive_id = int(segs[0])

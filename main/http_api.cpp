@@ -2759,6 +2759,29 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
     return httpd_resp_send(req, csv.data(), csv.size());
   }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "plate-preview") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    std::string bytes, filename, content_type;
+    int st = 500;
+    if (!bam_archives_read_file(id, false, &bytes, &filename, &content_type, nullptr, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "File not found");
+    }
+    std::vector<uint8_t> image;
+    const bamthreemf::PlatePreviewResult pr =
+        bamthreemf::extract_plate_preview(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), &image);
+    if (pr == bamthreemf::PlatePreviewResult::kInvalidZip) return send_error_json(req, 400, "Invalid 3MF file");
+    if (pr == bamthreemf::PlatePreviewResult::kNotFound) {
+      return send_error_json(req, 404, "No plate preview found in 3MF file");
+    }
+    httpd_resp_set_type(req, "image/png");
+    return httpd_resp_send(req, reinterpret_cast<const char *>(image.data()), image.size());
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "timelapse") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

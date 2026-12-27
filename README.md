@@ -530,6 +530,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   catalogue/default rate pricing, half-up rounding, latest completed run mirror, Spoolman
   preserve mode, `archives:update_all` gate; simulator +
   `tests/test_simulator_archive_recalculate_costs.py`
+- [x] Archive plate preview (`GET /api/v1/archives/{id}/plate-preview`): slice_info plate
+  index selection with fallbacks to plate_1/thumbnail/any non-small plate PNG,
+  invalid-ZIP/not-found errors and media-token gate; simulator +
+  `tests/test_simulator_archive_plate_preview.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

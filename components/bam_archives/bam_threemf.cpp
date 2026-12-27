@@ -1679,6 +1679,60 @@ bool extract_plate_thumbnail(const uint8_t *data, size_t len, int64_t plate_inde
 
 
 
+PlatePreviewResult extract_plate_preview(const uint8_t *data, size_t len, std::vector<uint8_t> *out) {
+  if (out == nullptr) return PlatePreviewResult::kNotFound;
+  out->clear();
+  if (data == nullptr || len < 22) return PlatePreviewResult::kInvalidZip;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return PlatePreviewResult::kInvalidZip;
+  int plate_num = 1;
+  if (const ZipEntry *se = index.find("Metadata/slice_info.config")) {
+    std::vector<uint8_t> bytes;
+    if (se->uncomp_size > 0 && extract_entry(index, *se, 4 * 1024 * 1024, bytes)) {
+      const std::string xml = text_of(bytes);
+      const size_t plate_pos = xml.find("<plate");
+      if (plate_pos != std::string::npos) {
+        const size_t plate_end = xml.find("</plate>", plate_pos);
+        const size_t limit = plate_end == std::string::npos ? xml.size() : plate_end;
+        size_t pos = plate_pos;
+        while ((pos = xml.find("<metadata", pos)) != std::string::npos && pos < limit) {
+          const size_t tag_end = xml.find('>', pos);
+          if (tag_end == std::string::npos || tag_end > limit) break;
+          const std::string key = xml_attr(xml, pos, tag_end, "key");
+          const std::string value = xml_attr(xml, pos, tag_end, "value");
+          if (key == "index") {
+            char *end = nullptr;
+            const long v = strtol(value.c_str(), &end, 10);
+            if (!value.empty() && end != value.c_str() && *end == '\0') plate_num = static_cast<int>(v);
+            break;
+          }
+          pos = tag_end + 1;
+        }
+      }
+    }
+  }
+  auto try_extract = [&](const std::string &name) -> bool {
+    const ZipEntry *e = index.find(name.c_str());
+    if (e == nullptr) return false;
+    if (e->uncomp_size == 0) return false;
+    std::vector<uint8_t> bytes;
+    if (!extract_entry(index, *e, 16 * 1024 * 1024, bytes)) return false;
+    out->swap(bytes);
+    return true;
+  };
+  if (try_extract("Metadata/plate_" + std::to_string(plate_num) + ".png")) return PlatePreviewResult::kOk;
+  if (try_extract("Metadata/plate_1.png")) return PlatePreviewResult::kOk;
+  if (try_extract("Metadata/thumbnail.png")) return PlatePreviewResult::kOk;
+  for (const auto &entry : index.entries) {
+    const std::string &name = entry.first;
+    if (name.rfind("Metadata/plate_", 0) == 0 && name.size() > 4 &&
+        name.compare(name.size() - 4, 4, ".png") == 0 && name.find("_small") == std::string::npos) {
+      if (try_extract(name)) return PlatePreviewResult::kOk;
+    }
+  }
+  return PlatePreviewResult::kNotFound;
+}
+
 FilamentRequirementsResult extract_filament_requirements(const uint8_t *data, size_t len, int plate_id,
                                                          bool has_plate, bool full_slots) {
   FilamentRequirementsResult res;

@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive plate preview** (`GET /archives/{id}/plate-preview`): slicer
+      plate image heuristic with slice_info index, fallback candidates/any non-small plate,
+      invalid ZIP/not-found/missing-file errors, media-token gate; simulator +
+      `tests/test_simulator_archive_plate_preview.py`.
 - [x] **Phase 2c: recalculate archive costs** (`POST /archives/recalculate-costs`):
       filament catalogue/default-rate pricing with half-up rounding, latest completed run
       cost mirror, Spoolman preserve mode, `archives:update_all` gate; simulator +

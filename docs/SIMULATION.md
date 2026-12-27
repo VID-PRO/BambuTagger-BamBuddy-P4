@@ -329,6 +329,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   stop pending/status errors, printing cancellation offline error message + archive
   reconcile/archive_updated event, non-printing archive untouched, own-only/update-all/API-key
   gates and SD-missing paths
+- `tests/test_simulator_archive_plate_preview.py` - plate preview selection order,
+  slice_info index parsing/fallbacks, invalid/missing ZIP/file errors, media-token gates
 - `tests/test_simulator_archive_recalculate_costs.py` - filament/default-rate repricing,
   half-up rounding, latest completed run mirror, Spoolman preserve mode, permission gates
 - `tests/test_simulator_archive_stats.py` - `/archives/stats` counts/time/filament/cost/
