@@ -254,7 +254,6 @@ class LibraryTestCase(unittest.TestCase):
             ("Bad<Name>.3mf", content, 400, "Filename contains characters not allowed on printer SD cards"),
             ("CON.3mf", content, 400, "Filename contains characters not allowed on printer SD cards"),
             ("LPT1.backup.3mf", content, 400, "Filename contains characters not allowed on printer SD cards"),
-            ("file.stl", content, 400, "Only .3mf files are supported yet"),
             ("fake.3mf", b"not a zip at all", 400, INVALID_ZIP),
             ("bad.3mf", b"PK\x03\x04junk-data", 400, INVALID_ZIP),
         ):

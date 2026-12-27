@@ -461,12 +461,6 @@ bool valid_print_filename(const std::string &name, std::string *reason) {
   return true;
 }
 
-bool ends_with_ci(const std::string &s, const char *suffix) {
-  const size_t n = strlen(suffix);
-  if (s.size() < n) return false;
-  return to_lower_ascii(s.substr(s.size() - n)) == suffix;
-}
-
 constexpr const char *kInvalidZipDetail =
     "This .3mf file isn't a valid ZIP container. 3MF files are ZIP archives - either the file is corrupted or it's "
     "raw gcode renamed to .3mf. Re-export from your slicer using its 'Export Plate Sliced File' action.";
@@ -1300,6 +1294,83 @@ cJSON *bam_library_file_get_json(int64_t file_id, int *status) {
   return o;
 }
 
+int lib_b64_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+bool lib_base64_decode(const std::string &raw, std::vector<uint8_t> *out) {
+  int buf = 0, bits = 0;
+  out->clear();
+  for (unsigned char c : raw) {
+    if (c == '=') break;
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+    const int v = lib_b64_val(c);
+    if (v < 0) return false;
+    buf = (buf << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out->push_back(static_cast<uint8_t>((buf >> bits) & 0xFF));
+    }
+  }
+  return !out->empty();
+}
+
+std::vector<uint8_t> lib_gcode_thumbnail(const uint8_t *data, size_t len) {
+  const size_t cap = len < 50000 ? len : 50000;
+  const std::string text(reinterpret_cast<const char *>(data), cap);
+  bool in_thumb = false;
+  bool have_best = false;
+  int best_size = 0;
+  std::string lines;
+  std::vector<uint8_t> result;
+  size_t pos = 0;
+  while (pos <= text.size()) {
+    const size_t nl = text.find('\n', pos);
+    std::string line = nl == std::string::npos ? text.substr(pos) : text.substr(pos, nl - pos);
+    const size_t b = line.find_first_not_of(" \t\r");
+    const size_t e = line.find_last_not_of(" \t\r");
+    line = b == std::string::npos ? "" : line.substr(b, e - b + 1);
+    if (line.rfind("; thumbnail begin", 0) == 0) {
+      in_thumb = true;
+      lines.clear();
+      const size_t x = line.find('x');
+      int width = 0;
+      if (x != std::string::npos) {
+        size_t s = x;
+        while (s > 0 && std::isdigit(static_cast<unsigned char>(line[s - 1]))) s--;
+        if (s < x) width = atoi(line.substr(s, x - s).c_str());
+      }
+      best_size = width;
+    } else if (line.rfind("; thumbnail end", 0) == 0) {
+      if (in_thumb && !lines.empty()) {
+        std::vector<uint8_t> decoded;
+        if (lib_base64_decode(lines, &decoded)) {
+          if (result.empty() || (best_size > 0 && best_size <= 300 && best_size >= (have_best ? 0 : 0) &&
+                                 (!have_best || best_size > 0))) {
+            result = decoded;
+            have_best = best_size > 0 && best_size <= 300;
+          }
+        }
+      }
+      in_thumb = false;
+      lines.clear();
+    } else if (in_thumb && !line.empty() && line[0] == ';') {
+      std::string part = line.substr(1);
+      const size_t pb = part.find_first_not_of(" \t");
+      if (pb != std::string::npos) lines += part.substr(pb);
+    }
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
+  return result;
+}
+
 cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename, bool clears_plate,
                                              int64_t folder_id, const bam_library_actor_t *actor, int *status) {
   if (status != nullptr) *status = 500;
@@ -1307,49 +1378,71 @@ cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, co
   std::string reason;
   const std::string name = filename != nullptr ? base_filename(filename) : std::string();
   if (!valid_print_filename(name, &reason)) return status_error(400, reason.c_str(), status);
-  if (!ends_with_ci(name, ".3mf")) return status_error(400, "Only .3mf files are supported yet", status);
-  if (data == nullptr || len < 4 || data[0] != 'P' || data[1] != 'K' || data[2] != 3 || data[3] != 4) {
-    return status_error(400, kInvalidZipDetail, status);
-  }
-  bamthreemf::Metadata meta;
-  if (!bamthreemf::parse(data, len, &meta)) return status_error(400, kInvalidZipDetail, status);
   const bool auth_enabled = actor != nullptr && actor->auth_enabled;
   const bool can_clear = actor != nullptr && actor->clear_plate;
   if (clears_plate && auth_enabled && !can_clear) {
     return status_error(403, "Setting clears_plate requires printers:clear_plate", status);
   }
-
-  cJSON *meta_obj = cJSON_CreateObject();
-  if (meta.has_time) cJSON_AddNumberToObject(meta_obj, "print_time_seconds", static_cast<double>(meta.print_time_seconds));
-  if (meta.has_grams) cJSON_AddNumberToObject(meta_obj, "filament_used_grams", meta.filament_used_grams);
-  if (!meta.filament_type.empty()) cJSON_AddStringToObject(meta_obj, "filament_type", meta.filament_type.c_str());
-  if (!meta.filament_color.empty()) cJSON_AddStringToObject(meta_obj, "filament_color", meta.filament_color.c_str());
-  if (meta.has_layer) cJSON_AddNumberToObject(meta_obj, "layer_height", meta.layer_height);
-  if (meta.has_nozzle) cJSON_AddNumberToObject(meta_obj, "nozzle_diameter", meta.nozzle_diameter);
-  if (!meta.bed_type.empty()) cJSON_AddStringToObject(meta_obj, "bed_type", meta.bed_type.c_str());
-  if (!meta.sliced_for_model.empty()) cJSON_AddStringToObject(meta_obj, "sliced_for_model", meta.sliced_for_model.c_str());
+  const std::string lower = to_lower_ascii(name);
+  const bool is_3mf = lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".3mf") == 0;
+  const size_t dot = lower.rfind('.');
+  const std::string ext = dot == std::string::npos ? "" : lower.substr(dot);
   std::string meta_text;
-  if (cJSON_GetArraySize(meta_obj) > 0) {
-    char *printed = cJSON_PrintUnformatted(meta_obj);
-    if (printed != nullptr) {
-      meta_text = printed;
-      cJSON_free(printed);
-    }
-  }
-  cJSON_Delete(meta_obj);
-
-  unsigned char hash[32] = {};
-  mbedtls_sha256(data, len, hash, 0);
-  std::string hash_hex;
-  append_hex(hash_hex, hash, sizeof(hash));
+  std::string file_type;
+  std::string rel_file, rel_thumb;
+  std::vector<uint8_t> thumb_bytes;
   const std::string suffix = random_hex(8);
-  const std::string rel_file = "library/library_" + suffix + ".3mf";
-  std::string rel_thumb;
-  if (!meta.thumbnail_png.empty()) {
-    rel_thumb = "library/library_" + suffix + ".png";
-    if (!write_file(full_path(rel_thumb), meta.thumbnail_png.data(), meta.thumbnail_png.size())) rel_thumb.clear();
+  if (is_3mf) {
+    if (data == nullptr || len < 4 || data[0] != 'P' || data[1] != 'K' || data[2] != 3 || data[3] != 4) {
+      return status_error(400, kInvalidZipDetail, status);
+    }
+    bamthreemf::Metadata meta;
+    if (!bamthreemf::parse(data, len, &meta)) return status_error(400, kInvalidZipDetail, status);
+    cJSON *meta_obj = cJSON_CreateObject();
+    if (meta.has_time) cJSON_AddNumberToObject(meta_obj, "print_time_seconds", static_cast<double>(meta.print_time_seconds));
+    if (meta.has_grams) cJSON_AddNumberToObject(meta_obj, "filament_used_grams", meta.filament_used_grams);
+    if (!meta.filament_type.empty()) cJSON_AddStringToObject(meta_obj, "filament_type", meta.filament_type.c_str());
+    if (!meta.filament_color.empty()) cJSON_AddStringToObject(meta_obj, "filament_color", meta.filament_color.c_str());
+    if (meta.has_layer) cJSON_AddNumberToObject(meta_obj, "layer_height", meta.layer_height);
+    if (meta.has_nozzle) cJSON_AddNumberToObject(meta_obj, "nozzle_diameter", meta.nozzle_diameter);
+    if (!meta.bed_type.empty()) cJSON_AddStringToObject(meta_obj, "bed_type", meta.bed_type.c_str());
+    if (!meta.sliced_for_model.empty()) cJSON_AddStringToObject(meta_obj, "sliced_for_model", meta.sliced_for_model.c_str());
+    if (cJSON_GetArraySize(meta_obj) > 0) {
+      char *printed = cJSON_PrintUnformatted(meta_obj);
+      if (printed != nullptr) {
+        meta_text = printed;
+        cJSON_free(printed);
+      }
+    }
+    cJSON_Delete(meta_obj);
+    rel_file = "library/library_" + suffix + ".3mf";
+    if (!meta.thumbnail_png.empty()) {
+      rel_thumb = "library/library_" + suffix + ".png";
+      thumb_bytes = meta.thumbnail_png;
+    }
+    file_type = meta.has_gcode ? "gcode.3mf" : "3mf";
+  } else {
+    file_type = ext.size() > 1 ? ext.substr(1) : "unknown";
+    rel_file = "library/library_" + suffix + ext;
+    if (ext == ".gcode" && data != nullptr) {
+      thumb_bytes = lib_gcode_thumbnail(data, len);
+      if (!thumb_bytes.empty()) rel_thumb = "library/library_" + suffix + ".png";
+    } else if ((ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".webp" ||
+                ext == ".bmp" || ext == ".tiff" || ext == ".tif") && len > 0 && len < 500000) {
+      thumb_bytes.assign(data, data + len);
+      rel_thumb = "library/thumbnails/" + random_hex(16) + ext;
+    }
+    if (data == nullptr && len > 0) return status_error(400, "Invalid request body", status);
   }
   if (!write_file(full_path(rel_file), data, len)) return status_error(500, "Upload failed", status);
+  if (!rel_thumb.empty()) {
+    if (!write_file(full_path(rel_thumb), thumb_bytes.data(), thumb_bytes.size())) rel_thumb.clear();
+  }
+  unsigned char hash[32] = {};
+  const unsigned char empty_byte = 0;
+  mbedtls_sha256(data != nullptr ? data : &empty_byte, data != nullptr ? len : 0, hash, 0);
+  std::string hash_hex;
+  append_hex(hash_hex, hash, sizeof(hash));
 
   DbLock lock;
   sqlite3 *db = bam_storage_db();
@@ -1368,16 +1461,12 @@ cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, co
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db,
                            "SELECT id FROM library_files WHERE file_hash = ?1 AND deleted_at IS NULL "
-                           "ORDER BY id LIMIT 1;",
-                           -1, &st, nullptr) == SQLITE_OK) {
+                           "ORDER BY id LIMIT 1;", -1, &st, nullptr) == SQLITE_OK) {
       sqlite3_bind_text(st, 1, hash_hex.c_str(), -1, SQLITE_TRANSIENT);
       if (sqlite3_step(st) == SQLITE_ROW) duplicate_of = sqlite3_column_int64(st, 0);
       sqlite3_finalize(st);
     }
   }
-  // Upstream classify_file_type: a 3MF zip carrying plate G-code is sliced
-  // output ("gcode.3mf"), whatever its filename says.
-  const char *file_type = meta.has_gcode ? "gcode.3mf" : "3mf";
   const char *sql =
       "INSERT INTO library_files (folder_id, filename, file_path, file_type, file_size, file_hash, thumbnail_path, "
       "file_metadata, print_count, notes, clears_plate, created_by_id) "
@@ -1389,7 +1478,7 @@ cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, co
   if (folder_id > 0) sqlite3_bind_int64(st, 1, folder_id); else sqlite3_bind_null(st, 1);
   sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(st, 3, rel_file.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_text(st, 4, file_type, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 4, file_type.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_int64(st, 5, static_cast<int64_t>(len));
   sqlite3_bind_text(st, 6, hash_hex.c_str(), -1, SQLITE_TRANSIENT);
   if (!rel_thumb.empty()) sqlite3_bind_text(st, 7, rel_thumb.c_str(), -1, SQLITE_TRANSIENT);

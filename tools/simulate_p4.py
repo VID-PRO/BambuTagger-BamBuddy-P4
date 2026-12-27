@@ -10418,6 +10418,46 @@ def library_folder_delete(folder_id: int, actor: dict | None) -> tuple[int, obje
         con.close()
 
 
+_IMAGE_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif"}
+
+
+def _lib_gcode_thumbnail(content: bytes) -> bytes | None:
+    try:
+        text = content[:50000].decode("utf-8", "ignore")
+    except Exception:
+        return None
+    in_thumb = False
+    lines: list[str] = []
+    result: bytes | None = None
+    best_size = 0
+    current_size = 0
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if line.startswith("; thumbnail begin"):
+            in_thumb = True
+            lines = []
+            match = re.search(r"(\d+)x(\d+)", line)
+            current_size = int(match.group(1)) if match else 0
+            continue
+        if line.startswith("; thumbnail end"):
+            if in_thumb and lines:
+                try:
+                    decoded = base64.b64decode("".join(lines))
+                    if result is None or (0 < current_size <= 300 and current_size >= best_size):
+                        result = decoded
+                        best_size = current_size if current_size <= 300 else 0
+                except Exception:
+                    pass
+            in_thumb = False
+            lines = []
+            continue
+        if in_thumb and line.startswith(";"):
+            part = line[1:].strip()
+            if part:
+                lines.append(part)
+    return result
+
+
 def library_file_create(content: bytes, filename: str, clears_plate: bool, folder_id: int | None,
                         actor: dict | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
@@ -10426,29 +10466,47 @@ def library_file_create(content: bytes, filename: str, clears_plate: bool, folde
     good, reason = _lib_valid_filename(base)
     if not good:
         return 400, {"detail": reason}
-    if not base.lower().endswith(".3mf"):
-        return 400, {"detail": "Only .3mf files are supported yet"}
-    if len(content) < 4 or content[:4] != b"PK\x03\x04":
-        return 400, {"detail": _LIB_INVALID_ZIP}
-    meta = _archive_parse_3mf(content)
-    if meta is None:
-        return 400, {"detail": _LIB_INVALID_ZIP}
     if clears_plate and actor and actor.get("auth_enabled") and not actor.get("clear_plate"):
         return 403, {"detail": "Setting clears_plate requires printers:clear_plate"}
-    metadata = _lib_metadata(meta)
-    meta_text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) if metadata else None
-    # Upstream classify_file_type: plate G-code in the zip -> sliced output.
-    file_type = "gcode.3mf" if meta.get("has_gcode") else "3mf"
+    lower = base.lower()
+    is_3mf = lower.endswith(".3mf")
+    dot = lower.rfind(".")
+    ext = lower[dot:] if dot >= 0 else ""
+    metadata: dict | None = None
+    meta_text: str | None = None
+    file_type = "unknown"
+    thumb: bytes | None = None
     suffix = secrets.token_hex(8)
-    rel_file = f"library/library_{suffix}.3mf"
-    thumb = meta.get("thumbnail_png")
-    rel_thumb = f"library/library_{suffix}.png" if thumb else None
+    if is_3mf:
+        if len(content) < 4 or content[:4] != b"PK\x03\x04":
+            return 400, {"detail": _LIB_INVALID_ZIP}
+        meta = _archive_parse_3mf(content)
+        if meta is None:
+            return 400, {"detail": _LIB_INVALID_ZIP}
+        metadata = _lib_metadata(meta)
+        meta_text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) if metadata else None
+        file_type = "gcode.3mf" if meta.get("has_gcode") else "3mf"
+        rel_file = f"library/library_{suffix}.3mf"
+        thumb = meta.get("thumbnail_png")
+        rel_thumb = f"library/library_{suffix}.png" if thumb else None
+    else:
+        file_type = ext[1:] if ext else "unknown"
+        rel_file = f"library/library_{suffix}{ext}"
+        rel_thumb = None
+        if ext == ".gcode":
+            thumb = _lib_gcode_thumbnail(content)
+            if thumb:
+                rel_thumb = f"library/library_{suffix}.png"
+        elif ext in _IMAGE_UPLOAD_EXTS and len(content) < 500000:
+            thumb = content
+            rel_thumb = f"library/thumbnails/{secrets.token_hex(16)}{ext}"
     con = None
     try:
         storage = SIM_DATA
         (storage / "library").mkdir(parents=True, exist_ok=True)
         (storage / rel_file).write_bytes(content)
-        if thumb:
+        if thumb and rel_thumb:
+            (storage / rel_thumb).parent.mkdir(parents=True, exist_ok=True)
             (storage / rel_thumb).write_bytes(thumb)
         file_hash = hashlib.sha256(content).hexdigest()
         con = db_connect()
@@ -10479,7 +10537,6 @@ def library_file_create(content: bytes, filename: str, clears_plate: bool, folde
     finally:
         if con is not None:
             con.close()
-
 
 def library_file_update(file_id: int, payload: object, actor: dict | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
