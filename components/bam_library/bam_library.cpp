@@ -3640,4 +3640,82 @@ cJSON *bam_library_delete_photo_json(int64_t file_id, const std::string &filenam
   return o;
 }
 
+
+cJSON *bam_library_upload_preview_thumbnail_json(int64_t file_id, const uint8_t *data, size_t len,
+                                                 const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Library storage not ready", status);
+  LibRow f;
+  if (!fetch_lib_locked(db, file_id, &f)) return status_error(404, "File not found", status);
+  if (!lib_photo_ownership_ok(f, actor)) return status_error(403, "You can only update your own files", status);
+  const std::string ftype = f.file_type.empty() ? "3mf" : f.file_type;
+  if (ftype != "step" && ftype != "stp" && ftype != "pdf" && ftype != "csv" && ftype != "xlsx" &&
+      ftype != "ods") {
+    return status_error(400, "File type does not accept client-rendered thumbnails", status);
+  }
+  if (f.has_thumb && !f.thumbnail_path.empty()) {
+    cJSON *o = cJSON_CreateObject();
+    if (o == nullptr) return nullptr;
+    cJSON_AddBoolToObject(o, "updated", false);
+    if (status != nullptr) *status = 200;
+    return o;
+  }
+  if (len > 2UL * 1024UL * 1024UL) return status_error(413, "Thumbnail too large", status);
+  if (data == nullptr && len > 0) return status_error(400, "Invalid thumbnail image", status);
+  const unsigned char png_sig[] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  const bool is_png = len >= 8 && memcmp(data, png_sig, 8) == 0;
+  if (is_png) {
+    if (len < 24 || memcmp(data + 12, "IHDR", 4) != 0) {
+      return status_error(400, "Invalid thumbnail image", status);
+    }
+    const uint32_t w = (static_cast<uint32_t>(data[16]) << 24) | (static_cast<uint32_t>(data[17]) << 16) |
+                       (static_cast<uint32_t>(data[18]) << 8) | data[19];
+    const uint32_t h = (static_cast<uint32_t>(data[20]) << 24) | (static_cast<uint32_t>(data[21]) << 16) |
+                       (static_cast<uint32_t>(data[22]) << 8) | data[23];
+    if (w == 0 || h == 0) return status_error(400, "Invalid thumbnail image", status);
+    if (std::max(w, h) > 2048) return status_error(400, "Thumbnail image dimensions too large", status);
+  } else {
+    const bool is_jpeg = len >= 2 && data[0] == 0xFF && data[1] == 0xD8;
+    const bool is_gif = len >= 4 && memcmp(data, "GIF8", 4) == 0;
+    const bool is_webp = len >= 12 && memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0;
+    const bool is_bmp = len >= 2 && data[0] == 'B' && data[1] == 'M';
+    if (is_jpeg || is_gif || is_webp || is_bmp) {
+      return status_error(400, "Thumbnail must be a PNG image", status);
+    }
+    return status_error(400, "Invalid thumbnail image", status);
+  }
+  const std::string name = random_hex(16) + ".png";
+  const std::string rel = "library/thumbnails/" + name;
+  mkdir(full_path("library").c_str(), 0777);
+  mkdir(full_path("library/thumbnails").c_str(), 0777);
+  if (!write_file(full_path(rel), data, len)) return status_error(500, "Failed to store thumbnail", status);
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "UPDATE library_files SET thumbnail_path = ?1 WHERE id = ?2 AND thumbnail_path IS NULL;",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    unlink(full_path(rel).c_str());
+    return status_error(500, "Failed to store thumbnail", status);
+  }
+  sqlite3_bind_text(st, 1, rel.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(st, 2, file_id);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) {
+    unlink(full_path(rel).c_str());
+    return status_error(500, "Failed to store thumbnail", status);
+  }
+  const int changed = sqlite3_changes(db);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  if (changed == 0) {
+    unlink(full_path(rel).c_str());
+    cJSON_AddBoolToObject(o, "updated", false);
+  } else {
+    cJSON_AddBoolToObject(o, "updated", true);
+  }
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
 }  // extern "C"

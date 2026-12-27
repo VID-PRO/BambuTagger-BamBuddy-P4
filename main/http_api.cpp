@@ -1874,7 +1874,8 @@ struct MultipartFile {
 };
 
 // Extracts the `file` part from a multipart/form-data body.
-bool parse_multipart_file(const std::string &content_type, const std::string &body, MultipartFile *out) {
+bool parse_multipart_file(const std::string &content_type, const std::string &body, MultipartFile *out,
+                          const char *field_name = "file") {
   std::string boundary;
   if (!header_param(content_type, "boundary", boundary) || boundary.empty()) return false;
   const std::string delim = "--" + boundary;
@@ -1899,7 +1900,7 @@ bool parse_multipart_file(const std::string &content_type, const std::string &bo
       if (cd_end == std::string::npos) cd_end = headers.size();
       const std::string disp = headers.substr(cd_pos, cd_end - cd_pos);
       std::string name, filename;
-      if (header_param(disp, "name", name) && name == "file" && header_param(disp, "filename", filename)) {
+      if (header_param(disp, "name", name) && name == field_name && header_param(disp, "filename", filename)) {
         out->found = true;
         out->filename = filename;
         out->data = body.data() + data_start;
@@ -5303,6 +5304,30 @@ esp_err_t archives_purge_settings_put_handler(httpd_req_t *req) {
 esp_err_t library_files_slicer_token_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "preview-thumbnail") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+    bam_library_actor_t actor = {};
+    library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+    if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+    constexpr size_t kThumbMultipartCap = 3UL * 1024UL * 1024UL;
+    if (static_cast<size_t>(req->content_len) > kThumbMultipartCap) {
+      return send_error_json(req, 413, "Thumbnail too large");
+    }
+    std::string body;
+    if (!read_body_limit(req, kThumbMultipartCap, body)) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    MultipartFile part;
+    if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part, "thumbnail") || !part.found) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    int status = 500;
+    cJSON *resp = bam_library_upload_preview_thumbnail_json(id, reinterpret_cast<const uint8_t *>(part.data),
+                                                            part.size, &actor, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "photos") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

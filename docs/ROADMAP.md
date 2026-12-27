@@ -224,6 +224,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: library preview thumbnails** (`POST
+      /api/v1/library/files/{id}/preview-thumbnail`): client-rendered PNG validation,
+      `library/thumbnails/<32hex>.png` one-time storage, file-type/ownership gates; simulator +
+      `tests/test_simulator_library_preview_thumbnail.py`.
 - [x] **Phase 2c: cross-model queue variants** (`print_queue_variants`, schema v22 / 35
       tables): `POST /queue` `variants` parsing/validation/resolution, first-model mirror,
       per-candidate plate/AMS/nozzle/overrides/requirements/clears plate, quantity copies

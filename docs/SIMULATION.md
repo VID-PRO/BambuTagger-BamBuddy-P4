@@ -320,6 +320,9 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
   per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
   cloning + candidate-file read gates, library-read ownership
+- `tests/test_simulator_library_preview_thumbnail.py` - client preview thumbnail PNG
+  validation/dimensions/size, one-time storage under library/thumbnails, updated flags,
+  file-type and permission gates
 - `tests/test_simulator_library_photos.py` - library photo upload/GET/DELETE, extension and
   10 MB limits, stored paths, response photos/photo_count, media-token and ownership gates
 - `tests/test_simulator_queue_batches.py` - batch create/list/get/patch/delete/ungroup/dispatch,

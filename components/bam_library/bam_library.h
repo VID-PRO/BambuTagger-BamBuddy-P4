@@ -64,6 +64,10 @@ bool bam_library_get_photo(int64_t file_id, const std::string &filename, std::st
                            std::string *content_type, int *status);
 cJSON *bam_library_delete_photo_json(int64_t file_id, const std::string &filename,
                                      const bam_library_actor_t *actor, int *status);
+// POST /library/files/{id}/preview-thumbnail: client-rendered PNG preview for
+// non-3MF file types (step/stp/pdf/csv/xlsx/ods) when no thumbnail exists yet.
+cJSON *bam_library_upload_preview_thumbnail_json(int64_t file_id, const uint8_t *data, size_t len,
+                                                 const bam_library_actor_t *actor, int *status);
 
 // ---- folders ---------------------------------------------------------------
 

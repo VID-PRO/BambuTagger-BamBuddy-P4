@@ -546,6 +546,9 @@ batches implemented; library-file sources since the library slice)
   groups by hash/owner/project, busy/recent/running/queued and conflicting-file skips,
   run/queue/folder moves, photo merge, flattened aliases, soft-delete; simulator +
   `tests/test_simulator_archive_merge.py`
+- [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
+  client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
+  file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
 - [x] Cross-model queue variants (`print_queue_variants`, schema v22 / 35 tables): `POST
   /api/v1/queue` `variants` validation/resolution, per-candidate settings/requirements,
   first-model item mirror, quantity copies + auto-batch, response variant summaries;

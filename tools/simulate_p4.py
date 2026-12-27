@@ -9592,6 +9592,69 @@ def library_delete_photo(file_id: int, filename: str, caller: dict, is_all: bool
         con.close()
 
 
+_CLIENT_THUMBNAIL_TYPES = {"step", "stp", "pdf", "csv", "xlsx", "ods"}
+_CLIENT_THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024
+_CLIENT_THUMBNAIL_MAX_EDGE = 2048
+
+
+def _png_dimensions(content: bytes) -> tuple[int, int] | None:
+    if len(content) < 24 or content[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    if content[12:16] != b"IHDR":
+        return None
+    width = int.from_bytes(content[16:20], "big")
+    height = int.from_bytes(content[20:24], "big")
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def library_upload_preview_thumbnail(file_id: int, content: bytes, caller: dict,
+                                      is_all: bool) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _lib_row(con, file_id)
+        if row is None:
+            return 404, {"detail": "File not found"}
+        if not is_all:
+            uid = int(caller.get("user_id") or 0) if caller.get("has_user") else 0
+            if uid <= 0 or row["created_by_id"] is None or int(row["created_by_id"]) != uid:
+                return 403, {"detail": "You can only update your own files"}
+        if (row["file_type"] or "3mf") not in _CLIENT_THUMBNAIL_TYPES:
+            return 400, {"detail": "File type does not accept client-rendered thumbnails"}
+        if row["thumbnail_path"]:
+            return 200, {"updated": False}
+        if len(content) > _CLIENT_THUMBNAIL_MAX_BYTES:
+            return 413, {"detail": "Thumbnail too large"}
+        dims = _png_dimensions(content)
+        if dims is not None:
+            if max(dims) > _CLIENT_THUMBNAIL_MAX_EDGE:
+                return 400, {"detail": "Thumbnail image dimensions too large"}
+        elif content.startswith(b"\xff\xd8") or content.startswith(b"GIF8") \
+                or (len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP") \
+                or content.startswith(b"BM"):
+            return 400, {"detail": "Thumbnail must be a PNG image"}
+        else:
+            return 400, {"detail": "Invalid thumbnail image"}
+        directory = SIM_DATA / "library" / "thumbnails"
+        directory.mkdir(parents=True, exist_ok=True)
+        filename = secrets.token_hex(16) + ".png"
+        path = directory / filename
+        path.write_bytes(content)
+        rel = f"library/thumbnails/{filename}"
+        cur = con.execute("UPDATE library_files SET thumbnail_path = ? WHERE id = ? AND thumbnail_path IS NULL",
+                          (rel, file_id))
+        if cur.rowcount == 0:
+            path.unlink(missing_ok=True)
+            return 200, {"updated": False}
+        con.commit()
+        return 200, {"updated": True}
+    finally:
+        con.close()
+
+
 def _lib_row(con: sqlite3.Connection, file_id: int) -> sqlite3.Row | None:
     return con.execute(
         f"SELECT {_LIB_COLUMNS}, u.username AS u_username, fo.name AS folder_name FROM library_files f "
@@ -18563,6 +18626,40 @@ class Handler(BaseHTTPRequestHandler):
                 "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
             return True
         if method == "POST":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "preview-thumbnail":
+                file_id = int(segs[0])
+                access = ownership("library:update_all", "library:update_own")
+                if access is None:
+                    return True
+                caller, is_all = access
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                if length > 3 * 1024 * 1024:
+                    self._error(413, "Thumbnail too large")
+                    return True
+                raw = self.rfile.read(length)
+                upload = None
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " + self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                        b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                    if message.is_multipart():
+                        for part in message.get_payload():
+                            if part.get_param("name", header="content-disposition") == "thumbnail":
+                                upload = (part.get_filename(), part.get_payload(decode=True))
+                                break
+                except Exception:
+                    upload = None
+                if upload is None or upload[0] is None or upload[1] is None:
+                    self._error(400, "Invalid request body")
+                    return True
+                self._result(*library_upload_preview_thumbnail(file_id, upload[1], caller, is_all))
+                return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "photos":
                 file_id = int(segs[0])
                 access = ownership("library:update_all", "library:update_own")
