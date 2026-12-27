@@ -253,6 +253,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       extraction with project-settings fallback, project-settings build volume (256 defaults),
       invalid ZIP/missing file and visibility/read-scope paths; simulator +
       `tests/test_simulator_archive_capabilities.py`.
+- [x] **Phase 2c: archive no-3MF warning** (`GET /api/v1/archives/no-3mf-warning`,
+      `docs/ARCHIVES.md`): 30-day active archive scan of `extra_data.no_3mf_available`
+      with reason priority ranking and ownership/read scopes; simulator +
+      `tests/test_simulator_archive_warning.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

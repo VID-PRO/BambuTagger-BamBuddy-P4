@@ -1389,3 +1389,61 @@ cJSON *bam_archives_similar_json(int64_t archive_id, int64_t owner_user_id, int6
   if (status != nullptr) *status = 200;
   return arr;
 }
+
+cJSON *bam_archives_no_3mf_warning_json(int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, "Archive storage not ready", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  std::string sql =
+      "SELECT extra_data FROM print_archives WHERE created_at >= datetime('now', '-30 days') "
+      "AND deleted_at IS NULL AND extra_data IS NOT NULL";
+  if (owner_user_id > 0) sql += " AND created_by_id = ?1";
+  sql += ";";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to read archive warnings", status);
+  }
+  if (owner_user_id > 0) sqlite3_bind_int64(st, 1, owner_user_id);
+  bool has_fallback = false;
+  std::set<std::string> reasons;
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    const unsigned char *raw = sqlite3_column_text(st, 0);
+    if (raw == nullptr) continue;
+    cJSON *doc = cJSON_Parse(reinterpret_cast<const char *>(raw));
+    if (doc == nullptr) continue;
+    if (cJSON_IsObject(doc)) {
+      const cJSON *avail = cJSON_GetObjectItemCaseSensitive(doc, "no_3mf_available");
+      const bool truthy = avail != nullptr && !cJSON_IsNull(avail) && !cJSON_IsFalse(avail) &&
+                          !(cJSON_IsNumber(avail) && avail->valuedouble == 0) &&
+                          !(cJSON_IsString(avail) && (avail->valuestring == nullptr || avail->valuestring[0] == '\0')) &&
+                          !(cJSON_IsObject(avail) && cJSON_GetArraySize(avail) == 0) &&
+                          !(cJSON_IsArray(avail) && cJSON_GetArraySize(avail) == 0);
+      if (truthy) {
+        has_fallback = true;
+        const cJSON *r = cJSON_GetObjectItemCaseSensitive(doc, "no_3mf_reason");
+        if (cJSON_IsString(r) && r->valuestring != nullptr && r->valuestring[0] != '\0') reasons.insert(r->valuestring);
+      }
+    }
+    cJSON_Delete(doc);
+  }
+  sqlite3_finalize(st);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddBoolToObject(o, "has_fallback", has_fallback);
+  const char *chosen = nullptr;
+  if (has_fallback) {
+    for (const char *candidate : {"ftps_cooloff", "ftp_transfer_failed", "internal_storage", "no_external_storage",
+                                  "internal_history"}) {
+      if (reasons.count(candidate) != 0) {
+        chosen = candidate;
+        break;
+      }
+    }
+  }
+  if (chosen != nullptr) cJSON_AddStringToObject(o, "reason", chosen);
+  else cJSON_AddNullToObject(o, "reason");
+  if (status != nullptr) *status = 200;
+  return o;
+}

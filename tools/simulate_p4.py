@@ -6799,6 +6799,43 @@ def _archive_capabilities(content: bytes) -> dict:
             pass
 
 
+def archive_no_3mf_warning(owner_user_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        sql = ("SELECT extra_data FROM print_archives WHERE created_at >= datetime('now', '-30 days') "
+               "AND deleted_at IS NULL AND extra_data IS NOT NULL")
+        args: list[object] = []
+        if owner_user_id > 0:
+            sql += " AND created_by_id = ?"
+            args.append(owner_user_id)
+        rows = con.execute(sql, args).fetchall()
+    finally:
+        con.close()
+    has_fallback = False
+    reasons: set[str] = set()
+    for row in rows:
+        try:
+            extra = json.loads(row["extra_data"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(extra, dict) or not extra.get("no_3mf_available"):
+            continue
+        has_fallback = True
+        reason = extra.get("no_3mf_reason")
+        if isinstance(reason, str) and reason:
+            reasons.add(reason)
+    chosen = None
+    if has_fallback:
+        for candidate in ("ftps_cooloff", "ftp_transfer_failed", "internal_storage", "no_external_storage",
+                          "internal_history"):
+            if candidate in reasons:
+                chosen = candidate
+                break
+    return 200, {"has_fallback": has_fallback, "reason": chosen}
+
+
 def create_slicer_download_token(resource_type: str, resource_id: int) -> str:
     """Short-lived (5 min) resource-bound download token (upstream
     create_slicer_download_token; auth_ephemeral_tokens nonce=<type>:<id>)."""
@@ -12223,6 +12260,14 @@ class Handler(BaseHTTPRequestHandler):
                     "mixed_filaments": req["mixed_filaments"],
                     "variable_layer_height": req["variable_layer_height"],
                 })
+                return True
+            if len(segs) == 1 and segs[0] == "no-3mf-warning":
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                owner = 0 if read_all else (int(caller.get("user_id") or 0) if caller.get("has_user") else 0)
+                self._result(*archive_no_3mf_warning(owner))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "capabilities":
                 archive_id = int(segs[0])

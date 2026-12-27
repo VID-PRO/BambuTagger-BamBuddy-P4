@@ -60,5 +60,8 @@ cJSON *bam_archives_delete_impact_json(int64_t archive_id, int *status);
 // GET /archives/{id}/duplicates and /similar; owner_user_id 0 = all visible rows.
 cJSON *bam_archives_duplicates_json(int64_t archive_id, int64_t owner_user_id, int *status);
 cJSON *bam_archives_similar_json(int64_t archive_id, int64_t owner_user_id, int64_t limit, int *status);
+// GET /archives/no-3mf-warning: any active archive in the last 30 days (owner 0 = all) whose
+// extra_data JSON has a truthy no_3mf_available, with most-specific reason priority.
+cJSON *bam_archives_no_3mf_warning_json(int64_t owner_user_id, int *status);
 }
 #endif

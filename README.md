@@ -418,6 +418,11 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   from used `slice_info.config` filaments/mixed slots (`#00AE42` gaps) or project settings
   `filament_colour`, invalid ZIP 400/missing file 404/visibility scopes; simulator +
   `tests/test_simulator_archive_capabilities.py`
+- [x] Archive no-3MF warning (`GET /api/v1/archives/no-3mf-warning`; schema stays v15 / 30
+  tables): 30-day active archive `extra_data.no_3mf_available` detection with reason priority
+  (`ftps_cooloff` > `ftp_transfer_failed` > `internal_storage` > `no_external_storage` >
+  `internal_history`), malformed/old/deleted rows ignored, ownership/API-key read scopes;
+  simulator + `tests/test_simulator_archive_warning.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

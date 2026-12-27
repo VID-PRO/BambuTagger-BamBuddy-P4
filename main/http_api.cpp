@@ -2362,6 +2362,14 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "image/png");
     return httpd_resp_send(req, thumb.empty() ? nullptr : reinterpret_cast<const char *>(thumb.data()), thumb.size());
   }
+  if (segs.size() == 1 && segs[0] == "no-3mf-warning") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_archives_no_3mf_warning_json(access.read_all ? 0 : access.user_id, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "capabilities") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
