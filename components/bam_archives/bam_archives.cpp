@@ -537,6 +537,201 @@ cJSON *bam_archives_rebuild_search_index_json(int *status) {
   return o;
 }
 
+namespace {
+
+std::string url_quote_all(const std::string &s) {
+  static const char *hex = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+        c == '_' || c == '~') {
+      out += static_cast<char>(c);
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 0x0F];
+    }
+  }
+  return out;
+}
+
+void add_project_images(cJSON *arr, const std::vector<std::string> &paths, int64_t archive_id) {
+  for (const auto &path : paths) {
+    const size_t slash = path.find_last_of('/');
+    const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    if (name.empty()) continue;
+    cJSON *obj = cJSON_CreateObject();
+    if (obj == nullptr) continue;
+    cJSON_AddStringToObject(obj, "name", name.c_str());
+    cJSON_AddStringToObject(obj, "path", path.c_str());
+    const std::string url =
+        "/api/v1/archives/" + std::to_string(archive_id) + "/project-image/" + url_quote_all(path);
+    cJSON_AddStringToObject(obj, "url", url.c_str());
+    cJSON_AddItemToArray(arr, obj);
+  }
+}
+
+cJSON *project_page_to_json(const bamthreemf::ProjectPage &page, int64_t archive_id) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  static const char *const kKeys[] = {
+      "title",         "description",      "designer",       "designer_user_id", "license",
+      "copyright",     "creation_date",    "modification_date", "origin",        "profile_title",
+      "profile_description", "profile_cover", "profile_user_id", "profile_user_name",
+      "design_model_id", "design_profile_id", "design_region"};
+  for (const char *key : kKeys) {
+    const auto it = page.fields.find(key);
+    if (it != page.fields.end()) cJSON_AddStringToObject(o, key, it->second.c_str());
+    else cJSON_AddNullToObject(o, key);
+  }
+  cJSON *model_pics = cJSON_CreateArray();
+  cJSON *profile_pics = cJSON_CreateArray();
+  cJSON *thumbs = cJSON_CreateArray();
+  add_project_images(model_pics, page.model_pictures, archive_id);
+  add_project_images(profile_pics, page.profile_pictures, archive_id);
+  add_project_images(thumbs, page.thumbnails, archive_id);
+  cJSON_AddItemToObject(o, "model_pictures", model_pics);
+  cJSON_AddItemToObject(o, "profile_pictures", profile_pics);
+  cJSON_AddItemToObject(o, "thumbnails", thumbs);
+  return o;
+}
+
+bool load_archive_file_bytes_locked(int64_t archive_id, std::string *rel_path, std::vector<uint8_t> *bytes) {
+  ArchiveRow a;
+  {
+    DbLock lock;
+    if (bam_storage_db() == nullptr) return false;
+    if (!load_archive_by_id_locked(archive_id, a)) return false;
+  }
+  if (a.file_path.empty()) return false;
+  std::string raw;
+  if (!read_file(full_path(a.file_path), &raw)) return false;
+  if (rel_path != nullptr) *rel_path = a.file_path;
+  bytes->assign(raw.begin(), raw.end());
+  return true;
+}
+
+}  // namespace
+
+cJSON *bam_archives_project_page_json(int64_t archive_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  {
+    DbLock lock;
+    ArchiveRow a;
+    if (bam_storage_db() == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+  }
+  std::vector<uint8_t> bytes;
+  if (!load_archive_file_bytes_locked(archive_id, nullptr, &bytes)) {
+    return status_error(404, "Archive file not found", status);
+  }
+  const bamthreemf::ProjectPage page = bamthreemf::extract_project_page(bytes.data(), bytes.size());
+  cJSON *o = project_page_to_json(page, archive_id);
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_update_project_page_json(int64_t archive_id, const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  {
+    DbLock lock;
+    ArchiveRow a;
+    if (bam_storage_db() == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+  }
+  std::string rel_path;
+  std::vector<uint8_t> bytes;
+  if (!load_archive_file_bytes_locked(archive_id, &rel_path, &bytes)) {
+    return status_error(404, "Archive file not found", status);
+  }
+  std::vector<uint8_t> model;
+  if (!bamthreemf::extract_zip_entry_bytes(bytes.data(), bytes.size(), "3D/3dmodel.model",
+                                           32 * 1024 * 1024, &model)) {
+    return status_error(500, "Failed to update project page", status);
+  }
+  const std::string xml(reinterpret_cast<const char *>(model.data()), model.size());
+  std::string updated;
+  if (!bamthreemf::update_project_page_xml(xml, body, &updated)) {
+    return status_error(500, "Failed to update project page", status);
+  }
+  std::vector<uint8_t> out_bytes;
+  if (!bamthreemf::rewrite_zip_replace_entry(bytes.data(), bytes.size(), "3D/3dmodel.model",
+                                             reinterpret_cast<const uint8_t *>(updated.data()), updated.size(),
+                                             &out_bytes)) {
+    return status_error(500, "Failed to update project page", status);
+  }
+  const std::string path = full_path(rel_path);
+  const std::string tmp_path = path + ".tmp";
+  bool written = false;
+  {
+    FILE *f = std::fopen(tmp_path.c_str(), "wb");
+    if (f != nullptr) {
+      written = out_bytes.empty() || std::fwrite(out_bytes.data(), 1, out_bytes.size(), f) == out_bytes.size();
+      std::fclose(f);
+    }
+  }
+  if (!written) {
+    std::remove(tmp_path.c_str());
+    return status_error(500, "Failed to update project page", status);
+  }
+  std::remove(path.c_str());
+  if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+    std::remove(tmp_path.c_str());
+    return status_error(500, "Failed to update project page", status);
+  }
+  const bamthreemf::ProjectPage page = bamthreemf::extract_project_page(out_bytes.data(), out_bytes.size());
+  cJSON *o = project_page_to_json(page, archive_id);
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+bool bam_archives_project_image(int64_t archive_id, const std::string &image_path, std::string *bytes,
+                                std::string *content_type, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  {
+    DbLock lock;
+    ArchiveRow a;
+    if (bam_storage_db() == nullptr) {
+      if (status != nullptr) *status = 503;
+      return false;
+    }
+    if (!load_archive_by_id_locked(archive_id, a)) {
+      if (status != nullptr) *status = 404;
+      return false;
+    }
+  }
+  std::vector<uint8_t> file_bytes;
+  if (!load_archive_file_bytes_locked(archive_id, nullptr, &file_bytes)) {
+    if (status != nullptr) *status = 410;
+    return false;
+  }
+  std::vector<uint8_t> img;
+  if (!bamthreemf::extract_zip_entry_bytes(file_bytes.data(), file_bytes.size(), image_path,
+                                           16 * 1024 * 1024, &img)) {
+    if (status != nullptr) *status = 404;
+    return false;
+  }
+  bytes->assign(reinterpret_cast<const char *>(img.data()), img.size());
+  std::string ext = image_path;
+  const size_t dot = ext.rfind('.');
+  ext = dot == std::string::npos ? "" : to_lower_ascii(ext.substr(dot + 1));
+  if (ext == "png") *content_type = "image/png";
+  else if (ext == "jpg" || ext == "jpeg") *content_type = "image/jpeg";
+  else if (ext == "webp") *content_type = "image/webp";
+  else if (ext == "gif") *content_type = "image/gif";
+  else *content_type = "application/octet-stream";
+  if (status != nullptr) *status = 200;
+  return true;
+}
+
 cJSON *bam_archives_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename,
                                          bool has_printer_id, int64_t printer_id, bool prefer_filename_for_name,
                                          int64_t created_by_id, int *status) {

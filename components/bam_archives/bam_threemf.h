@@ -7,8 +7,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
+
+#include "cJSON.h"
 
 namespace bamthreemf {
 
@@ -179,5 +182,36 @@ struct FilamentRequirementsResult {
 // returns all project mixes.
 FilamentRequirementsResult extract_filament_requirements(const uint8_t *data, size_t len, int plate_id,
                                                          bool has_plate, bool full_slots);
+
+// GET /archives/{id}/project-page: metadata from `3D/3dmodel.model` with
+// `<mesh ...>...</mesh>` bodies skipped, HTML entities decoded repeatedly
+// (triple-encoded values), \xa0 normalized to spaces, last duplicate wins and
+// empty values mean absent/null. Image lists follow ZIP entry order.
+struct ProjectPage {
+  bool valid_zip = false;
+  // snake_case schema key -> decoded non-empty value; absent keys are null.
+  std::map<std::string, std::string> fields;
+  std::vector<std::string> model_pictures;
+  std::vector<std::string> profile_pictures;
+  std::vector<std::string> thumbnails;
+};
+ProjectPage extract_project_page(const uint8_t *data, size_t len);
+
+// Reads a named ZIP member verbatim (up to max_size, default 16 MiB).
+bool extract_zip_entry_bytes(const uint8_t *data, size_t len, const std::string &name, size_t max_size,
+                             std::vector<uint8_t> *out);
+
+// PATCH /archives/{id}/project-page: rewrites the ZIP replacing one member's
+// bytes. Output uses uncompressed (STORE) entries with fresh CRC32/local/central
+// headers (upstream Python zipfile would re-deflate; contents stay valid).
+bool rewrite_zip_replace_entry(const uint8_t *data, size_t len, const std::string &entry_name,
+                               const uint8_t *new_data, size_t new_len, std::vector<uint8_t> *out);
+
+// Applies upstream ProjectPageParser.update_metadata to model XML bytes:
+// updates mapped fields when present and non-null (escaped with quote=True),
+// replacing `<metadata name="XmlName"...>value</metadata>` occurrences only
+// (never adding tags or touching self-closing ones). Returns false on a
+// non-string non-null value or allocation failure.
+bool update_project_page_xml(const std::string &xml, const cJSON *updates, std::string *out);
 
 }  // namespace bamthreemf

@@ -282,6 +282,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive project page** (`GET/PATCH /archives/{id}/project-page`,
+      `GET /archives/{id}/project-image/{path}`): mesh-skipping metadata parser with repeated
+      HTML entity decoding, ZIP list images + verbatim media serving, metadata PATCH with
+      HTML-escaped replacement and ZIP rewrite, media-token/ownership gates; simulator +
+      `tests/test_simulator_archive_project_page.py`.
 - [x] **Phase 2c: archive search fallback** (`GET /archives/search`, `POST /archives/search/rebuild-index`):
       LIKE search across print_name/filename/tags/notes/designer/filament_type with
       printer/project/status/limit/offset and ownership gates, index rebuild count message;

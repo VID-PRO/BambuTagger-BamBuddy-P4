@@ -1893,5 +1893,573 @@ ArchiveCapabilities extract_capabilities(const uint8_t *data, size_t len) {
   return out;
 }
 
+namespace {
+
+bool entry_payload(const ZipIndex &index, const ZipEntry &e, const uint8_t **src, size_t *src_len) {
+  if (e.local_offset + 30 > index.len) return false;
+  const uint8_t *l = index.data + e.local_offset;
+  if (rd32(l) != kSigLocal) return false;
+  const uint16_t nlen = rd16(l + 26);
+  const uint16_t elen = rd16(l + 28);
+  const size_t data_off = static_cast<size_t>(e.local_offset) + 30 + nlen + elen;
+  if (data_off + e.comp_size > index.len) return false;
+  *src = index.data + data_off;
+  *src_len = e.comp_size;
+  return true;
+}
+
+struct MeshFilter {
+  std::string out;
+  std::string pending;
+  bool in_mesh = false;
+  bool overflow = false;
+  size_t cap = 0;
+};
+
+void mesh_filter_feed(MeshFilter &f, const uint8_t *p, size_t n) {
+  if (f.overflow) return;
+  std::string data = f.pending;
+  f.pending.clear();
+  data.append(reinterpret_cast<const char *>(p), n);
+  const std::string open_tag = "<mesh";
+  const std::string close_tag = "</mesh>";
+  size_t pos = 0;
+  while (true) {
+    if (f.in_mesh) {
+      const size_t end = data.find(close_tag, pos);
+      if (end == std::string::npos) {
+        const size_t keep = data.size() > close_tag.size() ? data.size() - close_tag.size() + 1 : 0;
+        f.pending = data.substr(std::max(pos, keep));
+        break;
+      }
+      pos = end + close_tag.size();
+      f.in_mesh = false;
+    } else {
+      const size_t start = data.find(open_tag, pos);
+      if (start == std::string::npos) {
+        const size_t keep = data.size() > open_tag.size() ? data.size() - open_tag.size() + 1 : 0;
+        const size_t k = std::max(pos, keep);
+        f.out.append(data, pos, k - pos);
+        f.pending = data.substr(k);
+        break;
+      }
+      f.out.append(data, pos, start - pos);
+      pos = start + open_tag.size();
+      f.in_mesh = true;
+    }
+    if (f.cap > 0 && f.out.size() > f.cap) {
+      f.overflow = true;
+      f.out.clear();
+      f.pending.clear();
+      return;
+    }
+  }
+  if (f.cap > 0 && f.out.size() > f.cap) {
+    f.overflow = true;
+    f.out.clear();
+    f.pending.clear();
+  }
+}
+
+int mesh_filter_cb(const void *buf, int len, void *user) {
+  MeshFilter *f = static_cast<MeshFilter *>(user);
+  mesh_filter_feed(*f, static_cast<const uint8_t *>(buf), static_cast<size_t>(len));
+  return f->overflow ? 0 : 1;
+}
+
+bool extract_model_filtered(const ZipIndex &index, const ZipEntry &e, size_t cap, std::string *out) {
+  const uint8_t *src = nullptr;
+  size_t src_len = 0;
+  if (!entry_payload(index, e, &src, &src_len)) return false;
+  MeshFilter f;
+  f.cap = cap;
+  if (e.method == 0) {
+    if (e.comp_size != e.uncomp_size) return false;
+    mesh_filter_feed(f, src, src_len);
+  } else if (e.method == 8) {
+    size_t in_len = src_len;
+    const int rc = tinfl_decompress_mem_to_callback(src, &in_len, mesh_filter_cb, &f, 0);
+    if (rc <= 0) return false;
+  } else {
+    return false;
+  }
+  if (f.overflow) return false;
+  if (!f.in_mesh) f.out += f.pending;
+  *out = std::move(f.out);
+  return true;
+}
+
+std::string html_unescape_once(const std::string &s) {
+  struct Named {
+    const char *name;
+    const char *value;
+  };
+  static const Named kNamed[] = {
+      {"amp", "&"},        {"lt", "<"},          {"gt", ">"},         {"quot", "\""},
+      {"apos", "'"},       {"nbsp", "\xC2\xA0"}, {"copy", "\xC2\xA9"}, {"reg", "\xC2\xAE"},
+      {"trade", "\xE2\x84\xA2"}, {"hellip", "\xE2\x80\xA6"}, {"mdash", "\xE2\x80\x94"},
+      {"ndash", "\xE2\x80\x93"}, {"lsquo", "\xE2\x80\x98"}, {"rsquo", "\xE2\x80\x99"},
+      {"ldquo", "\xE2\x80\x9C"}, {"rdquo", "\xE2\x80\x9D"}, {"laquo", "\xC2\xAB"},
+      {"raquo", "\xC2\xBB"}, {"bull", "\xE2\x80\xA2"}, {"middot", "\xC2\xB7"},
+      {"deg", "\xC2\xB0"}, {"plusmn", "\xC2\xB1"}, {"times", "\xC3\x97"},
+      {"divide", "\xC3\xB7"}, {"euro", "\xE2\x82\xAC"}, {"pound", "\xC2\xA3"},
+      {"yen", "\xC2\xA5"}, {"cent", "\xC2\xA2"}, {"sect", "\xC2\xA7"},
+      {"para", "\xC2\xB6"}, {"frac12", "\xC2\xBD"}, {"frac14", "\xC2\xBC"},
+      {"frac34", "\xC2\xBE"}, {"sup2", "\xC2\xB2"}, {"sup3", "\xC2\xB3"},
+      {"micro", "\xC2\xB5"}, {"acute", "\xC2\xB4"}, {"uml", "\xC2\xA8"},
+      {"or", "\xE2\x88\xA8"}, {"trans", "\xE2\x88\x87"}, {"rarr", "\xE2\x86\x92"},
+      {"larr", "\xE2\x86\x90"}, {"uarr", "\xE2\x86\x91"}, {"darr", "\xE2\x86\x93"},
+      {"harr", "\xE2\x86\x94"}, {"minus", "\xE2\x88\x92"}, {"le", "\xE2\x89\xA4"},
+      {"ge", "\xE2\x89\xA5"}, {"ne", "\xE2\x89\xA0"}, {"asymp", "\xE2\x89\x88"},
+      {"infin", "\xE2\x88\x9E"}, {"check", "\xE2\x9C\x93"}, {"cross", "\xE2\x9C\x97"},
+  };
+  auto append_utf8 = [](std::string &out, uint32_t cp) {
+    if (cp <= 0x7F) {
+      out += static_cast<char>(cp);
+    } else if (cp <= 0x7FF) {
+      out += static_cast<char>(0xC0 | (cp >> 6));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp <= 0xFFFF) {
+      out += static_cast<char>(0xE0 | (cp >> 12));
+      out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+      out += static_cast<char>(0xF0 | (cp >> 18));
+      out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+      out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+  };
+  std::string out;
+  out.reserve(s.size());
+  size_t i = 0;
+  while (i < s.size()) {
+    if (s[i] != '&') {
+      out += s[i++];
+      continue;
+    }
+    const size_t semi = s.find(';', i + 1);
+    if (semi == std::string::npos || semi - i > 32) {
+      out += s[i++];
+      continue;
+    }
+    const std::string ent = s.substr(i + 1, semi - i - 1);
+    if (!ent.empty() && ent[0] == '#') {
+      bool hex = ent.size() > 1 && (ent[1] == 'x' || ent[1] == 'X');
+      size_t k = hex ? 2 : 1;
+      uint32_t cp = 0;
+      bool any = false;
+      bool ok = true;
+      for (; k < ent.size(); k++) {
+        const char c = ent[k];
+        int d = -1;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (hex && c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (hex && c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        if (d < 0) {
+          ok = false;
+          break;
+        }
+        any = true;
+        if (cp <= 0x10FFFF) cp = cp * (hex ? 16 : 10) + static_cast<uint32_t>(d);
+      }
+      if (ok && any) {
+        if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+        append_utf8(out, cp);
+        i = semi + 1;
+        continue;
+      }
+      out += s[i++];
+      continue;
+    }
+    bool found = false;
+    for (const auto &n : kNamed) {
+      if (ent == n.name) {
+        out += n.value;
+        found = true;
+        break;
+      }
+    }
+    if (found) {
+      i = semi + 1;
+      continue;
+    }
+    out += s[i++];
+  }
+  return out;
+}
+
+std::string trim_python_strip(const std::string &s) {
+  size_t b = 0, e = s.size();
+  auto is_ws_at = [&s](size_t pos, size_t *len) -> bool {
+    const unsigned char c = static_cast<unsigned char>(s[pos]);
+    if (c <= 0x20) {
+      *len = 1;
+      return true;
+    }
+    if (c == 0xC2 && pos + 1 < s.size() && static_cast<unsigned char>(s[pos + 1]) == 0xA0) {
+      *len = 2;
+      return true;
+    }
+    return false;
+  };
+  while (b < e) {
+    size_t n = 0;
+    if (!is_ws_at(b, &n) || b + n > e) break;
+    b += n;
+  }
+  while (e > b) {
+    if (static_cast<unsigned char>(s[e - 1]) <= 0x20) {
+      e--;
+      continue;
+    }
+    if (e >= b + 2 && static_cast<unsigned char>(s[e - 2]) == 0xC2 &&
+        static_cast<unsigned char>(s[e - 1]) == 0xA0) {
+      e -= 2;
+      continue;
+    }
+    break;
+  }
+  return s.substr(b, e - b);
+}
+
+std::string decode_project_value(const std::string &raw) {
+  std::string decoded = trim_python_strip(raw);
+  for (int iter = 0; iter < 16; iter++) {
+    const std::string next = html_unescape_once(decoded);
+    if (next == decoded) break;
+    decoded = next;
+  }
+  std::string out;
+  out.reserve(decoded.size());
+  for (size_t i = 0; i < decoded.size(); i++) {
+    if (i + 1 < decoded.size() && static_cast<unsigned char>(decoded[i]) == 0xC2 &&
+        static_cast<unsigned char>(decoded[i + 1]) == 0xA0) {
+      out += ' ';
+      i++;
+    } else {
+      out += decoded[i];
+    }
+  }
+  return out;
+}
+
+std::string html_escape_quoted(const std::string &s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&#x27;"; break;
+      default: out += c; break;
+    }
+  }
+  return out;
+}
+
+bool starts_with_project_prefix(const std::string &s, const char *prefix) {
+  const size_t n = std::strlen(prefix);
+  return s.size() >= n && s.compare(0, n, prefix) == 0;
+}
+
+void append_u16(std::vector<uint8_t> &out, uint16_t v) {
+  out.push_back(static_cast<uint8_t>(v & 0xFF));
+  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+}
+
+void append_u32(std::vector<uint8_t> &out, uint32_t v) {
+  out.push_back(static_cast<uint8_t>(v & 0xFF));
+  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+  out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+  out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+}
+
+uint32_t crc32_bytes(const uint8_t *data, size_t len) {
+  static uint32_t table[256];
+  static bool ready = false;
+  if (!ready) {
+    for (uint32_t i = 0; i < 256; i++) {
+      uint32_t c = i;
+      for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+      table[i] = c;
+    }
+    ready = true;
+  }
+  uint32_t c = 0xFFFFFFFFu;
+  for (size_t i = 0; i < len; i++) c = table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
+  return c ^ 0xFFFFFFFFu;
+}
+
+}  // namespace
+
+ProjectPage extract_project_page(const uint8_t *data, size_t len) {
+  ProjectPage out;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return out;
+  out.valid_zip = true;
+  if (const ZipEntry *model = index.find("3D/3dmodel.model")) {
+    std::string xml;
+    if (extract_model_filtered(index, *model, 8 * 1024 * 1024, &xml)) {
+      struct FieldMap {
+        const char *xml_name;
+        const char *key;
+      };
+      static const FieldMap kFields[] = {
+          {"Title", "title"},
+          {"Description", "description"},
+          {"Designer", "designer"},
+          {"DesignerUserId", "designer_user_id"},
+          {"License", "license"},
+          {"Copyright", "copyright"},
+          {"CreationDate", "creation_date"},
+          {"ModificationDate", "modification_date"},
+          {"Origin", "origin"},
+          {"ProfileTitle", "profile_title"},
+          {"ProfileDescription", "profile_description"},
+          {"ProfileCover", "profile_cover"},
+          {"ProfileUserId", "profile_user_id"},
+          {"ProfileUserName", "profile_user_name"},
+          {"DesignModelId", "design_model_id"},
+          {"DesignProfileId", "design_profile_id"},
+          {"DesignRegion", "design_region"},
+      };
+      size_t from = 0;
+      while (from < xml.size()) {
+        const size_t p = xml.find("<metadata", from);
+        if (p == std::string::npos) break;
+        size_t q = p + 9;
+        if (q >= xml.size() || !std::isspace(static_cast<unsigned char>(xml[q]))) {
+          from = p + 9;
+          continue;
+        }
+        while (q < xml.size() && std::isspace(static_cast<unsigned char>(xml[q]))) q++;
+        if (xml.compare(q, 6, "name=\"") != 0) {
+          from = p + 9;
+          continue;
+        }
+        const size_t name_start = q + 6;
+        const size_t name_end = xml.find('"', name_start);
+        if (name_end == std::string::npos) break;
+        const size_t tag_end = xml.find('>', name_end);
+        if (tag_end == std::string::npos) break;
+        const size_t value_start = tag_end + 1;
+        const size_t lt = xml.find('<', value_start);
+        if (lt == std::string::npos) break;
+        if (xml.compare(lt, 11, "</metadata>") != 0) {
+          from = p + 9;
+          continue;
+        }
+        const std::string xml_name = xml.substr(name_start, name_end - name_start);
+        const std::string raw_value = xml.substr(value_start, lt - value_start);
+        for (const auto &fm : kFields) {
+          if (xml_name == fm.xml_name) {
+            const std::string decoded = decode_project_value(raw_value);
+            if (decoded.empty()) out.fields.erase(fm.key);
+            else out.fields[fm.key] = decoded;
+            break;
+          }
+        }
+        from = lt + 11;
+      }
+    }
+  }
+  const char *kModelPrefix = "Auxiliaries/Model Pictures/";
+  const char *kProfilePrefix = "Auxiliaries/Profile Pictures/";
+  const char *kThumbPrefix = "Auxiliaries/.thumbnails/";
+  for (const auto &entry : index.entries) {
+    const std::string &name = entry.first;
+    if (starts_with_project_prefix(name, kModelPrefix)) {
+      if (name.size() > std::strlen(kModelPrefix) && name.back() != '/') out.model_pictures.push_back(name);
+    } else if (starts_with_project_prefix(name, kProfilePrefix)) {
+      if (name.size() > std::strlen(kProfilePrefix) && name.back() != '/') out.profile_pictures.push_back(name);
+    } else if (starts_with_project_prefix(name, kThumbPrefix)) {
+      if (name.size() > std::strlen(kThumbPrefix) && name.back() != '/') out.thumbnails.push_back(name);
+    }
+  }
+  return out;
+}
+
+bool extract_zip_entry_bytes(const uint8_t *data, size_t len, const std::string &name, size_t max_size,
+                             std::vector<uint8_t> *out) {
+  if (out == nullptr) return false;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return false;
+  for (const auto &entry : index.entries) {
+    if (entry.first != name) continue;
+    const ZipEntry &e = entry.second;
+    if (e.uncomp_size > max_size) return false;
+    if (e.uncomp_size == 0) {
+      out->clear();
+      return true;
+    }
+    return extract_entry(index, e, max_size, *out);
+  }
+  return false;
+}
+
+bool rewrite_zip_replace_entry(const uint8_t *data, size_t len, const std::string &entry_name,
+                               const uint8_t *new_data, size_t new_len, std::vector<uint8_t> *out) {
+  if (out == nullptr) return false;
+  ZipIndex index;
+  if (!parse_zip(data, len, index) || index.entries.size() > 0xFFFF) return false;
+  struct Written {
+    std::string name;
+    uint32_t crc = 0;
+    uint32_t size = 0;
+    uint32_t offset = 0;
+  };
+  std::vector<Written> written;
+  written.reserve(index.entries.size());
+  std::vector<uint8_t> buf;
+  auto fail = [&buf]() {
+    buf.clear();
+    buf.shrink_to_fit();
+    return false;
+  };
+  for (const auto &entry : index.entries) {
+    const std::string &name = entry.first;
+    const ZipEntry &e = entry.second;
+    std::vector<uint8_t> content;
+    if (name == entry_name) {
+      if (new_len > 0xFFFFFFFFu || new_len > 32 * 1024 * 1024) return fail();
+      if (new_data != nullptr && new_len > 0) content.assign(new_data, new_data + new_len);
+    } else if (e.uncomp_size > 0) {
+      if (e.uncomp_size > 32 * 1024 * 1024 || !extract_entry(index, e, 32 * 1024 * 1024, content)) return fail();
+    }
+    if (content.size() > 0xFFFFFFFFu || name.size() > 0xFFFF) return fail();
+    Written w;
+    w.name = name;
+    w.size = static_cast<uint32_t>(content.size());
+    w.crc = crc32_bytes(content.data(), content.size());
+    w.offset = static_cast<uint32_t>(buf.size());
+    if (buf.size() + 30 + name.size() + content.size() > 0xFFFFFFFFu) return fail();
+    append_u32(buf, kSigLocal);
+    append_u16(buf, 20);
+    append_u16(buf, 0x0800);
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u16(buf, 0x21);
+    append_u32(buf, w.crc);
+    append_u32(buf, w.size);
+    append_u32(buf, w.size);
+    append_u16(buf, static_cast<uint16_t>(name.size()));
+    append_u16(buf, 0);
+    buf.insert(buf.end(), name.begin(), name.end());
+    buf.insert(buf.end(), content.begin(), content.end());
+    written.push_back(std::move(w));
+  }
+  const uint32_t cd_offset = static_cast<uint32_t>(buf.size());
+  for (const auto &w : written) {
+    if (buf.size() + 46 + w.name.size() > 0xFFFFFFFFu) return fail();
+    append_u32(buf, kSigCentral);
+    append_u16(buf, 20);
+    append_u16(buf, 20);
+    append_u16(buf, 0x0800);
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u16(buf, 0x21);
+    append_u32(buf, w.crc);
+    append_u32(buf, w.size);
+    append_u32(buf, w.size);
+    append_u16(buf, static_cast<uint16_t>(w.name.size()));
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u16(buf, 0);
+    append_u32(buf, 0);
+    append_u32(buf, w.offset);
+    buf.insert(buf.end(), w.name.begin(), w.name.end());
+  }
+  const uint32_t cd_size = static_cast<uint32_t>(buf.size()) - cd_offset;
+  append_u32(buf, kSigEocd);
+  append_u16(buf, 0);
+  append_u16(buf, 0);
+  append_u16(buf, static_cast<uint16_t>(written.size()));
+  append_u16(buf, static_cast<uint16_t>(written.size()));
+  append_u32(buf, cd_size);
+  append_u32(buf, cd_offset);
+  append_u16(buf, 0);
+  *out = std::move(buf);
+  return true;
+}
+
+bool update_project_page_xml(const std::string &xml, const cJSON *updates, std::string *out) {
+  if (updates == nullptr || !cJSON_IsObject(updates) || out == nullptr) return false;
+  struct UpdateMap {
+    const char *key;
+    const char *xml_name;
+  };
+  static const UpdateMap kUpdates[] = {
+      {"title", "Title"},
+      {"description", "Description"},
+      {"designer", "Designer"},
+      {"license", "License"},
+      {"copyright", "Copyright"},
+      {"profile_title", "ProfileTitle"},
+      {"profile_description", "ProfileDescription"},
+  };
+  std::string current = xml;
+  for (const auto &u : kUpdates) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(updates, u.key);
+    if (item == nullptr || cJSON_IsNull(item)) continue;
+    if (!cJSON_IsString(item) || item->valuestring == nullptr) return false;
+    const std::string escaped = html_escape_quoted(item->valuestring);
+    const std::string xml_name = u.xml_name;
+    std::string next;
+    next.reserve(current.size());
+    size_t pos = 0;
+    while (pos < current.size()) {
+      const size_t p = current.find("<metadata", pos);
+      if (p == std::string::npos) {
+        next.append(current, pos, std::string::npos);
+        break;
+      }
+      size_t q = p + 9;
+      bool name_ok = q < current.size() && std::isspace(static_cast<unsigned char>(current[q]));
+      while (name_ok && q < current.size() && std::isspace(static_cast<unsigned char>(current[q]))) q++;
+      if (!name_ok || current.compare(q, 6, "name=\"") != 0) {
+        next.append(current, pos, p + 9 - pos);
+        pos = p + 9;
+        continue;
+      }
+      const size_t name_start = q + 6;
+      const size_t name_end = current.find('"', name_start);
+      if (name_end == std::string::npos) {
+        next.append(current, pos, std::string::npos);
+        break;
+      }
+      if (current.compare(name_start, name_end - name_start, xml_name) != 0) {
+        next.append(current, pos, p + 9 - pos);
+        pos = p + 9;
+        continue;
+      }
+      const size_t tag_end = current.find('>', name_end);
+      if (tag_end == std::string::npos) {
+        next.append(current, pos, std::string::npos);
+        break;
+      }
+      const size_t value_start = tag_end + 1;
+      const size_t lt = current.find('<', value_start);
+      if (lt == std::string::npos) {
+        next.append(current, pos, std::string::npos);
+        break;
+      }
+      if (current.compare(lt, 11, "</metadata>") != 0) {
+        next.append(current, pos, p + 9 - pos);
+        pos = p + 9;
+        continue;
+      }
+      next.append(current, pos, value_start - pos);
+      next += escaped;
+      pos = lt;
+    }
+    current.swap(next);
+  }
+  *out = std::move(current);
+  return true;
+}
 
 }  // namespace bamthreemf

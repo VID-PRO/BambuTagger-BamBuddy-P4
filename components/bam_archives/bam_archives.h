@@ -28,6 +28,11 @@ cJSON *bam_archives_search_json(const char *q, bool has_printer_filter, int64_t 
 // POST /archives/search/rebuild-index: no FTS table exists, returns the upstream
 // message with the print_archives row count.
 cJSON *bam_archives_rebuild_search_index_json(int *status);
+// GET/PATCH /archives/{id}/project-page and GET /archives/{id}/project-image/{path}:
+// reads the stored 3MF, parses 3D/3dmodel.model metadata / Auxiliaries images,
+// and (PATCH) rewrites the 3MF ZIP with escaped metadata replacements.
+cJSON *bam_archives_project_page_json(int64_t archive_id, int *status);
+cJSON *bam_archives_update_project_page_json(int64_t archive_id, const cJSON *body, int *status);
 cJSON *bam_archives_update_json(int64_t archive_id, const cJSON *body, int *status);
 cJSON *bam_archives_delete_json(int64_t archive_id, bool purge_stats, int *status);
 cJSON *bam_archives_favorite_json(int64_t archive_id, int *status);
@@ -54,6 +59,11 @@ cJSON *bam_archives_purge_settings_put_json(const cJSON *body, int *status);
 #ifdef __cplusplus
 #include <string>
 extern "C" {
+// GET /archives/{id}/project-image/{path}: reads one ZIP member from the stored
+// 3MF; status 200 ok, 503 storage, 404 Archive not found / image not found,
+// 410 stored archive file missing.
+bool bam_archives_project_image(int64_t archive_id, const std::string &image_path, std::string *bytes,
+                                std::string *content_type, int *status);
 // Creates an archive row + stored file from raw 3MF bytes. Returns the
 // ArchiveResponse JSON (status 200) or an error body (400/422/500).
 cJSON *bam_archives_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename,

@@ -31,6 +31,7 @@ import csv
 import email
 import hashlib
 import hmac
+import html
 import io
 import json
 import math
@@ -7318,6 +7319,178 @@ def archive_purge_settings_put(payload: object) -> tuple[int, object]:
         con.close()
 
 
+# ---- Phase 2c: archive project page (3D/3dmodel.model metadata + images) ----
+
+_PROJECT_PAGE_FIELDS = {
+    "Title": "title", "Description": "description", "Designer": "designer",
+    "DesignerUserId": "designer_user_id", "License": "license", "Copyright": "copyright",
+    "CreationDate": "creation_date", "ModificationDate": "modification_date", "Origin": "origin",
+    "ProfileTitle": "profile_title", "ProfileDescription": "profile_description",
+    "ProfileCover": "profile_cover", "ProfileUserId": "profile_user_id",
+    "ProfileUserName": "profile_user_name", "DesignModelId": "design_model_id",
+    "DesignProfileId": "design_profile_id", "DesignRegion": "design_region",
+}
+_PROJECT_PAGE_UPDATE_FIELDS = {
+    "title": "Title", "description": "Description", "designer": "Designer", "license": "License",
+    "copyright": "Copyright", "profile_title": "ProfileTitle",
+    "profile_description": "ProfileDescription",
+}
+_PROJECT_PAGE_META_RE = re.compile(r'<metadata\s+name="([^"]+)"[^>]*>([^<]*)</metadata>')
+_PROJECT_IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                        "webp": "image/webp", "gif": "image/gif"}
+
+
+def _project_model_without_meshes(zf: zipfile.ZipFile) -> str:
+    out = bytearray()
+    pending = b""
+    in_mesh = False
+    with zf.open("3D/3dmodel.model") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            data = pending + chunk
+            pos = 0
+            while True:
+                if in_mesh:
+                    end = data.find(b"</mesh>", pos)
+                    if end == -1:
+                        pending = data[max(pos, len(data) - len(b"</mesh>") + 1):]
+                        break
+                    pos = end + len(b"</mesh>")
+                    in_mesh = False
+                else:
+                    start = data.find(b"<mesh", pos)
+                    if start == -1:
+                        keep = max(pos, len(data) - len(b"<mesh") + 1)
+                        out += data[pos:keep]
+                        pending = data[keep:]
+                        break
+                    out += data[pos:start]
+                    pos = start + len(b"<mesh")
+                    in_mesh = True
+    if not in_mesh:
+        out += pending
+    return bytes(out).decode("utf-8", errors="ignore")
+
+
+def project_page_parse(content: bytes, archive_id: int) -> dict:
+    result: dict = {key: None for key in _PROJECT_PAGE_FIELDS.values()}
+    result.update(model_pictures=[], profile_pictures=[], thumbnails=[])
+    try:
+        with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
+            names = zf.namelist()
+            if "3D/3dmodel.model" in names:
+                model = _project_model_without_meshes(zf)
+                for xml_name, raw in _PROJECT_PAGE_META_RE.findall(model):
+                    key = _PROJECT_PAGE_FIELDS.get(xml_name)
+                    if key is None:
+                        continue
+                    decoded = raw.strip()
+                    prev = None
+                    while prev != decoded:
+                        prev = decoded
+                        decoded = html.unescape(decoded)
+                    decoded = decoded.replace("\xa0", " ")
+                    result[key] = decoded if decoded else None
+            for name in names:
+                if name.startswith("Auxiliaries/Model Pictures/"):
+                    filename = name.split("/")[-1]
+                    if filename:
+                        result["model_pictures"].append({
+                            "name": filename, "path": name,
+                            "url": f"/api/v1/archives/{archive_id}/project-image/{quote(name, safe='')}",
+                        })
+                elif name.startswith("Auxiliaries/Profile Pictures/"):
+                    filename = name.split("/")[-1]
+                    if filename:
+                        result["profile_pictures"].append({
+                            "name": filename, "path": name,
+                            "url": f"/api/v1/archives/{archive_id}/project-image/{quote(name, safe='')}",
+                        })
+                elif name.startswith("Auxiliaries/.thumbnails/"):
+                    filename = name.split("/")[-1]
+                    if filename:
+                        result["thumbnails"].append({
+                            "name": filename, "path": name,
+                            "url": f"/api/v1/archives/{archive_id}/project-image/{quote(name, safe='')}",
+                        })
+    except Exception:
+        pass
+    return result
+
+
+def _project_archive_file(archive_id: int) -> tuple[int, Path | None, str]:
+    if not STATE.get("sd_mounted"):
+        return 503, None, "Archive storage not ready"
+    con = db_connect()
+    try:
+        row = _archive_row(con, archive_id)
+    finally:
+        con.close()
+    if row is None:
+        return 404, None, "Archive not found"
+    rel = row["file_path"]
+    path = SIM_DATA / rel if rel else None
+    if path is None or not path.is_file():
+        return 404, None, "Archive file not found"
+    return 200, path, ""
+
+
+def project_page_get(archive_id: int) -> tuple[int, object]:
+    status, path, detail = _project_archive_file(archive_id)
+    if status != 200 or path is None:
+        return status, {"detail": detail}
+    return 200, project_page_parse(path.read_bytes(), archive_id)
+
+
+def project_page_update(archive_id: int, payload: dict) -> tuple[int, object]:
+    status, path, detail = _project_archive_file(archive_id)
+    if status != 200 or path is None:
+        return status, {"detail": detail}
+    model_path = "3D/3dmodel.model"
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with zipfile.ZipFile(io.BytesIO(path.read_bytes()), "r") as zf:
+            names = zf.namelist()
+            if model_path not in names:
+                return 500, {"detail": "Failed to update project page"}
+            entries = [(item, zf.read(item)) for item in names]
+        content = dict(entries)[model_path].decode("utf-8")
+        for field, xml_name in _PROJECT_PAGE_UPDATE_FIELDS.items():
+            if field in payload and payload[field] is not None:
+                escaped = html.escape(payload[field])
+                pattern = rf'(<metadata\s+name="{xml_name}"[^>]*>)[^<]*(</metadata>)'
+                content = re.sub(pattern, lambda m: m.group(1) + escaped + m.group(2), content)
+        updated = content.encode("utf-8")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zw:
+            for item, data in entries:
+                zw.writestr(item, updated if item == model_path else data)
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return 500, {"detail": "Failed to update project page"}
+    return 200, project_page_parse(path.read_bytes(), archive_id)
+
+
+def project_page_image(archive_id: int, image_path: str) -> tuple[int, object]:
+    status, path, detail = _project_archive_file(archive_id)
+    if status != 200 or path is None:
+        return status, {"detail": detail}
+    try:
+        with zipfile.ZipFile(io.BytesIO(path.read_bytes()), "r") as zf:
+            if image_path not in zf.namelist():
+                return 404, {"detail": "Image not found in 3MF file"}
+            data = zf.read(image_path)
+    except Exception:
+        return 404, {"detail": "Image not found in 3MF file"}
+    ext = image_path.lower().rsplit(".", 1)[-1] if "." in image_path else ""
+    return 200, {"bytes": data, "content_type": _PROJECT_IMAGE_TYPES.get(ext, "application/octet-stream")}
+
+
 def archives_read_file(archive_id: int, thumbnail: bool = False) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -12310,6 +12483,62 @@ class Handler(BaseHTTPRequestHandler):
                 self._result(*archives_search(q, has_printer, printer_id, has_project, project_id, status_filter,
                                               owner, limit, offset))
                 return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "project-page":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                self._result(*project_page_get(archive_id))
+                return True
+            if len(segs) >= 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "project-image":
+                archive_id = int(segs[0])
+                con = db_connect()
+                try:
+                    auth_on = _is_auth_enabled(con)
+                finally:
+                    con.close()
+                if not auth_on:
+                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                else:
+                    token = params.get("token", "")
+                    if token:
+                        username = verify_media_token(token)
+                        if not username:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        con = db_connect()
+                        try:
+                            user = _load_user(con, "username", username)
+                        finally:
+                            con.close()
+                        if user is None or not user["is_active"]:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        if _has_permission(user, "archives:read_all"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                        elif _has_permission(user, "archives:read_own"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                        else:
+                            self._error(403, "Missing permission: archives:read_own or archives:read_all")
+                            return True
+                    else:
+                        access = ownership("archives:read_all", "archives:read_own")
+                        if access is None:
+                            return True
+                        caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                prefix = f"/api/v1/archives/{archive_id}/project-image/"
+                image_path = unquote(path[len(prefix):]) if path.startswith(prefix) else ""
+                status, res = project_page_image(archive_id, image_path)
+                if status != 200:
+                    self._result(status, res)
+                    return True
+                send_binary(res["bytes"], res["content_type"], {"Cache-Control": "max-age=3600"})
+                return True
             if segs == ["tags"]:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:
@@ -12894,6 +13123,19 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "Not Found")
             return True
         if method == "PATCH":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "project-page":
+                archive_id = int(segs[0])
+                access = ownership("archives:update_all", "archives:update_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*project_page_update(archive_id, payload))
+                return True
             if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
                 self._error(404, "Not Found")
                 return True

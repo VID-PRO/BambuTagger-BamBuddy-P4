@@ -2494,6 +2494,40 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "project-page") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    int status = 500;
+    cJSON *resp = bam_archives_project_page_json(id, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() >= 2 && parse_positive_id(segs[0], &id) && segs[1] == "project-image") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    const std::string raw_path = request_path(req);
+    const std::string prefix = "/api/v1/archives/" + segs[0] + "/project-image/";
+    std::string image_path;
+    if (raw_path.compare(0, prefix.size(), prefix) == 0) image_path = url_decode_path(raw_path.substr(prefix.size()));
+    std::string bytes, content_type;
+    int status = 500;
+    if (!bam_archives_project_image(id, image_path, &bytes, &content_type, &status)) {
+      if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
+      if (status == 410) return send_error_json(req, 404, "Archive file not found");
+      if (status == 404) return send_error_json(req, 404, "Image not found in 3MF file");
+      return send_error_json(req, 500, "Failed to read project image");
+    }
+    httpd_resp_set_type(req, content_type.c_str());
+    httpd_resp_set_hdr(req, "Cache-Control", "max-age=3600");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "qrcode") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
@@ -2777,6 +2811,20 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
 esp_err_t archives_patch_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "project-page") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_archives_update_project_page_json(id, doc, &status);
+    cJSON_Delete(doc);
+    return send_api_result(req, resp, status, false);
+  }
   if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
   OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;

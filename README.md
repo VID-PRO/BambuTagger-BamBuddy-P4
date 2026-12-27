@@ -466,6 +466,11 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   LIKE search across print_name/filename/tags/notes/designer/filament_type with
   printer/project/status/paging filters and ownership gates; rebuild-index count message;
   simulator + `tests/test_simulator_archive_search.py`
+- [x] Archive project page (`GET/PATCH /api/v1/archives/{id}/project-page`,
+  `GET /api/v1/archives/{id}/project-image/{path}`): 3D model metadata with HTML entity
+  decoding + mesh skipping, Auxiliaries image lists, media-token image serving, escaped
+  PATCH metadata rewrite of stored 3MF ZIP; simulator +
+  `tests/test_simulator_archive_project_page.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,
