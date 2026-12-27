@@ -54,7 +54,9 @@ from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+import urllib.error
+import urllib.request
+from urllib.parse import quote, unquote, urlencode, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 SIM_WEB = ROOT / "tools" / "sim_web"
@@ -849,6 +851,103 @@ CREATE TABLE IF NOT EXISTS user_otp_codes (
 CREATE INDEX IF NOT EXISTS ix_user_otp_codes_user_id ON user_otp_codes (user_id);
 INSERT INTO bam_meta (key, value) VALUES ('schema_version', '26')
   ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 26 THEN '26' ELSE value END;
+-- Phase 3: notification providers/logs/templates + user email prefs, schema_version -> '27'
+CREATE TABLE IF NOT EXISTS notification_providers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(100) NOT NULL,
+  provider_type VARCHAR(50) NOT NULL,
+  enabled BOOLEAN DEFAULT 1,
+  config TEXT NOT NULL,
+  attach_photo BOOLEAN DEFAULT 1,
+  photo_skip_events JSON,
+  on_print_start BOOLEAN DEFAULT 0,
+  on_print_complete BOOLEAN DEFAULT 1,
+  on_print_failed BOOLEAN DEFAULT 1,
+  on_print_stopped BOOLEAN DEFAULT 1,
+  on_print_progress BOOLEAN DEFAULT 0,
+  on_print_missing_spool_assignment BOOLEAN DEFAULT 0,
+  on_billing_charge_failed BOOLEAN DEFAULT 1,
+  on_printer_offline BOOLEAN DEFAULT 0,
+  on_printer_error BOOLEAN DEFAULT 0,
+  on_ai_failure_detection BOOLEAN DEFAULT 0,
+  on_filament_low BOOLEAN DEFAULT 0,
+  on_maintenance_due BOOLEAN DEFAULT 0,
+  on_ams_humidity_high BOOLEAN DEFAULT 0,
+  on_ams_temperature_high BOOLEAN DEFAULT 0,
+  on_ams_drying_complete BOOLEAN DEFAULT 0,
+  on_ams_drying_suspended BOOLEAN DEFAULT 1,
+  on_ams_ht_humidity_high BOOLEAN DEFAULT 0,
+  on_ams_ht_temperature_high BOOLEAN DEFAULT 0,
+  on_ha_sensor_alert BOOLEAN DEFAULT 0,
+  on_location_ha_sensor_alert BOOLEAN DEFAULT 0,
+  on_plate_not_empty BOOLEAN DEFAULT 1,
+  on_plate_clear_required BOOLEAN DEFAULT 0,
+  on_plate_changer_empty BOOLEAN DEFAULT 1,
+  on_print_confirm_request BOOLEAN DEFAULT 1,
+  telegram_verdict_mode VARCHAR(16) DEFAULT 'buttons',
+  on_bed_cooled BOOLEAN DEFAULT 0,
+  on_first_layer_complete BOOLEAN DEFAULT 0,
+  on_print_pause_upcoming BOOLEAN DEFAULT 0,
+  on_print_paused BOOLEAN DEFAULT 0,
+  on_app_message BOOLEAN DEFAULT 0,
+  on_stock_reorder_alert BOOLEAN DEFAULT 0,
+  on_stock_break_alert BOOLEAN DEFAULT 0,
+  on_queue_job_added BOOLEAN DEFAULT 0,
+  on_queue_job_assigned BOOLEAN DEFAULT 0,
+  on_queue_job_started BOOLEAN DEFAULT 0,
+  on_queue_job_waiting BOOLEAN DEFAULT 1,
+  on_queue_job_skipped BOOLEAN DEFAULT 1,
+  on_queue_job_failed BOOLEAN DEFAULT 1,
+  on_queue_completed BOOLEAN DEFAULT 0,
+  on_filament_out_of_stock BOOLEAN DEFAULT 0,
+  quiet_hours_enabled BOOLEAN DEFAULT 0,
+  quiet_hours_start VARCHAR(5),
+  quiet_hours_end VARCHAR(5),
+  daily_digest_enabled BOOLEAN DEFAULT 0,
+  daily_digest_time VARCHAR(5),
+  printer_id INTEGER REFERENCES printers (id) ON DELETE SET NULL,
+  last_success DATETIME,
+  last_error TEXT,
+  last_error_at DATETIME,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS notification_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider_id INTEGER NOT NULL REFERENCES notification_providers (id) ON DELETE CASCADE,
+  event_type VARCHAR(50) NOT NULL,
+  title VARCHAR(255) NOT NULL,
+  message TEXT NOT NULL,
+  success BOOLEAN DEFAULT 1,
+  error_message TEXT,
+  printer_id INTEGER,
+  printer_name VARCHAR(100),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_notification_logs_provider_id ON notification_logs (provider_id);
+CREATE INDEX IF NOT EXISTS ix_notification_logs_created_at ON notification_logs (created_at);
+CREATE TABLE IF NOT EXISTS notification_templates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_type VARCHAR(50) NOT NULL UNIQUE,
+  name VARCHAR(100) NOT NULL,
+  title_template TEXT NOT NULL,
+  body_template TEXT NOT NULL,
+  is_default BOOLEAN DEFAULT 1,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS user_email_preferences (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+  notify_print_start BOOLEAN NOT NULL DEFAULT 1,
+  notify_print_complete BOOLEAN NOT NULL DEFAULT 1,
+  notify_print_failed BOOLEAN NOT NULL DEFAULT 1,
+  notify_print_stopped BOOLEAN NOT NULL DEFAULT 1,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '27')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 27 THEN '27' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -917,6 +1016,7 @@ def init_db() -> None:
         con.executescript(AUTH_SCHEMA)
         _mfa_reset_cache()
         _mfa_migrate_legacy(con)
+        _seed_notification_templates(con)
         library_cols = {r["name"] for r in con.execute("PRAGMA table_info(library_files)")}
         if "fs_modified_at" not in library_cols:
             con.execute("ALTER TABLE library_files ADD COLUMN fs_modified_at DATETIME")
@@ -19987,6 +20087,1385 @@ def _spa_content_type(path: Path) -> str:
     return _SPA_CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")
 
 
+# ---- Phase 3: notifications, templates & user email preferences -----------
+
+NOTIFICATION_PROVIDER_TYPES = (
+    "callmebot", "ntfy", "pushover", "telegram", "email", "discord", "webhook",
+    "homeassistant", "bark", "gotify", "notify",
+)
+NOTIFICATION_PHOTO_EVENTS = (
+    "print_start", "print_complete", "print_failed", "print_stopped", "print_progress",
+    "first_layer_complete", "printer_error", "ai_failure_detection", "plate_not_empty",
+    "print_confirm_request",
+)
+NOTIFICATION_SECRET_FIELDS = {
+    "callmebot": ("apikey",),
+    "ntfy": ("auth_token",),
+    "pushover": ("user_key", "app_token"),
+    "telegram": ("bot_token",),
+    "email": ("password",),
+    "discord": ("webhook_url",),
+    "webhook": ("webhook_url", "auth_header"),
+    "bark": ("device_key",),
+    "gotify": ("app_token",),
+    "notify": ("token",),
+    "homeassistant": (),
+}
+NOTIFICATION_ALL_SECRET_FIELDS = frozenset(
+    field for fields in NOTIFICATION_SECRET_FIELDS.values() for field in fields)
+NOTIFICATION_DESTINATION_FIELDS = {
+    "email": ("smtp_server", "smtp_port", "security"),
+    "ntfy": ("server",),
+    "bark": ("server",),
+    "gotify": ("server",),
+    "webhook": ("webhook_url",),
+}
+NOTIFICATION_SENDER_DEFAULTS = {("email", "security"): "starttls"}
+NOTIFICATION_SECRET_PLACEHOLDER = "********"
+NOTIFICATION_EVENT_FLAGS = {
+    "on_print_start": False, "on_print_complete": True, "on_print_failed": True,
+    "on_print_stopped": True, "on_print_progress": False,
+    "on_print_missing_spool_assignment": False, "on_billing_charge_failed": True,
+    "on_printer_offline": False, "on_printer_error": False, "on_ai_failure_detection": False,
+    "on_filament_low": False, "on_maintenance_due": False,
+    "on_ams_humidity_high": False, "on_ams_temperature_high": False,
+    "on_ams_drying_complete": False, "on_ams_drying_suspended": True,
+    "on_ams_ht_humidity_high": False, "on_ams_ht_temperature_high": False,
+    "on_ha_sensor_alert": False, "on_location_ha_sensor_alert": False,
+    "on_plate_not_empty": True, "on_plate_clear_required": False,
+    "on_plate_changer_empty": True, "on_print_confirm_request": True,
+    "on_bed_cooled": False, "on_first_layer_complete": False,
+    "on_print_pause_upcoming": False, "on_print_paused": False,
+    "on_app_message": False, "on_stock_reorder_alert": False, "on_stock_break_alert": False,
+    "on_queue_job_added": False, "on_queue_job_assigned": False, "on_queue_job_started": False,
+    "on_queue_job_waiting": True, "on_queue_job_skipped": True, "on_queue_job_failed": True,
+    "on_queue_completed": False, "on_filament_out_of_stock": False,
+}
+_NOTIFICATION_DEFAULTS_PATH = ROOT / "components" / "bam_notifications" / "notification_defaults.json"
+
+
+def _notification_defaults() -> dict:
+    cached = STATE.get("notification_defaults")
+    if isinstance(cached, dict):
+        return cached
+    try:
+        data = json.loads(_NOTIFICATION_DEFAULTS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("templates", [])
+    data.setdefault("event_variables", {})
+    data.setdefault("photo_capable_events", [])
+    data.setdefault("sample_data", {})
+    data.setdefault("event_names", {})
+    STATE["notification_defaults"] = data
+    return data
+
+
+def _seed_notification_templates(con: sqlite3.Connection) -> None:
+    defaults = _notification_defaults()
+    for item in defaults.get("templates", []):
+        if not isinstance(item, dict):
+            continue
+        event_type = item.get("event_type")
+        name = item.get("name")
+        title = item.get("title_template")
+        body = item.get("body_template")
+        if not all(isinstance(v, str) for v in (event_type, name, title, body)):
+            continue
+        con.execute(
+            "INSERT INTO notification_templates (event_type, name, title_template, body_template, is_default, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(event_type) DO NOTHING",
+            (event_type, name, title, body),
+        )
+
+
+def _mask_config(config: dict) -> dict:
+    return {key: (NOTIFICATION_SECRET_PLACEHOLDER if key in NOTIFICATION_ALL_SECRET_FIELDS and value else value)
+            for key, value in config.items()}
+
+
+def _has_placeholder(config: dict) -> bool:
+    return any(value == NOTIFICATION_SECRET_PLACEHOLDER for value in config.values())
+
+
+def _reject_placeholder(config: dict) -> None:
+    if _has_placeholder(config):
+        raise _ValidationError(400, "Enter the secret values; nothing is stored for this provider yet")
+
+
+def _notif_same_value(a: object, b: object) -> bool:
+    return ("" if a is None else str(a)) == ("" if b is None else str(b))
+
+
+def _notif_effective(provider_type: str, config: dict, field: str) -> object:
+    if field in config:
+        return config[field]
+    return NOTIFICATION_SENDER_DEFAULTS.get((provider_type, field))
+
+
+def _merge_notification_config(stored_type: str, stored: dict, new_type: str, incoming: dict) -> dict:
+    kept = [key for key, value in incoming.items() if value == NOTIFICATION_SECRET_PLACEHOLDER]
+    if not kept:
+        return dict(incoming)
+    if new_type != stored_type:
+        raise _ValidationError(400, f"Enter {', '.join(kept)} again for the new provider type")
+    unknown = [key for key in kept if key not in NOTIFICATION_ALL_SECRET_FIELDS or not stored.get(key)]
+    if unknown:
+        raise _ValidationError(400, f"Enter {', '.join(unknown)}; there is no stored value to keep")
+    moved = [
+        field for field in NOTIFICATION_DESTINATION_FIELDS.get(stored_type, ())
+        if incoming.get(field) != NOTIFICATION_SECRET_PLACEHOLDER
+        and not _notif_same_value(_notif_effective(stored_type, incoming, field),
+                                  _notif_effective(stored_type, stored, field))
+    ]
+    if moved:
+        raise _ValidationError(400, f"Enter {', '.join(kept)} again: {', '.join(moved)} changed")
+    return {key: (stored[key] if value == NOTIFICATION_SECRET_PLACEHOLDER else value)
+            for key, value in incoming.items()}
+
+
+def _validate_notify_config(config: dict) -> None:
+    device_id = config.get("device_id")
+    token = config.get("token")
+    if not isinstance(device_id, str) or not device_id.strip() or not isinstance(token, str) or not token.strip():
+        raise _ValidationError(422, "Notify! configuration requires device_id and token")
+
+
+def _validate_notification_config_type(provider_type: str, config: dict) -> None:
+    if provider_type not in NOTIFICATION_PROVIDER_TYPES:
+        raise _ValidationError(422, "Invalid request")
+    if not isinstance(config, dict):
+        raise _ValidationError(422, "Invalid request")
+    if provider_type == "notify":
+        _validate_notify_config(config)
+
+
+def _normalize_notification_time(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _ValidationError(422, "Invalid request")
+    parts = value.split(":")
+    if len(parts) != 2:
+        raise _ValidationError(422, "Invalid request")
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise _ValidationError(422, "Invalid request") from exc
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise _ValidationError(422, "Invalid request")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _notification_bool_field(payload: dict, key: str, default: object) -> object:
+    if key not in payload:
+        return default
+    value = payload[key]
+    if value is None or not isinstance(value, bool):
+        raise _ValidationError(422, "Invalid request")
+    return value
+
+
+def _parse_notification_provider(payload: object, existing: dict | None = None) -> dict:
+    if not isinstance(payload, dict):
+        raise _ValidationError(422, "Invalid request")
+    partial = existing is not None
+    values: dict[str, object] = {}
+    if not partial or "name" in payload and payload["name"] is not None:
+        name = payload.get("name", existing.get("name") if existing else None)
+        if not isinstance(name, str) or not (1 <= len(name) <= 100):
+            raise _ValidationError(422, "Invalid request")
+        values["name"] = name
+    if not partial or "provider_type" in payload and payload["provider_type"] is not None:
+        ptype = payload.get("provider_type", existing.get("provider_type") if existing else None)
+        if ptype not in NOTIFICATION_PROVIDER_TYPES:
+            raise _ValidationError(422, "Invalid request")
+        values["provider_type"] = ptype
+    if not partial or "config" in payload and payload["config"] is not None:
+        config = payload.get("config", existing.get("config") if existing else None)
+        if not isinstance(config, dict):
+            raise _ValidationError(422, "Invalid request")
+        values["config"] = dict(config)
+    for key, default in (("enabled", True), ("attach_photo", True)):
+        if partial and (key not in payload or payload[key] is None):
+            continue
+        values[key] = _notification_bool_field(payload, key, default)
+    if not partial or ("photo_skip_events" in payload and payload["photo_skip_events"] is not None):
+        raw = payload.get("photo_skip_events", [])
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list) or not all(isinstance(v, str) and v in NOTIFICATION_PHOTO_EVENTS for v in raw):
+            raise _ValidationError(422, "Invalid request")
+        values["photo_skip_events"] = list(dict.fromkeys(raw))
+    for flag, default in NOTIFICATION_EVENT_FLAGS.items():
+        if partial and (flag not in payload or payload[flag] is None):
+            continue
+        values[flag] = _notification_bool_field(payload, flag, default)
+    if not partial or ("telegram_verdict_mode" in payload and payload["telegram_verdict_mode"] is not None):
+        mode = payload.get("telegram_verdict_mode", "buttons")
+        if mode is None:
+            mode = "buttons"
+        if mode not in ("buttons", "reactions", "both"):
+            raise _ValidationError(422, "Invalid request")
+        values["telegram_verdict_mode"] = mode
+    for key, default in (("quiet_hours_enabled", False), ("daily_digest_enabled", False)):
+        if partial and (key not in payload or payload[key] is None):
+            continue
+        values[key] = _notification_bool_field(payload, key, default)
+    for key in ("quiet_hours_start", "quiet_hours_end", "daily_digest_time"):
+        if partial and key not in payload:
+            continue
+        values[key] = _normalize_notification_time(payload.get(key))
+    if not partial or "printer_id" in payload:
+        pid = payload.get("printer_id")
+        if pid is not None and not _is_int(pid):
+            raise _ValidationError(422, "Invalid request")
+        values["printer_id"] = int(pid) if pid is not None else None
+    return values
+
+
+def _notification_provider_row(con: sqlite3.Connection, provider_id: int) -> sqlite3.Row | None:
+    return con.execute("SELECT * FROM notification_providers WHERE id = ?", (provider_id,)).fetchone()
+
+
+def _notification_provider_config(row: sqlite3.Row) -> dict:
+    try:
+        parsed = json.loads(row["config"])
+    except (TypeError, json.JSONDecodeError, KeyError):
+        parsed = {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _notification_provider_json(row: sqlite3.Row) -> dict:
+    out: dict[str, object] = {
+        "id": int(row["id"]),
+        "name": row["name"],
+        "provider_type": row["provider_type"],
+        "enabled": bool(row["enabled"]),
+        "config": _mask_config(_notification_provider_config(row)),
+        "attach_photo": bool(row["attach_photo"]),
+    }
+    try:
+        skip = json.loads(row["photo_skip_events"]) if row["photo_skip_events"] else []
+    except (TypeError, json.JSONDecodeError):
+        skip = []
+    out["photo_skip_events"] = skip if isinstance(skip, list) else []
+    for flag in NOTIFICATION_EVENT_FLAGS:
+        out[flag] = bool(row[flag]) if row[flag] is not None else False
+    out["telegram_verdict_mode"] = row["telegram_verdict_mode"] or "buttons"
+    out["quiet_hours_enabled"] = bool(row["quiet_hours_enabled"])
+    out["quiet_hours_start"] = row["quiet_hours_start"]
+    out["quiet_hours_end"] = row["quiet_hours_end"]
+    out["daily_digest_enabled"] = bool(row["daily_digest_enabled"])
+    out["daily_digest_time"] = row["daily_digest_time"]
+    out["printer_id"] = row["printer_id"]
+    out["last_success"] = _iso(row["last_success"])
+    out["last_error"] = row["last_error"]
+    out["last_error_at"] = _iso(row["last_error_at"])
+    out["created_at"] = _iso(row["created_at"])
+    out["updated_at"] = _iso(row["updated_at"])
+    return out
+
+
+def _notification_provider_visible(printer_id: object, scope: set[int] | None) -> bool:
+    if scope is None:
+        return True
+    return printer_id is not None and int(printer_id) in scope
+
+
+def _notification_ensure_target(scope: set[int] | None, printer_id: int | None) -> tuple[int, dict] | None:
+    if scope is None:
+        return None
+    if printer_id is None:
+        return 400, {"detail": "Choose one of your printers for this provider"}
+    if int(printer_id) not in scope:
+        return 404, {"detail": "Printer not found"}
+    return None
+
+
+def _notification_check_printer_exists(con: sqlite3.Connection, printer_id: int | None) -> tuple[int, dict] | None:
+    if printer_id is None:
+        return None
+    if con.execute("SELECT 1 FROM printers WHERE id = ?", (int(printer_id),)).fetchone() is None:
+        return 400, {"detail": f"Unknown printer: {int(printer_id)}"}
+    return None
+
+
+def _notification_log_add(con: sqlite3.Connection, provider_id: int, event_type: str, title: str,
+                          message: str, success: bool, error_message: str | None = None,
+                          printer_id: int | None = None, printer_name: str | None = None) -> None:
+    con.execute(
+        "INSERT INTO notification_logs (provider_id, event_type, title, message, success, error_message, "
+        "printer_id, printer_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+        (provider_id, event_type, title, message, 1 if success else 0, error_message, printer_id, printer_name),
+    )
+
+
+def _notification_render(con: sqlite3.Connection, event_type: str, variables: dict) -> tuple[str, str]:
+    row = con.execute(
+        "SELECT title_template, body_template FROM notification_templates WHERE event_type = ?",
+        (event_type,),
+    ).fetchone()
+    title_t = row["title_template"] if row is not None else "Bambuddy Test"
+    body_t = row["body_template"] if row is not None else (
+        "This is a test notification. If you see this, notifications are working!")
+    def render(text: str) -> str:
+        for key, value in variables.items():
+            text = text.replace("{" + key + "}", "" if value is None else str(value))
+        return re.sub(r"\{[a-zA-Z0-9_]+\}", "", text)
+    return render(str(title_t)), render(str(body_t))
+
+
+def _assert_safe_provider_url(url: object, label: str) -> str | None:
+    if not isinstance(url, str) or not url.strip():
+        return f"{label} URL is required"
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return f"{label} URL must be an http or https address"
+    host = parsed.hostname.lower()
+    if host in ("localhost", "::1") or host.startswith("127."):
+        return f"{label} URL must not point to a local address"
+    try:
+        import ipaddress
+        addr = ipaddress.ip_address(host)
+        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+            return f"{label} URL must not point to a private address"
+    except ValueError:
+        pass
+    return None
+
+
+def _http_notification_request(url: str, *, method: str = "POST", data: bytes | None = None,
+                               headers: dict[str, str] | None = None) -> tuple[bool, int, str]:
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read().decode("utf-8", "replace")
+            return True, resp.status, body
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            body = ""
+        return False, exc.code, body[:200]
+    except Exception as exc:  # noqa: BLE001
+        return False, 0, str(exc)
+
+
+def _deliver_notification(provider_type: str, config: dict, title: str, message: str) -> tuple[bool, str]:
+    if provider_type == "email":
+        smtp_server = str(config.get("smtp_server") or "").strip()
+        from_email = str(config.get("from_email") or "").strip()
+        to_email = str(config.get("to_email") or "").strip()
+        try:
+            smtp_port = int(config.get("smtp_port", 587))
+        except (TypeError, ValueError):
+            smtp_port = 587
+        username = str(config.get("username") or "").strip()
+        password = str(config.get("password") or "").strip()
+        security = str(config.get("security") or "starttls").strip() or "starttls"
+        auth_enabled = str(config.get("auth_enabled", "true")).lower() == "true"
+        if not all([smtp_server, from_email, to_email]):
+            return False, "SMTP server, from email, and to email are required"
+        if auth_enabled and not all([username, password]):
+            return False, "Username and password are required when authentication is enabled"
+        if security not in ("starttls", "ssl", "none"):
+            security = "starttls"
+        settings = {
+            "smtp_host": smtp_server, "smtp_port": smtp_port, "smtp_security": security,
+            "smtp_auth_enabled": auth_enabled, "smtp_username": username or None,
+            "smtp_password": password or None, "smtp_from_email": from_email, "smtp_from_name": "Bambuddy",
+        }
+        try:
+            send_email(settings, to_email, f"[Bambuddy] {title}", message)
+            return True, "Email sent successfully"
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Email error: {exc}"
+    if provider_type == "webhook":
+        url = str(config.get("webhook_url") or "").strip()
+        if not url:
+            return False, "Webhook URL is required"
+        problem = _assert_safe_provider_url(url, "Webhook")
+        if problem:
+            return False, problem
+        payload_format = str(config.get("payload_format") or "generic").strip() or "generic"
+        if payload_format == "slack":
+            payload = {"text": f"*{title}*\n{message}"}
+        else:
+            payload = {"title": title, "message": message, "source": "bambuddy"}
+        headers = {"Content-Type": "application/json"}
+        if str(config.get("auth_header") or "").strip():
+            headers["Authorization"] = str(config["auth_header"]).strip()
+        ok, status, body = _http_notification_request(
+            url, data=json.dumps(payload).encode("utf-8"), headers=headers)
+        if ok and 200 <= status < 300:
+            return True, "Message sent successfully"
+        return False, f"HTTP {status}: {body}" if status else body
+    if provider_type == "ntfy":
+        server = str(config.get("server") or "https://ntfy.sh").strip().rstrip("/")
+        topic = str(config.get("topic") or "").strip()
+        if not topic:
+            return False, "Topic is required"
+        problem = _assert_safe_provider_url(server, "ntfy server")
+        if problem:
+            return False, problem
+        headers = {"Title": title, "Content-Type": "text/plain; charset=utf-8"}
+        token = str(config.get("auth_token") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        ok, status, body = _http_notification_request(
+            f"{server}/{quote(topic, safe='')}", data=message.encode("utf-8"), headers=headers)
+        if ok and 200 <= status < 300:
+            return True, "Message sent successfully"
+        return False, f"HTTP {status}: {body}" if status else body
+    if provider_type == "discord":
+        url = str(config.get("webhook_url") or "").strip()
+        if not url:
+            return False, "Webhook URL is required"
+        if not (url.startswith("https://discord.com/api/webhooks/")
+                or url.startswith("https://discordapp.com/api/webhooks/")):
+            return False, "Invalid Discord webhook URL"
+        payload = {"embeds": [{"title": title, "description": message, "color": 0x00AE42}]}
+        ok, status, body = _http_notification_request(
+            url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
+        if ok and 200 <= status < 300:
+            return True, "Message sent successfully"
+        return False, f"HTTP {status}: {body}" if status else body
+    if provider_type == "gotify":
+        server = str(config.get("server") or "").strip().rstrip("/")
+        token = str(config.get("app_token") or "").strip()
+        if not server or not token:
+            return False, "Server URL and app token are required"
+        problem = _assert_safe_provider_url(server, "Gotify server")
+        if problem:
+            return False, problem
+        payload = {"title": title, "message": message, "priority": 5}
+        ok, status, body = _http_notification_request(
+            f"{server}/message?token={quote(token, safe='')}",
+            data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
+        if ok and 200 <= status < 300:
+            return True, "Message sent successfully"
+        return False, f"HTTP {status}: {body}" if status else body
+    if provider_type == "bark":
+        server = str(config.get("server") or "https://api.day.app").strip().rstrip("/")
+        key = str(config.get("device_key") or "").strip()
+        if not key:
+            return False, "Device key is required"
+        problem = _assert_safe_provider_url(server, "Bark server")
+        if problem:
+            return False, problem
+        payload = {"device_key": key, "title": title, "body": message}
+        ok, status, body = _http_notification_request(
+            f"{server}/push", data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"})
+        if ok and 200 <= status < 300:
+            return True, "Message sent successfully"
+        return False, f"HTTP {status}: {body}" if status else body
+    if provider_type == "telegram":
+        token = str(config.get("bot_token") or "").strip()
+        chat_id = str(config.get("chat_id") or "").strip()
+        if not token or not chat_id:
+            return False, "Bot token and chat ID are required"
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": f"{title}\n{message}"}).encode("utf-8")
+        ok, status, body = _http_notification_request(
+            f"https://api.telegram.org/bot{token}/sendMessage", data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        if ok and 200 <= status < 300:
+            return True, "Message sent successfully"
+        return False, f"HTTP {status}: {body}" if status else body
+    if provider_type == "pushover":
+        user_key = str(config.get("user_key") or "").strip()
+        app_token = str(config.get("app_token") or "").strip()
+        if not user_key or not app_token:
+            return False, "User key and app token are required"
+        data = urllib.parse.urlencode({"token": app_token, "user": user_key, "title": title,
+                                       "message": message}).encode("utf-8")
+        ok, status, body = _http_notification_request(
+            "https://api.pushover.net/1/messages.json", data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        if ok and 200 <= status < 300:
+            return True, "Message sent successfully"
+        return False, f"HTTP {status}: {body}" if status else body
+    if provider_type == "callmebot":
+        phone = str(config.get("phone") or "").strip()
+        apikey = str(config.get("apikey") or "").strip()
+        if not phone or not apikey:
+            return False, "Phone number and API key are required"
+        query = urllib.parse.urlencode({"phone": phone, "text": f"{title}\n{message}", "apikey": apikey})
+        ok, status, body = _http_notification_request(f"https://api.callmebot.com/whatsapp.php?{query}", method="GET")
+        if ok and 200 <= status < 300:
+            return True, "Message sent successfully"
+        return False, f"HTTP {status}: {body}" if status else body
+    if provider_type == "homeassistant":
+        base = str(config.get("base_url") or config.get("ha_url") or "").strip().rstrip("/")
+        token = str(config.get("token") or config.get("ha_token") or "").strip()
+        if not base or not token:
+            return False, "Home Assistant URL and token are required"
+        problem = _assert_safe_provider_url(base, "Home Assistant")
+        if problem:
+            return False, problem
+        service = str(config.get("service") or "notify.notify").strip()
+        service_path = service.replace(".", "/")
+        ok, status, body = _http_notification_request(
+            f"{base}/api/services/{service_path}",
+            data=json.dumps({"title": title, "message": message}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+        if ok and 200 <= status < 300:
+            return True, "Message sent successfully"
+        return False, f"HTTP {status}: {body}" if status else body
+    if provider_type == "notify":
+        return False, "Notify! delivery is not available on this device"
+    return False, f"Unknown provider type: {provider_type}"
+
+
+def _notification_test_message(con: sqlite3.Connection) -> tuple[str, str]:
+    return _notification_render(con, "test", {"app_name": "Bambuddy",
+                                              "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())})
+
+
+def notifications_providers_list(caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        rows = con.execute(
+            "SELECT * FROM notification_providers ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+        return 200, [_notification_provider_json(r) for r in rows
+                     if _notification_provider_visible(r["printer_id"], scope)]
+    finally:
+        con.close()
+
+
+def notifications_provider_get(caller: dict | None, provider_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        row = _notification_provider_row(con, provider_id)
+        if row is None or not _notification_provider_visible(row["printer_id"], scope):
+            return 404, {"detail": "Notification provider not found"}
+        return 200, _notification_provider_json(row)
+    finally:
+        con.close()
+
+
+def notifications_provider_create(caller: dict | None, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        values = _parse_notification_provider(payload)
+    except _ValidationError as exc:
+        return exc.status, {"detail": exc.detail}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        target_err = _notification_ensure_target(scope, values.get("printer_id"))
+        if target_err:
+            return target_err
+        printer_err = _notification_check_printer_exists(con, values.get("printer_id"))
+        if printer_err:
+            return printer_err
+        try:
+            _reject_placeholder(values["config"])
+            _validate_notification_config_type(values["provider_type"], values["config"])
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+        flags = ", ".join(NOTIFICATION_EVENT_FLAGS)
+        cols = ["name", "provider_type", "enabled", "config", "attach_photo", "photo_skip_events",
+                *NOTIFICATION_EVENT_FLAGS.keys(), "telegram_verdict_mode", "quiet_hours_enabled",
+                "quiet_hours_start", "quiet_hours_end", "daily_digest_enabled", "daily_digest_time", "printer_id"]
+        args = [values["name"], values["provider_type"], 1 if values["enabled"] else 0,
+                json.dumps(values["config"], separators=(",", ":")), 1 if values["attach_photo"] else 0,
+                json.dumps(values["photo_skip_events"], separators=(",", ":")),
+                *[1 if values[f] else 0 for f in NOTIFICATION_EVENT_FLAGS],
+                values["telegram_verdict_mode"], 1 if values["quiet_hours_enabled"] else 0,
+                values["quiet_hours_start"], values["quiet_hours_end"],
+                1 if values["daily_digest_enabled"] else 0, values["daily_digest_time"],
+                values["printer_id"]]
+        cur = con.execute(
+            f"INSERT INTO notification_providers ({', '.join(cols)}, created_at, updated_at) "
+            f"VALUES ({', '.join('?' for _ in cols)}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)", args)
+        con.commit()
+        row = _notification_provider_row(con, int(cur.lastrowid))
+        return 200, _notification_provider_json(row)
+    finally:
+        con.close()
+
+
+def notifications_provider_update(caller: dict | None, provider_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        row = _notification_provider_row(con, provider_id)
+        if row is None or not _notification_provider_visible(row["printer_id"], scope):
+            return 404, {"detail": "Notification provider not found"}
+        existing = _notification_provider_json(row)
+        try:
+            updates = _parse_notification_provider(payload, existing)
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+        if "printer_id" in updates:
+            target_err = _notification_ensure_target(scope, updates["printer_id"])
+            if target_err:
+                return target_err
+        old_type = row["provider_type"]
+        new_type = updates.get("provider_type", old_type)
+        old_config = _notification_provider_config(row)
+        if new_type != old_type and "config" not in updates:
+            return 400, {"detail": "A new provider type needs its own configuration"}
+        if "config" in updates:
+            try:
+                updates["config"] = _merge_notification_config(old_type, old_config, new_type, updates["config"])
+            except _ValidationError as exc:
+                return exc.status, {"detail": exc.detail}
+        try:
+            _validate_notification_config_type(new_type, updates.get("config", old_config))
+        except _ValidationError as exc:
+            return exc.status, {"detail": exc.detail}
+        printer_err = _notification_check_printer_exists(con, updates.get("printer_id", row["printer_id"]))
+        if printer_err:
+            return printer_err
+        if updates:
+            sets: list[str] = []
+            args: list[object] = []
+            for key, value in updates.items():
+                if key == "config":
+                    value = json.dumps(value, separators=(",", ":"))
+                elif key == "photo_skip_events":
+                    value = json.dumps(value, separators=(",", ":"))
+                elif isinstance(value, bool):
+                    value = 1 if value else 0
+                sets.append(f"{key} = ?")
+                args.append(value)
+            args.append(provider_id)
+            con.execute(
+                f"UPDATE notification_providers SET {', '.join(sets)}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                args)
+            con.commit()
+        fresh = _notification_provider_row(con, provider_id)
+        return 200, _notification_provider_json(fresh)
+    finally:
+        con.close()
+
+
+def notifications_provider_delete(caller: dict | None, provider_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        row = _notification_provider_row(con, provider_id)
+        if row is None or not _notification_provider_visible(row["printer_id"], scope):
+            return 404, {"detail": "Notification provider not found"}
+        name = row["name"]
+        con.execute("DELETE FROM notification_logs WHERE provider_id = ?", (provider_id,))
+        con.execute("DELETE FROM notification_providers WHERE id = ?", (provider_id,))
+        con.commit()
+        return 200, {"message": f"Notification provider '{name}' deleted"}
+    finally:
+        con.close()
+
+
+def notifications_provider_test(caller: dict | None, provider_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        row = _notification_provider_row(con, provider_id)
+        if row is None or not _notification_provider_visible(row["printer_id"], scope):
+            return 404, {"detail": "Notification provider not found"}
+        config = _notification_provider_config(row)
+        title, message = _notification_test_message(con)
+        success, detail = _deliver_notification(row["provider_type"], config, title, message)
+        if success:
+            con.execute("UPDATE notification_providers SET last_success = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?", (provider_id,))
+        else:
+            con.execute("UPDATE notification_providers SET last_error = ?, last_error_at = CURRENT_TIMESTAMP, "
+                        "updated_at = CURRENT_TIMESTAMP WHERE id = ?", (detail, provider_id))
+        _notification_log_add(con, provider_id, "test", title, message, success,
+                              None if success else detail, row["printer_id"], None)
+        con.commit()
+        return 200, {"success": success, "message": detail}
+    finally:
+        con.close()
+
+
+def notifications_test_config(caller: dict | None, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    provider_type = payload.get("provider_type")
+    config = payload.get("config")
+    if provider_type not in NOTIFICATION_PROVIDER_TYPES or not isinstance(config, dict):
+        return 422, {"detail": "Invalid request"}
+    attach_photo = payload.get("attach_photo", True)
+    if not isinstance(attach_photo, bool):
+        return 422, {"detail": "Invalid request"}
+    provider_id = payload.get("provider_id")
+    if provider_id is not None and not _is_int(provider_id):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        if provider_id is None:
+            try:
+                _reject_placeholder(config)
+            except _ValidationError as exc:
+                return exc.status, {"detail": exc.detail}
+        else:
+            if not _caller_has_permission(caller, "notifications:update"):
+                return 403, {"detail": "Testing a saved provider requires notifications:update"}
+            scope = _printer_scope_for_caller(con, caller)
+            row = _notification_provider_row(con, int(provider_id))
+            if row is None or not _notification_provider_visible(row["printer_id"], scope):
+                return 404, {"detail": "Notification provider not found"}
+            try:
+                config = _merge_notification_config(
+                    row["provider_type"], _notification_provider_config(row), provider_type, config)
+            except _ValidationError as exc:
+                return exc.status, {"detail": exc.detail}
+            _validate_notification_config_type(provider_type, config)
+        title, message = _notification_test_message(con)
+        success, detail = _deliver_notification(provider_type, config, title, message)
+        return 200, {"success": success, "message": detail}
+    finally:
+        con.close()
+
+
+def notifications_test_all(caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        rows = con.execute("SELECT * FROM notification_providers WHERE enabled = 1 ORDER BY id").fetchall()
+        rows = [r for r in rows if _notification_provider_visible(r["printer_id"], scope)]
+        if not rows:
+            return 200, {"tested": 0, "success": 0, "failed": 0, "results": []}
+        results = []
+        success_count = 0
+        title, message = _notification_test_message(con)
+        for row in rows:
+            success, detail = _deliver_notification(row["provider_type"], _notification_provider_config(row),
+                                                    title, message)
+            if success:
+                con.execute("UPDATE notification_providers SET last_success = CURRENT_TIMESTAMP, "
+                            "updated_at = CURRENT_TIMESTAMP WHERE id = ?", (row["id"],))
+                success_count += 1
+            else:
+                con.execute("UPDATE notification_providers SET last_error = ?, last_error_at = CURRENT_TIMESTAMP, "
+                            "updated_at = CURRENT_TIMESTAMP WHERE id = ?", (detail, row["id"]))
+            _notification_log_add(con, int(row["id"]), "test", title, message, success,
+                                  None if success else detail, row["printer_id"], None)
+            results.append({"provider_id": int(row["id"]), "provider_name": row["name"],
+                            "provider_type": row["provider_type"], "success": success, "message": detail})
+        con.commit()
+        return 200, {"tested": len(results), "success": success_count, "failed": len(results) - success_count,
+                     "results": results}
+    finally:
+        con.close()
+
+
+def _notification_log_scope_sql(scope: set[int] | None, args: list[object]) -> str | None:
+    if scope is None:
+        return None
+    ids = sorted(int(v) for v in scope)
+    if not ids:
+        return "1 = 0"
+    marks = ",".join("?" for _ in ids)
+    args.extend(ids)
+    args.extend(ids)
+    return f"(l.printer_id IN ({marks}) OR (l.printer_id IS NULL AND p.printer_id IN ({marks})))"
+
+
+def notifications_logs_list(caller: dict | None, params: dict[str, str]) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        limit = int(params.get("limit", "100"))
+        offset = int(params.get("offset", "0"))
+    except ValueError:
+        return 422, {"detail": "Invalid request"}
+    if not (1 <= limit <= 500) or offset < 0:
+        return 422, {"detail": "Invalid request"}
+    provider_id = None
+    if "provider_id" in params:
+        try:
+            provider_id = int(params["provider_id"])
+        except ValueError:
+            return 422, {"detail": "Invalid request"}
+    success = None
+    if "success" in params:
+        raw = params["success"].strip().lower()
+        if raw not in ("true", "false"):
+            return 422, {"detail": "Invalid request"}
+        success = raw == "true"
+    try:
+        days = int(params.get("days", "7"))
+    except ValueError:
+        return 422, {"detail": "Invalid request"}
+    if not (1 <= days <= 90):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        args: list[object] = []
+        where = ["l.created_at >= datetime('now', ?)"]
+        args.append(f"-{days} days")
+        scope_sql = _notification_log_scope_sql(scope, args)
+        if scope_sql:
+            where.append(scope_sql)
+        if provider_id is not None:
+            where.append("l.provider_id = ?")
+            args.append(provider_id)
+        if "event_type" in params:
+            where.append("l.event_type = ?")
+            args.append(params["event_type"])
+        if success is not None:
+            where.append("l.success = ?")
+            args.append(1 if success else 0)
+        sql = ("SELECT l.*, p.name AS provider_name, p.provider_type AS provider_type, "
+               "p.printer_id AS provider_printer_id, p.id AS p_id "
+               "FROM notification_logs l LEFT JOIN notification_providers p ON p.id = l.provider_id "
+               f"WHERE {' AND '.join(where)} ORDER BY l.created_at DESC, l.id DESC LIMIT ? OFFSET ?")
+        rows = con.execute(sql, (*args, limit, offset)).fetchall()
+        out = []
+        for r in rows:
+            hidden = scope is not None and (r["p_id"] is None or not _notification_provider_visible(
+                r["provider_printer_id"], scope))
+            out.append({
+                "id": int(r["id"]), "provider_id": int(r["provider_id"]),
+                "provider_name": None if hidden else r["provider_name"],
+                "provider_type": None if hidden else r["provider_type"],
+                "event_type": r["event_type"], "title": r["title"], "message": r["message"],
+                "success": bool(r["success"]), "error_message": None if hidden else r["error_message"],
+                "printer_id": r["printer_id"], "printer_name": r["printer_name"],
+                "created_at": _iso(r["created_at"]),
+            })
+        return 200, out
+    finally:
+        con.close()
+
+
+def notifications_logs_stats(caller: dict | None, params: dict[str, str]) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        days = int(params.get("days", "7"))
+    except ValueError:
+        return 422, {"detail": "Invalid request"}
+    if not (1 <= days <= 90):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        args: list[object] = [f"-{days} days"]
+        where = ["l.created_at >= datetime('now', ?)"]
+        scope_sql = _notification_log_scope_sql(scope, args)
+        if scope_sql:
+            where.append(scope_sql)
+        base = ("FROM notification_logs l LEFT JOIN notification_providers p ON p.id = l.provider_id "
+                f"WHERE {' AND '.join(where)}")
+        total = int(con.execute(f"SELECT COUNT(*) {base}", args).fetchone()[0])
+        success_count = int(con.execute(f"SELECT COUNT(*) {base} AND l.success = 1", args).fetchone()[0])
+        by_event: dict[str, int] = {}
+        for r in con.execute(f"SELECT l.event_type, COUNT(*) {base} GROUP BY l.event_type", args).fetchall():
+            by_event[r[0]] = int(r[1])
+        by_provider: dict[str, int] = {}
+        sql = (f"SELECT p.name, p.printer_id, COUNT(*) {base} GROUP BY p.id")
+        for r in con.execute(sql, args).fetchall():
+            visible = scope is None or _notification_provider_visible(r[1], scope)
+            name = r[0] if visible and r[0] is not None else "Other"
+            by_provider[name] = by_provider.get(name, 0) + int(r[2])
+        return 200, {"total": total, "success_count": success_count,
+                     "failure_count": total - success_count, "by_event_type": by_event,
+                     "by_provider": by_provider}
+    finally:
+        con.close()
+
+
+def notifications_logs_clear(caller: dict | None, params: dict[str, str]) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        days = int(params.get("older_than_days", "30"))
+    except ValueError:
+        return 422, {"detail": "Invalid request"}
+    if days < 1:
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        args: list[object] = [f"-{days} days"]
+        where = ["created_at < datetime('now', ?)"]
+        if scope is not None:
+            ids = sorted(int(v) for v in scope)
+            if not ids:
+                where.append("1 = 0")
+            else:
+                marks = ",".join("?" for _ in ids)
+                where.append(f"printer_id IN ({marks})")
+                args.extend(ids)
+        cur = con.execute(f"DELETE FROM notification_logs WHERE {' AND '.join(where)}", args)
+        deleted = int(cur.rowcount or 0)
+        con.commit()
+        return 200, {"deleted": deleted,
+                     "message": f"Deleted {deleted} logs older than {days} days"}
+    finally:
+        con.close()
+
+
+def notifications_app_message_channels(caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        rows = con.execute(
+            "SELECT * FROM notification_providers WHERE enabled = 1 AND on_app_message = 1 ORDER BY name"
+        ).fetchall()
+        return 200, [{"name": r["name"], "provider_type": r["provider_type"]} for r in rows
+                     if _notification_provider_visible(r["printer_id"], scope)]
+    finally:
+        con.close()
+
+
+def notifications_app_message(payload: object, caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    title = payload.get("title")
+    message = payload.get("message")
+    url = payload.get("url")
+    if not isinstance(title, str) or not isinstance(message, str):
+        return 422, {"detail": "Invalid request"}
+    title = "".join(ch for ch in title if ch in "\n\t" or ch.isprintable()).strip()
+    message = "".join(ch for ch in message if ch in "\n\t" or ch.isprintable()).strip()
+    if not title or not message or len(title) > 120 or len(message) > 2000:
+        return 422, {"detail": "Invalid request"}
+    if url is not None:
+        if not isinstance(url, str) or len(url) > 500:
+            return 422, {"detail": "Invalid request"}
+        url = url.strip()
+        if url and (not url.lower().startswith(("http://", "https://")) or any(c.isspace() for c in url)):
+            return 422, {"detail": "Invalid request"}
+        if not url:
+            url = None
+    if caller and caller.get("via_api_key") and caller.get("api_key_id"):
+        sender_key = f"key:{caller['api_key_id']}"
+        sender_name = f"api-key-{caller['api_key_id']}"
+    elif caller and caller.get("user_id"):
+        sender_key = f"user:{caller['user_id']}"
+        sender_name = caller.get("username") or "user"
+    else:
+        sender_key = "anonymous"
+        sender_name = "app"
+    now_mono = time.monotonic()
+    times = STATE.setdefault("app_message_times", {})
+    if not isinstance(times, dict):
+        times = {}
+        STATE["app_message_times"] = times
+    q = [x for x in times.get(sender_key, []) if now_mono - float(x) < 60.0]
+    if len(q) >= 20:
+        return 429, {"detail": "Too many messages; try again in a minute"}
+    q.append(now_mono)
+    times[sender_key] = q
+    con = db_connect()
+    try:
+        scope = _printer_scope_for_caller(con, caller)
+        rows = con.execute(
+            "SELECT * FROM notification_providers WHERE enabled = 1 AND on_app_message = 1 ORDER BY id"
+        ).fetchall()
+        rows = [r for r in rows if _notification_provider_visible(r["printer_id"], scope)]
+        text = f"[{sender_name}] {title}\n{message}" + (f"\n{url}" if url else "")
+        channels = 0
+        for r in rows:
+            success, detail = _deliver_notification(r["provider_type"], _notification_provider_config(r),
+                                                    title, text)
+            if success:
+                channels += 1
+            _notification_log_add(con, int(r["id"]), "app_message", title, text, success,
+                                  None if success else detail, r["printer_id"], None)
+        con.commit()
+        return 200, {"channels": channels}
+    finally:
+        con.close()
+
+
+def _caller_has_permission(caller: dict | None, perm: str) -> bool:
+    if caller is None or not caller.get("auth_enabled"):
+        return True
+    if caller.get("is_admin"):
+        return True
+    if caller.get("via_api_key"):
+        return False
+    uid = int(caller.get("user_id") or 0)
+    if uid <= 0:
+        return False
+    con = db_connect()
+    try:
+        user = _load_user_by_id(con, uid)
+        return bool(user and _has_permission(user, perm))
+    finally:
+        con.close()
+
+
+def authorize_notification_send(authorization: str | None, x_api_key: str | None) -> dict:
+    if not STATE.get("sd_mounted"):
+        return _auth_failure(503, STORAGE_NOT_READY)
+    con = db_connect()
+    try:
+        if not _is_auth_enabled(con):
+            return {"allowed": True, "caller": {
+                "auth_enabled": False, "via_api_key": False, "via_jwt": False, "has_user": False,
+                "user_id": 0, "username": "", "is_admin": False, "api_key_id": None,
+                "permissions": []}, "status": 200, "detail": "", "www": False}
+    finally:
+        con.close()
+    key_value = x_api_key or ""
+    token = _extract_bearer(authorization)
+    if not key_value and token.startswith("bb_"):
+        key_value = token
+    if key_value:
+        ks, key, owner = api_key_authenticate(key_value)
+        if ks == "owner_inactive":
+            return _auth_failure(403, "API key owner is deactivated or no longer exists")
+        if ks != "ok" or key is None:
+            return _auth_failure(401, "Invalid API key", True)
+        if not key.get("can_send_notifications"):
+            return _auth_failure(403, "API key does not have 'can_send_notifications' permission")
+        if owner is not None and not _has_permission(owner, "notifications:update"):
+            return _auth_failure(403, "API key owner does not have 'notifications:update' permission")
+        return {"allowed": True, "caller": {
+            "auth_enabled": True, "via_api_key": True, "via_jwt": False,
+            "has_user": owner is not None, "user_id": int(key.get("user_id") or 0),
+            "username": owner["username"] if owner else "", "is_admin": bool(owner and owner.get("is_admin")),
+            "api_key_id": int(key["id"]), "permissions": (owner or {}).get("permissions", [])},
+            "status": 200, "detail": "", "www": False}
+    return authorize(authorization, None, ("notifications:update",))
+
+
+# ---- notification templates + user email preferences -----------------------
+
+
+def _notification_template_row_json(row: sqlite3.Row) -> dict:
+    return {
+        "id": int(row["id"]), "event_type": row["event_type"], "name": row["name"],
+        "title_template": row["title_template"], "body_template": row["body_template"],
+        "is_default": bool(row["is_default"]), "created_at": _iso(row["created_at"]),
+        "updated_at": _iso(row["updated_at"]),
+    }
+
+
+def notification_templates_list() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute("SELECT * FROM notification_templates ORDER BY id").fetchall()
+        return 200, [_notification_template_row_json(r) for r in rows]
+    finally:
+        con.close()
+
+
+def notification_template_get(template_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT * FROM notification_templates WHERE id = ?", (template_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Template not found"}
+        return 200, _notification_template_row_json(row)
+    finally:
+        con.close()
+
+
+def notification_template_update(template_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    updates: dict[str, str] = {}
+    for key, max_len in (("title_template", 200), ("body_template", 2000)):
+        if key in payload and payload[key] is not None:
+            value = payload[key]
+            if not isinstance(value, str) or not (1 <= len(value) <= max_len):
+                return 422, {"detail": "Invalid request"}
+            updates[key] = value
+    con = db_connect()
+    try:
+        row = con.execute("SELECT * FROM notification_templates WHERE id = ?", (template_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Template not found"}
+        if updates:
+            sets = ", ".join(f"{k} = ?" for k in updates)
+            con.execute(f"UPDATE notification_templates SET {sets}, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (*updates.values(), template_id))
+            con.commit()
+        fresh = con.execute("SELECT * FROM notification_templates WHERE id = ?", (template_id,)).fetchone()
+        return 200, _notification_template_row_json(fresh)
+    finally:
+        con.close()
+
+
+def notification_template_reset(template_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT * FROM notification_templates WHERE id = ?", (template_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Template not found"}
+        default = next((d for d in _notification_defaults().get("templates", [])
+                        if isinstance(d, dict) and d.get("event_type") == row["event_type"]), None)
+        if not default:
+            return 500, {"detail": "Default template not found"}
+        con.execute("UPDATE notification_templates SET title_template = ?, body_template = ?, "
+                    "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (default["title_template"], default["body_template"], template_id))
+        con.commit()
+        fresh = con.execute("SELECT * FROM notification_templates WHERE id = ?", (template_id,)).fetchone()
+        return 200, _notification_template_row_json(fresh)
+    finally:
+        con.close()
+
+
+def notification_templates_variables() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    defaults = _notification_defaults()
+    photo = set(defaults.get("photo_capable_events", []))
+    names = defaults.get("event_names", {})
+    variables = defaults.get("event_variables", {})
+    out = []
+    for event_type, var_list in variables.items():
+        out.append({
+            "event_type": event_type,
+            "event_name": names.get(event_type, event_type),
+            "variables": list(var_list) if isinstance(var_list, list) else [],
+            "supports_photo": event_type in photo,
+        })
+    return 200, out
+
+
+def notification_template_preview(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    event_type = payload.get("event_type")
+    title_t = payload.get("title_template")
+    body_t = payload.get("body_template")
+    if not all(isinstance(v, str) for v in (event_type, title_t, body_t)):
+        return 422, {"detail": "Invalid request"}
+    sample = _notification_defaults().get("sample_data", {}).get(event_type, {})
+    if not isinstance(sample, dict):
+        sample = {}
+    def render(text: str) -> str:
+        result = text
+        for key, value in sample.items():
+            result = result.replace("{" + key + "}", "" if value is None else str(value))
+        return re.sub(r"\{[a-z_]+\}", "", result)
+    return 200, {"title": render(title_t), "body": render(body_t)}
+
+
+def user_notification_preferences_get(caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    defaults = {"notify_print_start": True, "notify_print_complete": True,
+                "notify_print_failed": True, "notify_print_stopped": True}
+    if not caller or not caller.get("auth_enabled"):
+        return 200, defaults
+    uid = int(caller.get("user_id") or 0)
+    if uid <= 0 and caller.get("via_api_key"):
+        return 401, {"detail": "Authentication required"}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT * FROM user_email_preferences WHERE user_id = ?", (uid,)).fetchone()
+        if row is None:
+            return 200, defaults
+        return 200, {k: bool(row[k]) for k in defaults}
+    finally:
+        con.close()
+
+
+def user_notification_preferences_put(caller: dict | None, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    keys = ("notify_print_start", "notify_print_complete", "notify_print_failed", "notify_print_stopped")
+    values: dict[str, bool] = {}
+    for key in keys:
+        if key not in payload or not isinstance(payload[key], bool):
+            return 422, {"detail": "Invalid request"}
+        values[key] = payload[key]
+    if not caller or not caller.get("auth_enabled"):
+        return 400, {"detail": "Authentication must be enabled to save user notification preferences"}
+    uid = int(caller.get("user_id") or 0)
+    con = db_connect()
+    try:
+        user = _load_user_by_id(con, uid) if uid > 0 else None
+        if user is None or not user.get("is_active"):
+            return 401, {"detail": "Authentication required"}
+        if not user.get("email"):
+            return 400, {"detail": "User must have an email address to receive notifications"}
+        con.execute(
+            "INSERT INTO user_email_preferences (user_id, notify_print_start, notify_print_complete, "
+            "notify_print_failed, notify_print_stopped, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(user_id) DO UPDATE SET notify_print_start=excluded.notify_print_start, "
+            "notify_print_complete=excluded.notify_print_complete, "
+            "notify_print_failed=excluded.notify_print_failed, "
+            "notify_print_stopped=excluded.notify_print_stopped, updated_at=CURRENT_TIMESTAMP",
+            (uid, 1 if values["notify_print_start"] else 0, 1 if values["notify_print_complete"] else 0,
+             1 if values["notify_print_failed"] else 0, 1 if values["notify_print_stopped"] else 0),
+        )
+        con.commit()
+        return 200, values
+    finally:
+        con.close()
+
+
+# ---- Phase 3: background sweepers ------------------------------------------
+
+
+def _sweeper_parse_time(raw: object) -> int | None:
+    if not raw:
+        return None
+    try:
+        return int(calendar.timegm(time.strptime(str(raw)[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")))
+    except ValueError:
+        return None
+
+
+def run_sweepers(now: int | None = None) -> dict[str, object]:
+    """Runs the same periodic maintenance as upstream's 15-minute sweepers."""
+    if not STATE.get("sd_mounted"):
+        return {"ok": False, "detail": STORAGE_NOT_READY}
+    now_epoch = _now() if now is None else int(now)
+    now_sql = _utc_from_epoch(now_epoch)
+    result: dict[str, object] = {
+        "ok": True, "tokens_pruned": 0, "rate_events_pruned": 0, "otp_codes_pruned": 0,
+        "trash_purged": 0, "library_auto_purged": 0, "archive_auto_purged": 0,
+    }
+    con = db_connect()
+    try:
+        cur = con.execute("DELETE FROM auth_ephemeral_tokens WHERE expires_at < ?", (now_sql,))
+        result["tokens_pruned"] = int(cur.rowcount or 0)
+        cur = con.execute("DELETE FROM auth_rate_limit_events WHERE occurred_at < ?",
+                          (_utc_from_epoch(now_epoch - 86400),))
+        result["rate_events_pruned"] = int(cur.rowcount or 0)
+        cur = con.execute("DELETE FROM user_otp_codes WHERE expires_at < ?",
+                          (_utc_from_epoch(now_epoch - 86400),))
+        result["otp_codes_pruned"] = int(cur.rowcount or 0)
+        con.commit()
+
+        retention = _trash_int_setting(con, "library_trash_retention_days", 30, 1, 365)
+        cutoff = _utc_from_epoch(now_epoch - retention * 86400)
+        rows = con.execute(
+            "SELECT * FROM library_files WHERE deleted_at IS NOT NULL AND deleted_at < ?", (cutoff,)
+        ).fetchall()
+        purged = 0
+        for row in rows:
+            _hard_delete_row(con, row)
+            purged += 1
+        con.commit()
+        result["trash_purged"] = purged
+
+        if _setting_bool(con, "library_auto_purge_enabled", False):
+            last = _sweeper_parse_time(_setting_get(con, "library_auto_purge_last_run"))
+            if last is None or now_epoch - last >= 86400:
+                days = _trash_int_setting(con, "library_auto_purge_days", 90, 7, 3650)
+                include_never = _setting_bool(con, "library_auto_purge_include_never_printed", True)
+                cutoff = _utc_from_epoch(now_epoch - days * 86400)
+                clause = ("deleted_at IS NULL AND is_external = 0 AND ((last_printed_at IS NOT NULL AND "
+                          "last_printed_at < ?)")
+                args: list[object] = [cutoff]
+                if include_never:
+                    clause += " OR (last_printed_at IS NULL AND created_at < ?)"
+                    args.append(cutoff)
+                clause += ")"
+                cur = con.execute(f"UPDATE library_files SET deleted_at = ? WHERE {clause}",
+                                  [now_sql, *args])
+                result["library_auto_purged"] = int(cur.rowcount or 0)
+                _set_setting(con, "library_auto_purge_last_run", _iso(now_sql))
+                con.commit()
+
+        if _setting_bool(con, "archive_auto_purge_enabled", False):
+            last = _sweeper_parse_time(_setting_get(con, "archive_auto_purge_last_run"))
+            if last is None or now_epoch - last >= 86400:
+                days = 365
+                raw_days = _setting_get(con, "archive_auto_purge_days")
+                try:
+                    days = max(7, min(3650, int(raw_days))) if raw_days is not None else 365
+                except ValueError:
+                    days = 365
+                purge_stats = _setting_bool(con, "archive_auto_purge_stats", False)
+                cutoff = _utc_from_epoch(now_epoch - days * 86400)
+                last_expr = "COALESCE(completed_at, started_at, created_at)"
+                clause = f"{last_expr} < ? AND COALESCE(is_favorite, 0) = 0" + (
+                    "" if purge_stats else " AND deleted_at IS NULL")
+                ids = [int(r[0]) for r in con.execute(
+                    f"SELECT id FROM print_archives WHERE {clause} ORDER BY id", (cutoff,)).fetchall()]
+                deleted = 0
+                unlink_paths: list[tuple[object, object]] = []
+                for aid in ids:
+                    printing = int(con.execute(
+                        "SELECT COUNT(*) FROM print_queue WHERE archive_id = ? AND status = 'printing'",
+                        (aid,)).fetchone()[0])
+                    if printing > 0:
+                        continue
+                    row = con.execute("SELECT file_path, thumbnail_path FROM print_archives WHERE id = ?",
+                                      (aid,)).fetchone()
+                    if row is None:
+                        continue
+                    con.execute("DELETE FROM print_queue WHERE archive_id = ?", (aid,))
+                    if purge_stats:
+                        con.execute("DELETE FROM print_archives WHERE id = ?", (aid,))
+                    else:
+                        con.execute("UPDATE print_archives SET deleted_at = ? WHERE id = ?", (now_sql, aid))
+                    deleted += 1
+                    unlink_paths.append((row["file_path"], row["thumbnail_path"]))
+                con.commit()
+                for file_path, thumb_path in unlink_paths:
+                    for rel in (file_path, thumb_path):
+                        if rel:
+                            try:
+                                (SIM_DATA / rel).unlink()
+                            except OSError:
+                                pass
+                result["archive_auto_purged"] = deleted
+                _set_setting(con, "archive_auto_purge_last_run", _iso(now_sql))
+                con.commit()
+    finally:
+        con.close()
+    return result
+
+
+def _sweeper_loop() -> None:
+    while True:
+        time.sleep(900)
+        try:
+            run_sweepers()
+        except Exception:  # noqa: BLE001 - background loop must never die
+            pass
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "BamBuddy-P4-Sim/0.1"
 
@@ -20055,6 +21534,222 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, content_type, path.read_bytes(), cache=cache)
         except OSError:
             self._error(404, "asset missing")
+
+    def _notifications_request(self, path: str, method: str, query: str) -> bool:
+        if not (path.startswith("/api/v1/notifications")
+                or path.startswith("/api/v1/notification-templates")
+                or path.startswith("/api/v1/user-notifications")):
+            return False
+        auth = self.headers.get("Authorization")
+        api_key = self.headers.get("X-API-Key")
+        params_parsed = {}
+        for part in query.split("&"):
+            if not part:
+                continue
+            key, _, value = part.partition("=")
+            params_parsed[unquote(key)] = unquote(value)
+        if path.startswith("/api/v1/user-notifications"):
+            rest = [s for s in path[len("/api/v1/user-notifications"):].split("/") if s]
+            if rest != ["preferences"]:
+                self._error(404, "Not Found")
+                return True
+            res = self._authorize(("notifications:user_email",))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return True
+            if method == "GET":
+                self._result(*user_notification_preferences_get(res["caller"]))
+                return True
+            if method == "PUT":
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*user_notification_preferences_put(res["caller"], payload))
+                return True
+            self._error(405, "Method Not Allowed")
+            return True
+        if path.startswith("/api/v1/notification-templates"):
+            rest = [s for s in path[len("/api/v1/notification-templates"):].split("/") if s]
+            if not rest:
+                if method == "GET":
+                    res = self._authorize(("notification_templates:read",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    self._result(*notification_templates_list())
+                    return True
+                self._error(405, "Method Not Allowed")
+                return True
+            if rest == ["variables"] and method == "GET":
+                res = self._authorize(("notification_templates:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*notification_templates_variables())
+                return True
+            if rest == ["preview"] and method == "POST":
+                res = self._authorize(("notification_templates:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*notification_template_preview(payload))
+                return True
+            if rest and rest[0].isdigit() and len(rest) == 1:
+                template_id = int(rest[0])
+                if method == "GET":
+                    res = self._authorize(("notification_templates:read",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    self._result(*notification_template_get(template_id))
+                    return True
+                if method == "PUT":
+                    res = self._authorize(("notification_templates:update",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    payload, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                    self._result(*notification_template_update(template_id, payload))
+                    return True
+            if rest and rest[0].isdigit() and len(rest) == 2 and rest[1] == "reset" and method == "POST":
+                res = self._authorize(("notification_templates:update",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*notification_template_reset(int(rest[0])))
+                return True
+            self._error(404, "Not Found")
+            return True
+        rest = [s for s in path[len("/api/v1/notifications"):].split("/") if s]
+        if not rest:
+            if method == "GET":
+                res = self._authorize(("notifications:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*notifications_providers_list(res["caller"]))
+                return True
+            if method == "POST":
+                res = self._authorize(("notifications:create",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*notifications_provider_create(res["caller"], payload))
+                return True
+            self._error(405, "Method Not Allowed")
+            return True
+        if rest == ["test-config"] and method == "POST":
+            res = self._authorize(("notifications:create",))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            self._result(*notifications_test_config(res["caller"], payload))
+            return True
+        if rest == ["test-all"] and method == "POST":
+            res = self._authorize(("notifications:update",))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return True
+            self._result(*notifications_test_all(res["caller"]))
+            return True
+        if rest == ["logs"]:
+            if method == "GET":
+                res = self._authorize(("notifications:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*notifications_logs_list(res["caller"], params_parsed))
+                return True
+            if method == "DELETE":
+                res = self._authorize(("notifications:delete",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*notifications_logs_clear(res["caller"], params_parsed))
+                return True
+            self._error(405, "Method Not Allowed")
+            return True
+        if rest == ["logs", "stats"] and method == "GET":
+            res = self._authorize(("notifications:read",))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return True
+            self._result(*notifications_logs_stats(res["caller"], params_parsed))
+            return True
+        if rest == ["app-message"] and method == "POST":
+            res = authorize_notification_send(auth, api_key)
+            if not res["allowed"]:
+                self._result(res["status"], {"detail": res["detail"]}, bool(res.get("www")))
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            self._result(*notifications_app_message(payload, res["caller"]))
+            return True
+        if rest == ["app-message", "channels"] and method == "GET":
+            res = authorize_notification_send(auth, api_key)
+            if not res["allowed"]:
+                self._result(res["status"], {"detail": res["detail"]}, bool(res.get("www")))
+                return True
+            self._result(*notifications_app_message_channels(res["caller"]))
+            return True
+        if len(rest) == 2 and rest[0] == "photos" and method == "GET":
+            self._error(404, "Photo not found")
+            return True
+        if rest and rest[0].isdigit():
+            provider_id = int(rest[0])
+            if len(rest) == 1:
+                if method == "GET":
+                    res = self._authorize(("notifications:read",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    self._result(*notifications_provider_get(res["caller"], provider_id))
+                    return True
+                if method == "PATCH":
+                    res = self._authorize(("notifications:update",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    payload, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                    self._result(*notifications_provider_update(res["caller"], provider_id, payload))
+                    return True
+                if method == "DELETE":
+                    res = self._authorize(("notifications:delete",))
+                    if not res["allowed"]:
+                        self._send_gate_failure(res)
+                        return True
+                    self._result(*notifications_provider_delete(res["caller"], provider_id))
+                    return True
+            if len(rest) == 2 and rest[1] == "test" and method == "POST":
+                res = self._authorize(("notifications:update",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*notifications_provider_test(res["caller"], provider_id))
+                return True
+        self._error(404, "Not Found")
+        return True
 
     def _auth_endpoint(self, path: str) -> bool:
         if not path.startswith("/api/v1/auth/"):
@@ -25672,6 +27367,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._auth_endpoint(path):
             return
+        if self._notifications_request(path, "GET", urlparse(self.path).query):
+            return
         if self._admin_request(path, "GET"):
             return
         if self._external_links_request(path, "GET"):
@@ -25757,6 +27454,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, get_settings())
             return
+        if self._notifications_request(path, method, urlparse(self.path).query):
+            return
         if self._admin_request(path, method):
             return
         if self._external_links_request(path, method):
@@ -25791,6 +27490,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if self._auth_endpoint(parsed.path):
             return
+        if self._notifications_request(parsed.path, "DELETE", parsed.query):
+            return
         if self._admin_request(parsed.path, "DELETE"):
             return
         if self._external_links_request(parsed.path, "DELETE"):
@@ -25818,6 +27519,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if self._auth_endpoint(parsed.path):
+            return
+        if self._notifications_request(parsed.path, "POST", parsed.query):
             return
         if self._admin_request(parsed.path, "POST"):
             return
@@ -25885,6 +27588,8 @@ def main() -> int:
         _load_or_create_jwt_secret()
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    if not args.no_sd:
+        threading.Thread(target=_sweeper_loop, daemon=True).start()
     print(f"BambuTagger-BamBuddy-P4 simulation (Phase 2c) listening on http://{args.host}:{args.port}")
     print("  GET  /api/health                      -> simulated P4 health JSON (incl. database)")
     print("  GET/PUT/PATCH /api/v1/settings        -> SQLite-backed settings subset (.sim/bambuddy.db)")

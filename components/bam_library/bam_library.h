@@ -115,6 +115,9 @@ cJSON *bam_library_trash_settings_get_json(int *status);
 cJSON *bam_library_trash_settings_put_json(const cJSON *body, int *status);
 cJSON *bam_library_purge_preview_json(int64_t older_than_days, bool include_never_printed, int *status);
 cJSON *bam_library_purge_execute_json(const cJSON *body, int *status);
+// Hard-deletes trashed files whose deleted_at is older than retention_days
+// (background sweeper; mirrors LibraryTrashService._sweep).
+cJSON *bam_library_trash_sweep_retention_json(int retention_days, int *status);
 
 // ---- tags (#1268) ----------------------------------------------------------
 // GET is gated by library:read_all/read_own (file_count filtered to own files

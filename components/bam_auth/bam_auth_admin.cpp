@@ -2721,3 +2721,106 @@ bool bam_auth_filament_scope_restricted(int64_t user_id) {
   bamauth::DbLock lock;
   return bamauth::filament_scope_restricted_locked(user_id);
 }
+
+extern "C" bool bam_auth_authorize_notification_send(const char *authorization, const char *x_api_key,
+                                                     bam_auth_caller_t *caller_out, int *status, bool *www_auth,
+                                                     char *detail, size_t detail_len) {
+  using namespace bamauth;
+  bam_auth_caller_t caller = {};
+  if (status != nullptr) *status = 500;
+  if (www_auth != nullptr) *www_auth = false;
+  if (detail != nullptr && detail_len > 0) detail[0] = '\0';
+  if (caller_out != nullptr) *caller_out = caller;
+  if (!s_initialized) return fail(503, kStorageNotReadyDetail, false, status, www_auth, detail, detail_len);
+
+  bool auth_enabled = false;
+  {
+    DbLock lock;
+    auth_enabled = is_auth_enabled_locked();
+  }
+  caller.auth_enabled = auth_enabled;
+  if (!auth_enabled) {
+    if (caller_out != nullptr) *caller_out = caller;
+    return true;
+  }
+
+  ApiKeyRow key;
+  UserRow owner;
+  bool has_owner = false;
+  bool via_key = false;
+  if (x_api_key != nullptr && x_api_key[0] != '\0') {
+    const ApiKeyStatus ks = api_key_authenticate(x_api_key, key, &owner, &has_owner);
+    if (ks == ApiKeyStatus::Ok) {
+      via_key = true;
+    } else if (ks == ApiKeyStatus::OwnerInactive) {
+      return fail(403, "API key owner is deactivated or no longer exists", false, status, www_auth, detail,
+                  detail_len);
+    }
+  }
+  UserRow user;
+  bool have_user = false;
+  if (!via_key) {
+    std::string token;
+    if (!extract_bearer(authorization, token)) {
+      return fail(401, "Authentication required", true, status, www_auth, detail, detail_len);
+    }
+    if (token.rfind("bb_", 0) == 0) {
+      const ApiKeyStatus ks = api_key_authenticate(token, key, &owner, &has_owner);
+      if (ks == ApiKeyStatus::Ok) {
+        via_key = true;
+      } else if (ks == ApiKeyStatus::OwnerInactive) {
+        return fail(403, "API key owner is deactivated or no longer exists", false, status, www_auth, detail,
+                    detail_len);
+      } else {
+        return fail(401, "Invalid API key", true, status, www_auth, detail, detail_len);
+      }
+    } else {
+      JwtClaims claims;
+      if (!jwt_decode_verify(token, claims) || now_utc() >= claims.exp) {
+        return fail(401, "Could not validate credentials", true, status, www_auth, detail, detail_len);
+      }
+      DbLock lock;
+      if (is_jti_revoked_locked(claims.jti) || !load_user_by_username_locked(claims.sub, user) || !user.is_active ||
+          !token_is_fresh(claims.iat, user)) {
+        return fail(401, "Could not validate credentials", true, status, www_auth, detail, detail_len);
+      }
+      have_user = true;
+    }
+  }
+
+  if (via_key) {
+    caller.via_api_key = true;
+    caller.has_api_key = true;
+    caller.api_key_id = key.id;
+    if (has_owner) {
+      caller.has_user = true;
+      caller.user_id = owner.id;
+      snprintf(caller.username, sizeof(caller.username), "%s", owner.username.c_str());
+      caller.is_admin = false;
+    } else {
+      const std::string name = "api-key:" + key.key_prefix;
+      snprintf(caller.username, sizeof(caller.username), "%s", name.c_str());
+      caller.is_admin = false;
+    }
+    if (!key.can_send_notifications) {
+      return fail(403, "API key does not have 'can_send_notifications' permission", false, status, www_auth, detail,
+                  detail_len);
+    }
+    if (has_owner && !owner.has_permission("notifications:update")) {
+      return fail(403, "API key owner does not have 'notifications:update' permission", false, status, www_auth,
+                  detail, detail_len);
+    }
+  } else if (have_user) {
+    caller.via_jwt = true;
+    caller.has_user = true;
+    caller.user_id = user.id;
+    snprintf(caller.username, sizeof(caller.username), "%s", user.username.c_str());
+    caller.is_admin = user.is_admin();
+    if (!user.has_permission("notifications:update")) {
+      return fail(403, "Missing required permissions: notifications:update", false, status, www_auth, detail,
+                  detail_len);
+    }
+  }
+  if (caller_out != nullptr) *caller_out = caller;
+  return true;
+}

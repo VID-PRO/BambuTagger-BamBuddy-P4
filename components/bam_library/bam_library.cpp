@@ -4097,6 +4097,40 @@ cJSON *bam_library_upload_preview_thumbnail_json(int64_t file_id, const uint8_t 
   return o;
 }
 
+cJSON *bam_library_trash_sweep_retention_json(int retention_days, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (retention_days < 1) retention_days = 1;
+  if (retention_days > 365) retention_days = 365;
+  int64_t deleted = 0;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const std::string modifier = "-" + std::to_string(retention_days) + " days";
+    std::vector<int64_t> ids;
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "SELECT id FROM library_files WHERE deleted_at IS NOT NULL AND deleted_at < datetime('now', ?1) "
+        "ORDER BY deleted_at, id;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, modifier.c_str(), static_cast<int>(modifier.size()), SQLITE_TRANSIENT);
+      while (sqlite3_step(st) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(st, 0));
+      sqlite3_finalize(st);
+    }
+    for (int64_t id : ids) {
+      TrashRow t;
+      if (fetch_trashed_locked(db, id, &t) && hard_delete_trashed_locked(db, t)) deleted++;
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o != nullptr) {
+    cJSON_AddNumberToObject(o, "deleted", static_cast<double>(deleted));
+  }
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
 }  // extern "C"
 
 cJSON *bam_library_create_external_folder_json(const cJSON *body, const bam_library_actor_t *actor, int *status) {

@@ -4,7 +4,7 @@ Subset of upstream `models/finance.py`, `schemas/finance.py`,
 `api/routes/finance.py` and the finance helpers in `services/finance_balance.py`
 / `finance_budget.py`, backed by schema **v24** (`cost_centers`,
 `cost_center_members`, `user_wallets`, `wallet_transactions`,
-`budget_reservations`; 43 tables total since schema v26 adds `user_otp_codes`, `docs/STORAGE.md`). Firmware logic lives
+`budget_reservations`; 47 tables total since schema v27 adds the notification/template/preferences tables, `docs/STORAGE.md`). Firmware logic lives
 in `components/bam_finance/` (`bam_finance.cpp`); simulator mirrors it in
 `tools/simulate_p4.py`; tests: `tests/test_simulator_finance_cost_centers.py`.
 

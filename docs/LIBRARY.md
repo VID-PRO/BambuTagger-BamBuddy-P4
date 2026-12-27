@@ -9,7 +9,8 @@ move/delete, trash bin + admin purge and queue sources (`library_file_id`). Sche
 `library_folders` (v13), `library_tags` + `library_file_tags` (v14) and `file_variant_groups` +
 the `library_files.variant_*` columns (v15) (30 tables total at that slice); schema **v25**
 adds `library_files.fs_modified_at` (external file mtime, no new tables; 43 tables total
-after the later project/finance/auth slices, schema v26 adds `user_otp_codes`). Firmware:
+after the later project/finance/auth slices, schema v26 adds `user_otp_codes` and v27 the
+notification tables; 47 tables total). Firmware:
 `components/bam_library/bam_library.cpp` (reuses `bam_threemf.cpp` from
 `components/bam_archives`) + routes in `main/http_api.cpp`; uploaded files live under
 `/sdcard/bambuddy/library/library_<16 hex>.3mf` (+ `.png` thumbnail). Simulator mirror +
@@ -314,9 +315,10 @@ was deleted from the library"`); every remaining row referencing the file gets
 administrative operations`; JWT users without the permission get `403 Missing required
 permissions: library:purge`. Ownership gates (`library:delete_all|own`) report the generic
 `403 Missing permission: library:delete_own or library:delete_all` when credentials are valid
-but neither permission (or the mapped API-key scope flag) is held. **No background sweeper or
-auto-purge loop runs on the P4** (settings persist only; auto-purge is a host-side maintenance
-concern) - retention/auto-purge are exposed so the SPA settings page works.
+but neither permission (or the mapped API-key scope flag) is held. The background sweeper
+(`main/sweepers.cpp`, simulator `run_sweepers()`, `docs/NOTIFICATIONS.md`) enforces trash
+retention (hard-delete past `library_trash_retention_days`) and the throttled auto-purge
+(once per 24 h when `library_auto_purge_enabled` is true).
 
 ## Queue integration (`library_file_id`)
 
@@ -348,8 +350,7 @@ file/folder `latest_activity_at` uses `COALESCE(fs_modified_at, updated_at)`.
 
 ## Deferred
 
-Background trash
-sweeper / auto-purge loop (settings persist, no periodic task on the P4), variant-group
+Variant-group
 consumption on
 the queue/File Manager print action (the group catalog exists; cross-model queue variants and
 auto-matching on dispatch are deferred), server-side STL/PDF/image thumbnail rendering

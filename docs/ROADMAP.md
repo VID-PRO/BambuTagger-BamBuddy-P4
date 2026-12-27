@@ -153,8 +153,8 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `COALESCE(completed_at, started_at, created_at)` with favourites kept, printing queue
       items skipped, soft vs `purge_stats=true` hard delete and queue rows cascaded; single
       delete now 409s while related queue items print and removes related queue rows on both
-      paths; admin-only `archives:purge` settings persisted under `archive_auto_purge_*` (no
-      sweeper loop on the P4); simulator + `tests/test_simulator_archives_tags_purge.py`;
+      paths; admin-only `archives:purge` settings persisted under `archive_auto_purge_*`
+      (auto-purge sweeper added in Phase 3); simulator + `tests/test_simulator_archives_tags_purge.py`;
       archive stats/plates/merge/search deferred.
 - [x] **Phase 2c: G-code extraction + slicer download tokens**
       (`/api/v1/archives/{id}/gcode`, `/api/v1/library/files/{id}/gcode`,
@@ -594,7 +594,7 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
       auto-purge settings persisted in `settings`, purge preview + execute (moves active
       files older than the threshold to trash, idempotent); admin-only `library:purge`,
       simulator + `tests/test_simulator_library_trash.py`; background sweeper/auto-purge
-      loop deferred.
+      loop added in Phase 3 (`docs/NOTIFICATIONS.md`).
 - [x] **Phase 2c: library tags** (`/api/v1/library/tags*`, schema v14 adds `library_tags` +
       `library_file_tags`, now 30 tables, `docs/LIBRARY.md`, #1268): catalog list (`file_count`
       filtered to own active files for read_own), create (201, 409 on case-insensitive
@@ -640,6 +640,15 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
 
 ## Phase 3 — Library, archives, queue, automation
 
+- [x] **Notifications, message templates & background sweepers** (`docs/NOTIFICATIONS.md`):
+      provider CRUD (all upstream provider types/flags, secret masking/merge with destination
+      checks, printer scope), test-config/test-all/provider-test with email delivery through
+      the shared SMTP client (+ simulator HTTP providers), logs list/stats/clear with scope
+      filtering, app-message channels + 20/min send gate, 44 seeded templates from generated
+      upstream defaults (variables/preview/update/reset), user email preferences, and the
+      15-minute sweeper (auth token/rate-event/OTP pruning, library trash retention, throttled
+      library/archive auto-purges) in firmware + simulator; schema v27 / 47 tables; tests
+      `tests/test_simulator_notifications.py`, `tests/test_simulator_sweepers.py`
 - Library/file management (browse/upload/download/delete), 3MF metadata/preview thumbnails,
   gcode checks, archive merge/split where feasible natively.
 - Print queue & scheduler, maintenance counters/reminders, smart plugs, notifications
@@ -673,7 +682,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v26 / 43 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v27 / 47 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and
@@ -684,7 +693,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
    printer/spool inventory flow on the device.
 3. Phase 2c remaining hardware/companion work: MQTT/FTPS printer connectivity,
    status/telemetry endpoints, assignment auto-configure, live queue scheduler/dispatch/
-   start/stop against real printers, camera/WLED/drying/plate detection, background sweepers
-   and notifications, server-side slicing/geometry previews/STL/PDF thumbnails and remaining
-   library/printer media routes; Phase 1e rest still open: LDAP/OIDC flows.
+   start/stop against real printers, camera/WLED/drying/plate detection, notification HTTP
+   transports/live event dispatch, server-side slicing/geometry previews/STL/PDF thumbnails
+   and remaining library/printer media routes; Phase 1e rest still open: LDAP/OIDC flows.
 4. Add API conformance fixtures and CI artifact upload for the P4 firmware.

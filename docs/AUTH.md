@@ -447,7 +447,7 @@ loss. To keep JWTs, `password_changed_at` and rate limits consistent:
 - Datetimes in SQLite are UTC (`CURRENT_TIMESTAMP` format `YYYY-MM-DD HH:MM:SS`); `/me`
   returns `created_at` with `T` (upstream `isoformat()` style).
 
-## Storage schema (schema v26)
+## Storage schema (schema v27)
 
 `components/bam_auth` creates these upstream-compatible tables (see `docs/STORAGE.md`):
 
@@ -480,7 +480,9 @@ Phase 2b adds the domain tables (`printers`, `locations`, `spool`, `filaments`, 
 
 Auth state flags (`auth_enabled`, `setup_completed`, `session_max_hours`,
 `local_login_enabled`, `advanced_auth_enabled`) are stored in the existing `settings` table,
-not in the public `/api/v1/settings` subset.
+not in the public `/api/v1/settings` subset. Schema v27 adds the Phase-3 notification tables
+(`notification_providers`, `notification_logs`, `notification_templates`,
+`user_email_preferences`; 47 tables total) - see [NOTIFICATIONS.md](NOTIFICATIONS.md).
 
 ## Not ported yet / known deviations
 

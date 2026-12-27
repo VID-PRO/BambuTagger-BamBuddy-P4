@@ -19,6 +19,7 @@
 #include "bam_queue.h"
 #include "bam_threemf.h"
 #include "bam_auth.h"
+#include "bam_notifications.h"
 #include "bam_auth_internal.h"
 #include "bam_qr.h"
 #include "bam_domain.h"
@@ -6433,6 +6434,276 @@ esp_err_t finance_delete_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- Phase 3: notifications, templates, user email preferences -------------
+
+bool parse_query_int(const std::string &value, int *out) {
+  if (value.empty() || out == nullptr) return false;
+  char *end = nullptr;
+  const long parsed = std::strtol(value.c_str(), &end, 10);
+  if (end == value.c_str() || *end != '\0') return false;
+  *out = static_cast<int>(parsed);
+  return true;
+}
+
+bool notification_send_gate(httpd_req_t *req, bam_auth_caller_t *caller, esp_err_t *send_err) {
+  const std::string authorization = get_header(req, "Authorization");
+  const std::string api_key = get_header(req, "X-API-Key");
+  int status = 500;
+  bool www = false;
+  char detail[256] = "";
+  if (!bam_auth_authorize_notification_send(authorization.c_str(), api_key.c_str(), caller, &status, &www, detail,
+                                            sizeof(detail))) {
+    *send_err = send_auth_failure(req, status, detail[0] != '\0' ? detail : "Forbidden", www);
+    return false;
+  }
+  return true;
+}
+
+esp_err_t notifications_providers_handler(httpd_req_t *req) {
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (req->method == HTTP_GET) {
+    static const char *const perms[] = {"notifications:read"};
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_notifications_providers_list_json(&caller, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  static const char *const perms[] = {"notifications:create"};
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_notifications_provider_create_json(&caller, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notifications_provider_item_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/notifications");
+  int64_t provider_id = 0;
+  const bool single = segs.size() == 1 && parse_positive_id(segs[0], &provider_id);
+  const bool test = segs.size() == 2 && parse_positive_id(segs[0], &provider_id) && segs[1] == "test";
+  if (!single && !test) return send_error_json(req, 404, "Not Found");
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  cJSON *resp = nullptr;
+  int status = 500;
+  if (test) {
+    static const char *const perms[] = {"notifications:update"};
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+    resp = bam_notifications_provider_test_json(&caller, provider_id, &status);
+  } else if (req->method == HTTP_GET) {
+    static const char *const perms[] = {"notifications:read"};
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+    resp = bam_notifications_provider_get_json(&caller, provider_id, &status);
+  } else if (req->method == HTTP_PATCH) {
+    static const char *const perms[] = {"notifications:update"};
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    resp = bam_notifications_provider_update_json(&caller, provider_id, doc, &status);
+    cJSON_Delete(doc);
+  } else {
+    static const char *const perms[] = {"notifications:delete"};
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+    resp = bam_notifications_provider_delete_json(&caller, provider_id, &status);
+  }
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notifications_test_config_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"notifications:create"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_notifications_test_config_json(&caller, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notifications_test_all_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"notifications:update"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_notifications_test_all_json(&caller, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notifications_logs_handler(httpd_req_t *req) {
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (req->method == HTTP_GET) {
+    static const char *const perms[] = {"notifications:read"};
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+    std::string v;
+    int limit = 100, offset = 0, days = 7, success_filter = -1;
+    if (query_value(req, "limit", v) && (!parse_query_int(v, &limit) || limit < 1 || limit > 500)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    if (query_value(req, "offset", v) && (!parse_query_int(v, &offset) || offset < 0)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    bool has_provider = false;
+    int64_t provider_id = 0;
+    if (query_value(req, "provider_id", v)) {
+      if (!parse_positive_id(v, &provider_id)) return send_error_json(req, 422, "Invalid request");
+      has_provider = true;
+    }
+    if (query_value(req, "success", v)) {
+      if (v == "true") success_filter = 1;
+      else if (v == "false") success_filter = 0;
+      else return send_error_json(req, 422, "Invalid request");
+    }
+    if (query_value(req, "days", v) && (!parse_query_int(v, &days) || days < 1 || days > 90)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    std::string event_type;
+    const bool has_event = query_value(req, "event_type", event_type);
+    int status = 500;
+    cJSON *resp = bam_notifications_logs_list_json(&caller, limit, offset, has_provider, provider_id,
+                                                   has_event ? event_type.c_str() : nullptr, success_filter, days,
+                                                   &status);
+    return send_api_result(req, resp, status, false);
+  }
+  static const char *const perms[] = {"notifications:delete"};
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  std::string v;
+  int older_than_days = 30;
+  if (query_value(req, "older_than_days", v) &&
+      (!parse_query_int(v, &older_than_days) || older_than_days < 1)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  int status = 500;
+  cJSON *resp = bam_notifications_logs_clear_json(&caller, older_than_days, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notifications_logs_stats_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"notifications:read"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  std::string v;
+  int days = 7;
+  if (query_value(req, "days", v) && (!parse_query_int(v, &days) || days < 1 || days > 90)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  int status = 500;
+  cJSON *resp = bam_notifications_logs_stats_json(&caller, days, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notifications_app_message_handler(httpd_req_t *req) {
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!notification_send_gate(req, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_notifications_app_message_json(&caller, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notifications_app_channels_handler(httpd_req_t *req) {
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!notification_send_gate(req, &caller, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_notifications_app_channels_json(&caller, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notifications_photo_handler(httpd_req_t *req) {
+  (void)req;
+  return send_error_json(req, 404, "Photo not found");
+}
+
+esp_err_t notification_templates_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"notification_templates:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_notifications_templates_list_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notification_templates_variables_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"notification_templates:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_notifications_template_variables_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notification_templates_preview_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"notification_templates:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_notifications_template_preview_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t notification_templates_item_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/notification-templates");
+  int64_t template_id = 0;
+  const bool item = segs.size() == 1 && parse_positive_id(segs[0], &template_id);
+  const bool reset = segs.size() == 2 && parse_positive_id(segs[0], &template_id) && segs[1] == "reset";
+  if (!item && !reset) return send_error_json(req, 404, "Not Found");
+  esp_err_t send_err = ESP_OK;
+  if (req->method == HTTP_GET && item) {
+    static const char *const perms[] = {"notification_templates:read"};
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    int status = 500;
+    cJSON *resp = bam_notifications_template_get_json(template_id, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  static const char *const perms[] = {"notification_templates:update"};
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = nullptr;
+  if (req->method == HTTP_PUT && item) {
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    resp = bam_notifications_template_update_json(template_id, doc, &status);
+    cJSON_Delete(doc);
+  } else if (req->method == HTTP_POST && reset) {
+    resp = bam_notifications_template_reset_json(template_id, &status);
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t user_notifications_preferences_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"notifications:user_email"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  if (req->method == HTTP_GET) {
+    int status = 500;
+    cJSON *resp = bam_notifications_user_prefs_get_json(&caller, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_notifications_user_prefs_put_json(&caller, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -6584,7 +6855,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.server_port = BAM_HTTP_PORT;
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 260;  // 200+ routes incl. exact + wildcard aliases
+  cfg.max_uri_handlers = 300;  // 230+ routes incl. exact + wildcard aliases
   cfg.max_open_sockets = 10;  // HTTP + up to 8 realtime /api/v1/ws clients
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
@@ -6883,6 +7154,38 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/groups/*", HTTP_POST, groups_add_member_handler);
 
   // Wildcard last: API handlers above win, everything else serves the SPA.
+  // Phase 3: notifications, templates, user email preferences.
+  register_uri(s_httpd, "/api/v1/notifications", HTTP_GET, notifications_providers_handler);
+  register_uri(s_httpd, "/api/v1/notifications/", HTTP_GET, notifications_providers_handler);
+  register_uri(s_httpd, "/api/v1/notifications", HTTP_POST, notifications_providers_handler);
+  register_uri(s_httpd, "/api/v1/notifications/", HTTP_POST, notifications_providers_handler);
+  register_uri(s_httpd, "/api/v1/notifications/test-config", HTTP_POST, notifications_test_config_handler);
+  register_uri(s_httpd, "/api/v1/notifications/test-all", HTTP_POST, notifications_test_all_handler);
+  register_uri(s_httpd, "/api/v1/notifications/logs", HTTP_GET, notifications_logs_handler);
+  register_uri(s_httpd, "/api/v1/notifications/logs", HTTP_DELETE, notifications_logs_handler);
+  register_uri(s_httpd, "/api/v1/notifications/logs/stats", HTTP_GET, notifications_logs_stats_handler);
+  register_uri(s_httpd, "/api/v1/notifications/app-message", HTTP_POST, notifications_app_message_handler);
+  register_uri(s_httpd, "/api/v1/notifications/app-message/channels", HTTP_GET,
+               notifications_app_channels_handler);
+  register_uri(s_httpd, "/api/v1/notifications/photos/*", HTTP_GET, notifications_photo_handler);
+  register_uri(s_httpd, "/api/v1/notifications/*", HTTP_GET, notifications_provider_item_handler);
+  register_uri(s_httpd, "/api/v1/notifications/*", HTTP_PATCH, notifications_provider_item_handler);
+  register_uri(s_httpd, "/api/v1/notifications/*", HTTP_DELETE, notifications_provider_item_handler);
+  register_uri(s_httpd, "/api/v1/notifications/*", HTTP_POST, notifications_provider_item_handler);
+  register_uri(s_httpd, "/api/v1/notification-templates", HTTP_GET, notification_templates_list_handler);
+  register_uri(s_httpd, "/api/v1/notification-templates/", HTTP_GET, notification_templates_list_handler);
+  register_uri(s_httpd, "/api/v1/notification-templates/variables", HTTP_GET,
+               notification_templates_variables_handler);
+  register_uri(s_httpd, "/api/v1/notification-templates/preview", HTTP_POST,
+               notification_templates_preview_handler);
+  register_uri(s_httpd, "/api/v1/notification-templates/*", HTTP_GET, notification_templates_item_handler);
+  register_uri(s_httpd, "/api/v1/notification-templates/*", HTTP_PUT, notification_templates_item_handler);
+  register_uri(s_httpd, "/api/v1/notification-templates/*", HTTP_POST, notification_templates_item_handler);
+  register_uri(s_httpd, "/api/v1/user-notifications/preferences", HTTP_GET,
+               user_notifications_preferences_handler);
+  register_uri(s_httpd, "/api/v1/user-notifications/preferences", HTTP_PUT,
+               user_notifications_preferences_handler);
+
   register_uri(s_httpd, "/*", HTTP_GET, static_fallback_handler);
 
   ESP_LOGI(TAG, "HTTP server listening on port %d (API + SPA from %s)", BAM_HTTP_PORT, BAM_SD_STATIC_DIR);

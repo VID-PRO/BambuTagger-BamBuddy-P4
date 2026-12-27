@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v26, 43 tables, upstream-compatible; see
+Schema created on first open (schema v27, 47 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -106,6 +106,57 @@ CREATE TABLE IF NOT EXISTS api_keys (
 );
 
 -- Phase 1d: TOTP 2FA, schema_version -> '4'
+-- Phase 3: notification providers, logs, templates, user email preferences (schema v27)
+CREATE TABLE IF NOT EXISTS notification_providers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL,
+  provider_type VARCHAR(50) NOT NULL, enabled BOOLEAN DEFAULT 1, config TEXT NOT NULL,
+  attach_photo BOOLEAN DEFAULT 1, photo_skip_events JSON,
+  on_print_start BOOLEAN DEFAULT 0, on_print_complete BOOLEAN DEFAULT 1,
+  on_print_failed BOOLEAN DEFAULT 1, on_print_stopped BOOLEAN DEFAULT 1,
+  on_print_progress BOOLEAN DEFAULT 0, on_print_missing_spool_assignment BOOLEAN DEFAULT 0,
+  on_billing_charge_failed BOOLEAN DEFAULT 1, on_printer_offline BOOLEAN DEFAULT 0,
+  on_printer_error BOOLEAN DEFAULT 0, on_ai_failure_detection BOOLEAN DEFAULT 0,
+  on_filament_low BOOLEAN DEFAULT 0, on_maintenance_due BOOLEAN DEFAULT 0,
+  on_ams_humidity_high BOOLEAN DEFAULT 0, on_ams_temperature_high BOOLEAN DEFAULT 0,
+  on_ams_drying_complete BOOLEAN DEFAULT 0, on_ams_drying_suspended BOOLEAN DEFAULT 1,
+  on_ams_ht_humidity_high BOOLEAN DEFAULT 0, on_ams_ht_temperature_high BOOLEAN DEFAULT 0,
+  on_ha_sensor_alert BOOLEAN DEFAULT 0, on_location_ha_sensor_alert BOOLEAN DEFAULT 0,
+  on_plate_not_empty BOOLEAN DEFAULT 1, on_plate_clear_required BOOLEAN DEFAULT 0,
+  on_plate_changer_empty BOOLEAN DEFAULT 1, on_print_confirm_request BOOLEAN DEFAULT 1,
+  telegram_verdict_mode VARCHAR(16) DEFAULT 'buttons', on_bed_cooled BOOLEAN DEFAULT 0,
+  on_first_layer_complete BOOLEAN DEFAULT 0, on_print_pause_upcoming BOOLEAN DEFAULT 0,
+  on_print_paused BOOLEAN DEFAULT 0, on_app_message BOOLEAN DEFAULT 0,
+  on_stock_reorder_alert BOOLEAN DEFAULT 0, on_stock_break_alert BOOLEAN DEFAULT 0,
+  on_queue_job_added BOOLEAN DEFAULT 0, on_queue_job_assigned BOOLEAN DEFAULT 0,
+  on_queue_job_started BOOLEAN DEFAULT 0, on_queue_job_waiting BOOLEAN DEFAULT 1,
+  on_queue_job_skipped BOOLEAN DEFAULT 1, on_queue_job_failed BOOLEAN DEFAULT 1,
+  on_queue_completed BOOLEAN DEFAULT 0, on_filament_out_of_stock BOOLEAN DEFAULT 0,
+  quiet_hours_enabled BOOLEAN DEFAULT 0, quiet_hours_start VARCHAR(5), quiet_hours_end VARCHAR(5),
+  daily_digest_enabled BOOLEAN DEFAULT 0, daily_digest_time VARCHAR(5),
+  printer_id INTEGER REFERENCES printers (id) ON DELETE SET NULL,
+  last_success DATETIME, last_error TEXT, last_error_at DATETIME,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS notification_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider_id INTEGER NOT NULL REFERENCES notification_providers (id) ON DELETE CASCADE,
+  event_type VARCHAR(50) NOT NULL, title VARCHAR(255) NOT NULL, message TEXT NOT NULL,
+  success BOOLEAN DEFAULT 1, error_message TEXT, printer_id INTEGER,
+  printer_name VARCHAR(100), created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS notification_templates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, event_type VARCHAR(50) NOT NULL UNIQUE,
+  name VARCHAR(100) NOT NULL, title_template TEXT NOT NULL, body_template TEXT NOT NULL,
+  is_default BOOLEAN DEFAULT 1, created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS user_email_preferences (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+  notify_print_start BOOLEAN NOT NULL DEFAULT 1, notify_print_complete BOOLEAN NOT NULL DEFAULT 1,
+  notify_print_failed BOOLEAN NOT NULL DEFAULT 1, notify_print_stopped BOOLEAN NOT NULL DEFAULT 1,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Phase 1e rest: email OTP login codes (schema v26)
 CREATE TABLE IF NOT EXISTS user_otp_codes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -516,6 +567,10 @@ on first boot and never overwritten when invalid); legacy plaintext rows are re-
 boot and `GET /api/v1/auth/encryption-status` reports the state. Backup codes are stored as
 passlib hashes in `backup_codes_json`. SMTP settings/password live in the `settings` table
 (auth state flags likewise); `user_<id>_email_2fa_enabled` enables email OTP per user.
+Notification tables (schema v27) seed 44 default templates from
+`components/bam_notifications/notification_defaults.json`; provider configs keep write-only
+secrets masked in API responses. Background sweeper timestamps live in `settings`
+(`library_auto_purge_last_run`, `archive_auto_purge_last_run`).
 
 Upstream system groups (**Administrators**, **Operators**, **Viewers**) are seeded from
 `components/bam_auth/default_groups.json`; the permission catalog/categories and the API-key

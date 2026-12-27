@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.cpp" "http_api.cpp" "ws_hub.cpp"
+    SRCS "main.cpp" "http_api.cpp" "ws_hub.cpp" "sweepers.cpp"
     INCLUDE_DIRS "."
     REQUIRES
         bam_storage
@@ -11,6 +11,7 @@ idf_component_register(
         bam_library
         bam_projects
         bam_finance
+        bam_notifications
         esp_http_server
         esp_eth
         esp_netif

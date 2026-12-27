@@ -1427,3 +1427,48 @@ cJSON *bam_auth_2fa_email_send_json(const cJSON *body, const char *challenge_coo
 }
 
 }  // extern "C"
+
+namespace bamauth {
+
+bool send_email_config_impl(const char *smtp_host, int smtp_port, const char *security, bool auth_enabled,
+                            const char *username, const char *password, const char *from_email,
+                            const char *from_name, const char *to_email, const char *subject,
+                            const char *text_body, const char *html_body) {
+  SmtpSettings s;
+  s.configured = true;
+  s.host = smtp_host != nullptr ? smtp_host : "";
+  s.port = smtp_port;
+  s.security = security != nullptr && security[0] != '\0' ? security : "starttls";
+  if (s.security != "starttls" && s.security != "ssl" && s.security != "none") s.security = "starttls";
+  s.auth_enabled = auth_enabled;
+  s.username = username != nullptr ? username : "";
+  s.password = password != nullptr ? password : "";
+  s.from_email = from_email != nullptr ? from_email : "";
+  s.from_name = from_name != nullptr && from_name[0] != '\0' ? from_name : "Bambuddy";
+  return send_email_smtp(s, to_email != nullptr ? to_email : "", subject != nullptr ? subject : "",
+                         text_body != nullptr ? text_body : "", html_body != nullptr ? html_body : "");
+}
+
+void sweep_prune_impl() {
+  if (!s_initialized) return;
+  DbLock lock;
+  exec_sql_locked("DELETE FROM auth_ephemeral_tokens WHERE expires_at < datetime('now');");
+  exec_sql_locked("DELETE FROM auth_rate_limit_events WHERE occurred_at < datetime('now', '-1 day');");
+  exec_sql_locked("DELETE FROM user_otp_codes WHERE expires_at < datetime('now', '-1 day');");
+}
+
+}  // namespace bamauth
+
+extern "C" {
+
+bool bam_auth_send_email_config(const char *smtp_host, int smtp_port, const char *security, bool auth_enabled,
+                               const char *username, const char *password, const char *from_email,
+                               const char *from_name, const char *to_email, const char *subject,
+                               const char *text_body, const char *html_body) {
+  return bamauth::send_email_config_impl(smtp_host, smtp_port, security, auth_enabled, username, password,
+                                         from_email, from_name, to_email, subject, text_body, html_body);
+}
+
+void bam_auth_sweep_prune(void) { bamauth::sweep_prune_impl(); }
+
+}  // extern "C"

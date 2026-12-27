@@ -82,6 +82,13 @@ cJSON *bam_auth_2fa_email_enable_confirm_json(const char *authorization, const c
                                               bool *www_auth);
 cJSON *bam_auth_2fa_email_disable_json(const char *authorization, const cJSON *body, int *status, bool *www_auth);
 cJSON *bam_auth_2fa_email_send_json(const cJSON *body, const char *challenge_cookie, int *status, bool *www_auth);
+// Sends a mail through an explicit SMTP config (notification provider "email").
+bool bam_auth_send_email_config(const char *smtp_host, int smtp_port, const char *security, bool auth_enabled,
+                               const char *username, const char *password, const char *from_email,
+                               const char *from_name, const char *to_email, const char *subject,
+                               const char *text_body, const char *html_body);
+// Prunes expired auth tokens/rate-limit events/OTP codes (background sweeper).
+void bam_auth_sweep_prune(void);
 
 // GET /api/v1/auth/me. `authorization` is the raw header value ("Bearer ..."),
 // `x_api_key` the optional X-API-Key header.
@@ -144,6 +151,12 @@ typedef struct {
   bool has_api_key;
   int64_t api_key_id;
 } bam_auth_caller_t;
+
+// require_notification_send: JWT users need notifications:update; API keys need
+// can_send_notifications plus owner notifications:update (upstream core/auth.py).
+bool bam_auth_authorize_notification_send(const char *authorization, const char *x_api_key,
+                                          bam_auth_caller_t *caller_out, int *status, bool *www_auth,
+                                          char *detail, size_t detail_len);
 
 // Returns true when the request may proceed. On false, *status/*www_auth/detail
 // describe the HTTP error to send. With auth disabled everything is allowed

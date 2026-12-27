@@ -73,7 +73,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
 `hmac`, `struct`); no packages to install. It mirrors the firmware contract:
 
 - `GET /api/health` — same JSON schema as `main/http_api.cpp` (`status`, `service`, `board`,
-  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v26 / 43 tables,
+  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v27 / 47 tables,
   `network`, `uptime_ms`)
 - `GET/PUT/PATCH /api/v1/settings` — SQLite-backed settings subset, **permission-gated when
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
@@ -91,6 +91,15 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   response carries `qr_code_b64` as base64 of an 8-bit grayscale PNG (6 px/module, 2-module
   quiet zone, native byte-mode ECC-M QR versions 1..12) plus the extra `otpauth_uri` field;
   `qr_code_b64` is empty only when the URI exceeds 287 bytes.
+- **Notifications, templates & sweepers** (Phase 3, details [NOTIFICATIONS.md](NOTIFICATIONS.md)):
+  `GET/POST /api/v1/notifications`, `GET/PATCH/DELETE /notifications/{id}`, `POST
+  /notifications/test-config|test-all|{id}/test`, `GET/DELETE /notifications/logs`, `GET
+  /notifications/logs/stats`, `POST /notifications/app-message`, `GET
+  /notifications/app-message/channels`, `GET /notifications/photos/{name}` (404),
+  `GET/PUT /notification-templates[...]` (44 seeded defaults), `GET/PUT
+  /user-notifications/preferences`; `run_sweepers(now)` + daemon sweeper thread. Simulator
+  email delivery uses `smtplib`; webhook/ntfy/discord/gotify/bark/telegram/pushover/callmebot/
+  homeassistant delivery is implemented host-side with SSRF guards.
 - **SMTP, password reset, email OTP & encryption** (Phase 1e rest) — `GET/POST
   /api/v1/auth/smtp`, `POST /api/v1/auth/smtp/test` (real `smtplib` delivery, e.g. to a local
   fake SMTP server), `POST /api/v1/auth/advanced-auth/enable|disable`, `POST
@@ -239,7 +248,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   card (printers, storage locations, spools, filament catalog, AMS assignments and printer
   locations).
 
-The simulator DB (`.sim/bambuddy.db`) uses the same schema v26 as the firmware (43 tables), the
+The simulator DB (`.sim/bambuddy.db`) uses the same schema v27 as the firmware (47 tables), the
 seeded system groups (`components/bam_auth/default_groups.json`), the permission catalog and
 API-key scope map (`components/bam_auth/permissions.json`) and the JWT secret in
 `.sim/.jwt_secret`. Everything under `.sim/` is git-ignored.
@@ -297,6 +306,13 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_twofa.py` — RFC 6238 vectors, TOTP setup/enable/login challenge/verify,
   replay guard, backup-code consumption/regeneration, cookie binding, 2FA rate limit, QR
   encoder reference vectors and PNG pixel layout
+- `tests/test_simulator_notifications.py` - provider CRUD/secret masking+merge/new-type
+  handling/printer binding, validation, template list/get/update/reset/preview/variables,
+  email test delivery via local fake SMTP, test-all/logs filters/stats/clear, app-message
+  channels/rate limit/API-key gate, user email preferences
+- `tests/test_simulator_sweepers.py` - auth token/rate-event/OTP pruning, trash retention
+  hard-delete, library/archive auto-purge with 24 h throttle, favorites/external/never-printed
+  rules, archive purge_stats hard delete
 - `tests/test_simulator_auth_email.py` — SMTP settings/validation/password retention and
   test delivery against a local fake SMTP server, advanced-auth admin gate, forgot/reset
   password link flow (single-use, expiry, LDAP exclusion, rate limits), email OTP
@@ -583,7 +599,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 | Simulated | Real implementation |
 | --- | --- |
 | `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*` (incl. `plates`, `plate-thumbnail`, `gcode`, `dl`), `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `plates`, `plate-thumbnail`, `slicer-token`, `dl`, `add-to-queue`), `/api/v1/library/folders*` (incl. `by-project`, `by-archive`, `readme`), `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
-| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v26) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
+| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v27) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, `.sim/.mfa_encryption_key`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, `/sdcard/bambuddy/.mfa_encryption_key`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
 | Upstream Bambuddy React SPA branded by `scripts/apply_spa_branding.py` and built by `scripts/build_spa.py` (`/` + history fallback; `--spa-dir`/`--no-spa`) | Copy `.upstream/bambuddy/static/*` to `/sdcard/bambuddy/static/` on the P4 (built-in placeholder otherwise) |
@@ -596,11 +612,12 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 
 The simulator intentionally does **not** fake every upstream route; it verifies all ported
 Phase-2 APIs while the native port grows. Pages of the real SPA that need unported host/hardware
-features (MQTT/FTPS live telemetry, slicer jobs, cloud integrations, notifications, ...) show
-their empty/error states. Email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived
-camera-stream tokens, server-side slicing/geometry previews, background sweepers and queue
-toasts are not implemented yet (see [AUTH.md](AUTH.md), [DOMAIN.md](DOMAIN.md) and
-[REALTIME.md](REALTIME.md)).
+features (MQTT/FTPS live telemetry, slicer jobs, cloud integrations, live notification event
+dispatch, ...) show their empty/error states. LDAP/OIDC login flows, long-lived camera-stream
+tokens, server-side slicing/geometry previews and queue toasts are not implemented yet (see
+[AUTH.md](AUTH.md), [NOTIFICATIONS.md](NOTIFICATIONS.md), [DOMAIN.md](DOMAIN.md) and
+[REALTIME.md](REALTIME.md)). Notification providers/templates/logs, SMTP email OTP + password
+reset, and background sweepers are implemented in the simulator and firmware.
 
 ## Screenshots
 

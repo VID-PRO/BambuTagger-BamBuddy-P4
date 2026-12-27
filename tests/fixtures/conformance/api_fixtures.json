@@ -508,5 +508,81 @@
       "encrypted_rows.user_totp": 0,
       "decryption_broken": false
     }
+  },
+  {
+    "name": "notifications_list_empty",
+    "upstream_route": "GET /api/v1/notifications",
+    "method": "GET",
+    "path": "/api/v1/notifications",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_array_length": 0
+  },
+  {
+    "name": "notifications_logs_empty",
+    "upstream_route": "GET /api/v1/notifications/logs",
+    "method": "GET",
+    "path": "/api/v1/notifications/logs",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_array_length": 0
+  },
+  {
+    "name": "notifications_logs_stats_empty",
+    "upstream_route": "GET /api/v1/notifications/logs/stats",
+    "method": "GET",
+    "path": "/api/v1/notifications/logs/stats",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_keys": [
+      "by_event_type",
+      "by_provider"
+    ],
+    "expect_values": {
+      "total": 0,
+      "success_count": 0,
+      "failure_count": 0
+    }
+  },
+  {
+    "name": "notifications_app_channels_empty",
+    "upstream_route": "GET /api/v1/notifications/app-message/channels",
+    "method": "GET",
+    "path": "/api/v1/notifications/app-message/channels",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_array_length": 0
+  },
+  {
+    "name": "notification_templates_seeded",
+    "upstream_route": "GET /api/v1/notification-templates",
+    "method": "GET",
+    "path": "/api/v1/notification-templates",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_array_length": 44
+  },
+  {
+    "name": "notification_templates_variables",
+    "upstream_route": "GET /api/v1/notification-templates/variables",
+    "method": "GET",
+    "path": "/api/v1/notification-templates/variables",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_array_length": 44
+  },
+  {
+    "name": "user_notification_preferences_defaults",
+    "upstream_route": "GET /api/v1/user-notifications/preferences",
+    "method": "GET",
+    "path": "/api/v1/user-notifications/preferences",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_values": {
+      "notify_print_start": true,
+      "notify_print_complete": true,
+      "notify_print_failed": true,
+      "notify_print_stopped": true
+    }
   }
 ]

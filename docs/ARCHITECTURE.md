@@ -107,7 +107,7 @@ Consequences:
   queue (`print_queue`; schema v11) lives in `components/bam_queue/` - see
   `docs/QUEUE.md`. Managed library files and folders (`library_files` v12, `library_folders`
   v13, tags v14, variant groups v15, archive photos column v16, timelapse path column v17,
-print_log_entries v18, archive_aliases v19 + archive confirm columns v20 + print batches v21 + queue variants v22 + projects/project_bom_items v23 + finance/cost centers v24 + external library file mtime v25 + user_otp_codes v26, 43 tables, stored under `library/`, with
+print_log_entries v18, archive_aliases v19 + archive confirm columns v20 + print batches v21 + queue variants v22 + projects/project_bom_items v23 + finance/cost centers v24 + external library file mtime v25 + user_otp_codes v26 + notification tables v27, 47 tables, stored under `library/`, with
   trash/restore/purge) live in `components/bam_library/` - see `docs/LIBRARY.md`. Projects and
   project BOM items (schema v23) live in `components/bam_projects/` - see `docs/PROJECTS.md`.
   External library folders and scanning (schema v25 adds `library_files.fs_modified_at`, no new

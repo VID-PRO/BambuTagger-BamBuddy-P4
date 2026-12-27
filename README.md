@@ -176,8 +176,8 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   client), advanced-auth enable/disable, forgot/reset-password single-use links with rate
   limits, email OTP 2FA (`/2fa/email/*`, `method=email` verify, `user_otp_codes`), admin 2FA
   reset clearing both factors, TOTP secret Fernet-compatible encryption at rest
-  (`.mfa_encryption_key`, boot migration) and `/auth/encryption-status`; schema v26 / 43
-  tables; simulator + `tests/test_simulator_auth_email.py`; LDAP/OIDC SSO flows remain open
+  (`.mfa_encryption_key`, boot migration) and `/auth/encryption-status`; schema v26;
+  simulator + `tests/test_simulator_auth_email.py`; LDAP/OIDC SSO flows remain open
 
 ### Phase 2a (printers & core inventory) — done (details: [docs/DOMAIN.md](docs/DOMAIN.md))
 
@@ -609,8 +609,8 @@ batches implemented; library-file sources since the library slice)
   owner scope resolution, `/api/v1/printers` + `/api/v1/printer-locations` filtering and
   write guards, `access_code` visibility, printer-delete cleanup; simulator +
   `tests/test_simulator_printer_scope.py`
-- [x] External library folders + scan (schema v25 adds `library_files.fs_modified_at`; 43 tables
-  since v26 adds `user_otp_codes`):
+- [x] External library folders + scan (schema v25 adds `library_files.fs_modified_at`; 47 tables
+  since v27 adds `user_otp_codes` + notification tables):
   `/api/v1/library/folders/external` validation and `/api/v1/library/folders/{id}/scan`
   recursive sync (thumbnails/metadata, hidden filtering, fs mtimes, cleanup, queue/variant
   release); simulator + `tests/test_simulator_library_external_folders.py`; firmware keeps the
@@ -662,14 +662,22 @@ batches implemented; library-file sources since the library slice)
   `tests/test_simulator_archive_plate_preview.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
+- [x] Phase 3 software slice: notifications, message templates & background sweepers
+  (`docs/NOTIFICATIONS.md`): provider CRUD with write-only secret masking/merge and printer
+  scope, test-config/test-all/provider-test, logs list/stats/clear with scope filtering,
+  app-message channels + 20/min rate limit, 44 seeded templates + variables/preview/update/reset,
+  per-user email preferences, and the 15-minute sweeper (auth token/rate-event/OTP pruning,
+  library trash retention, throttled library/archive auto-purges); schema v27 / 47 tables;
+  email delivery via the shared SMTP client on the P4 (simulator also delivers HTTP providers);
+  simulator + `tests/test_simulator_notifications.py`, `tests/test_simulator_sweepers.py`
 - [ ] Phase 2c remaining hardware/companion work: MQTT/FTPS printer connectivity and live
   telemetry (`printer_status`/`get_status`, assignment auto-configure, live queue
   dispatch/scheduler/start/stop against real printers), camera/WLED/drying/plate detection,
-  background library/archive sweepers, notifications/cloud/HA/Spoolman, server-side
+  notification HTTP transports on the P4 / live event dispatch, cloud/HA/Spoolman, server-side
   slicing/geometry preview/STL/PDF thumbnails, remaining media routes for library/printer
-  images/icons and runtime variant dispatch (all host-feasible Phase 2c software slices are
-  implemented in firmware + simulator)
-- [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
+  images/icons and runtime variant dispatch
+- [ ] Remaining `/api/v1/*` routes/models (OIDC/LDAP flows, long-lived tokens, ...) and
+  API conformance harness extensions
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 
 > Firmware compiles with ESP-IDF 5.5.1 (`idf.py set-target esp32p4 && idf.py build`).
@@ -752,11 +760,13 @@ components/
   bam_archives/            Phase-2c print archives: 3MF ZIP/XML/JSON metadata + thumbnail/gcode extraction, archive CRUD, tags, purge/settings, delete queue guard, gcode
   bam_queue/               Phase-2c print queue: create from archives/library files + bulk add-to-queue, PATCH/cancel/delete/reorder, ownership gates
   bam_library/             Phase-2c library: folders tree/CRUD + access rules, tags + bulk-assign, variant groups, stats/bulk move+delete, managed 3MF uploads (gcode.3mf), list/get/PUT, trash/restore/purge
+  bam_notifications/       Phase 3: notification providers/logs/templates, user email preferences, seeded default templates JSON
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
   main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP
   http_api.h/.cpp          /api/* routes (health, settings, auth, 2fa, admin, domain) + SPA
   ws_hub.h/.cpp            Phase-2c realtime WebSocket hub (/api/v1/ws, token gate, broadcasts)
+  sweepers.h/.cpp          Phase 3 background task: auth pruning, trash retention, library/archive auto-purge
   idf_component.yml        managed dependency chunlinboss/esp_sqlite3 ^0.3.3
 docs/
   ARCHITECTURE.md          native port architecture + upstream mapping
@@ -775,10 +785,11 @@ FINANCE.md               Phase-2c contract: finance defaults, cost centers, budg
   ROADMAP.md               phased migration plan and feature priority
   UPSTREAM_SYNC.md         branch/import workflow for upstream commits
   SIMULATION.md            host Web-UI simulation + screenshot commands
+  NOTIFICATIONS.md         Phase-3 contract: notification providers/logs/templates, app messages, user prefs, sweepers
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA, admin, domain, maintenance, archives, queue, library+folders+tags+variants+trash, WS hub, schema v15)
+  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA/email/SMTP, admin, domain, maintenance, archives, queue, library, notifications/templates/sweepers, WS hub, schema v27)
   sim_web/index.html       Phase-1d/2 Web-UI preview (auth, admin, domain cards, demo login)
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules

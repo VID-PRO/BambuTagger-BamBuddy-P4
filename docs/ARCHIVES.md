@@ -222,7 +222,8 @@ when absent from the 3MF; `created_at` is ISO with `T`.
 energy/plug snapshot accounting (depends on the print-log
 table), `/{id}/timelapse/info|thumbnails|scan|select|process|job`,
 `/{id}/printer-media`, `/{id}/media*`,
-background auto-purge sweeper (settings persist only), full `extra_data` parsing/`object_count`/
+background auto-purge sweeper is implemented in Phase 3 (`docs/NOTIFICATIONS.md`), full
+`extra_data` parsing/`object_count`/
 MakerWorld-id duplicate detection, print-log row cleanup
 for `purge_stats=true` (no print-log table yet). Archive writes emit `archive_created`
 (upload) and `archive_updated` (PATCH/favorite/delete/source/F3D/upload-source) realtime
