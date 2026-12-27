@@ -2357,10 +2357,54 @@ cJSON *plates_result_to_json(const bamthreemf::PlatesResult &pr, const char *id_
   return o;
 }
 
+bool confirm_unattended_fetch(httpd_req_t *req) {
+  static const char *const agents[] = {
+      "bot", "crawler", "spider", "facebookexternalhit", "whatsapp", "skypeuripreview",
+      "bingpreview", "safelinks", "urldefense", "proofpoint", "mimecast", "barracuda", "forcepoint"};
+  const std::string ua = bamauth::to_lower_ascii(get_header(req, "User-Agent"));
+  for (const char *agent : agents) {
+    if (ua.find(agent) != std::string::npos) return true;
+  }
+  struct HeaderRule {
+    const char *name;
+    const char *marker1;
+    const char *marker2;
+  };
+  static const HeaderRule rules[] = {
+      {"Purpose", "prefetch", "preview"},
+      {"X-Purpose", "prefetch", "preview"},
+      {"X-Moz", "prefetch", nullptr},
+      {"Sec-Purpose", "prefetch", nullptr},
+  };
+  for (const auto &rule : rules) {
+    const std::string value = bamauth::to_lower_ascii(get_header(req, rule.name));
+    if (value.empty()) continue;
+    if (value.find(rule.marker1) != std::string::npos) return true;
+    if (rule.marker2 != nullptr && value.find(rule.marker2) != std::string::npos) return true;
+  }
+  return false;
+}
+
+esp_err_t send_confirm_result(httpd_req_t *req, const BamConfirmResponse &result) {
+  if (result.html) {
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, result.body.data(), result.body.size());
+  }
+  return send_error_json(req, result.status, result.body.c_str());
+}
+
 esp_err_t archives_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
   int64_t run_id = 0;
+  if (segs.size() == 3 && segs[0] == "confirm") {
+    std::string tap_value;
+    const bool tap = query_value(req, "tap", tap_value) && tap_value == "1";
+    const BamConfirmResponse result =
+        bam_archives_confirm_handle(segs[1], segs[2], false, tap, confirm_unattended_fetch(req));
+    return send_confirm_result(req, result);
+  }
   if (segs.size() == 5 && parse_positive_id(segs[0], &id) && segs[1] == "media" && segs[2] == "dl") {
     auto send_download_error = [&req](int code, const char *message) -> esp_err_t {
       httpd_resp_set_status(req, code == 403 ? "403 Forbidden" : "404 Not Found");
@@ -3562,6 +3606,10 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
 
 esp_err_t archives_post_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
+  if (segs.size() == 3 && segs[0] == "confirm") {
+    const BamConfirmResponse result = bam_archives_confirm_handle(segs[1], segs[2], true, false, true);
+    return send_confirm_result(req, result);
+  }
   if (segs.size() == 1 && segs[0] == "upload") return archives_upload_handler(req);
   if (segs.size() == 1 && segs[0] == "upload-bulk") return archives_upload_bulk_handler(req);
   if (segs.size() == 1 && segs[0] == "recalculate-costs") {

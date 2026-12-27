@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v19, 32 tables, upstream-compatible; see
+Schema created on first open (schema v20, 32 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -326,6 +326,14 @@ CREATE TABLE IF NOT EXISTS archive_aliases (
   merged_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_archive_aliases_archive_id ON archive_aliases (archive_id);
+
+-- Phase 2c: archive outcome confirmation columns, schema_version -> '20'
+ALTER TABLE print_archives ADD COLUMN user_verdict_at DATETIME;
+ALTER TABLE print_archives ADD COLUMN confirm_requested BOOLEAN DEFAULT 0;
+ALTER TABLE print_archives ADD COLUMN confirm_token VARCHAR(64);
+ALTER TABLE print_archives ADD COLUMN confirm_token_used_at DATETIME;
+CREATE UNIQUE INDEX IF NOT EXISTS ix_print_archives_confirm_token
+  ON print_archives (confirm_token) WHERE confirm_token IS NOT NULL;
 ```
 
 The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch

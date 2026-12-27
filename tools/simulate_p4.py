@@ -444,6 +444,10 @@ CREATE TABLE IF NOT EXISTS print_archives (
   quantity INTEGER DEFAULT 1,
   user_verdict VARCHAR(10),
   user_verdict_source VARCHAR(16),
+  user_verdict_at DATETIME,
+  confirm_requested BOOLEAN DEFAULT 0,
+  confirm_token VARCHAR(64),
+  confirm_token_used_at DATETIME,
   created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   deleted_at DATETIME
@@ -640,8 +644,9 @@ CREATE TABLE IF NOT EXISTS archive_aliases (
   merged_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_archive_aliases_archive_id ON archive_aliases (archive_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '19')
-  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 19 THEN '19' ELSE value END;
+-- Phase 2c: archive outcome confirmation columns, schema_version -> '20'
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '20')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 20 THEN '20' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -713,6 +718,16 @@ def init_db() -> None:
             con.execute("ALTER TABLE print_archives ADD COLUMN photos TEXT")
         if "timelapse_path" not in archive_cols:
             con.execute("ALTER TABLE print_archives ADD COLUMN timelapse_path VARCHAR(500)")
+        for col, decl in (
+            ("user_verdict_at", "DATETIME"),
+            ("confirm_requested", "BOOLEAN DEFAULT 0"),
+            ("confirm_token", "VARCHAR(64)"),
+            ("confirm_token_used_at", "DATETIME"),
+        ):
+            if col not in archive_cols:
+                con.execute(f"ALTER TABLE print_archives ADD COLUMN {col} {decl}")
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_print_archives_confirm_token "
+                    "ON print_archives (confirm_token) WHERE confirm_token IS NOT NULL")
         for name, cfg in default_groups().items():
             if not isinstance(cfg, dict):
                 continue
@@ -5540,7 +5555,8 @@ _ARCHIVE_COLUMNS = (
     "print_time_seconds, filament_used_grams, filament_type, filament_color, layer_height, "
     "nozzle_diameter, bed_type, sliced_for_model, status, extra_data, makerworld_url, designer, "
     "external_url, is_favorite, tags, notes, cost, failure_reason, quantity, user_verdict, "
-    "user_verdict_source, created_by_id, created_at, deleted_at, photos, timelapse_path"
+    "user_verdict_source, created_by_id, created_at, deleted_at, photos, timelapse_path, "
+    "user_verdict_at, confirm_requested, confirm_token_used_at"
 )
 _ARCHIVE_MAX_UPLOAD = 16 * 1024 * 1024
 _ARCHIVE_STATUSES = ("completed", "failed", "aborted", "cancelled")
@@ -5832,8 +5848,9 @@ def _archive_to_json(row: sqlite3.Row) -> dict:
         "failure_reason": nstr("failure_reason"),
         "quantity": int(row["quantity"]) if row["quantity"] is not None else 1,
         "user_verdict": nstr("user_verdict"), "user_verdict_source": nstr("user_verdict_source"),
-        "user_verdict_at": None,
-        "confirm_requested": False, "clears_plate": False,
+        "user_verdict_at": _iso(row["user_verdict_at"]) if row["user_verdict_at"] is not None else None,
+        "confirm_requested": bool(row["confirm_requested"]) if row["confirm_requested"] is not None else False,
+        "clears_plate": False,
         "run_id": None, "latest_run_id": None, "timelapse_count": 0,
         "energy_kwh": None, "energy_cost": None, "wear_cost": None,
         "created_at": _iso(row["created_at"]),
@@ -9022,6 +9039,190 @@ def archive_merge(survivor_ids: list[int]) -> tuple[int, object]:
             con.close()
         merged_done.append({"survivor_id": survivor_id, "merged_ids": merged_ids})
     return 200, {"merged": merged_done, "skipped": skipped}
+
+
+_CONFIRM_LABELS = {"good": "Good part", "reject": "Rejected"}
+_CONFIRM_SOURCE_PHRASES = {
+    "dialog": "in the app",
+    "link": "with a one-tap link",
+    "plate_clear": "automatically when the print plate was cleared",
+    "printer_card": "from the printer card",
+    "api": "through the API",
+    "reaction": "with a reaction in chat",
+}
+_CONFIRM_UNATTENDED_AGENTS = (
+    "bot", "crawler", "spider", "facebookexternalhit", "whatsapp", "skypeuripreview",
+    "bingpreview", "safelinks", "urldefense", "proofpoint", "mimecast", "barracuda", "forcepoint",
+)
+
+
+def _confirm_now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+
+def _confirm_when(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _confirm_page(glyph: str, heading: str, body: str) -> str:
+    return (
+        "<!doctype html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<title>Bambuddy</title></head>"
+        "<body style='font-family: system-ui, sans-serif; background:#1a1d21; color:#fff; display:flex;"
+        " align-items:center; justify-content:center; min-height:90vh; margin:0'>"
+        "<div style='text-align:center; padding:0 1.5rem; max-width:32rem'>"
+        f"<div style='font-size:3rem'>{glyph}</div><h2>{heading}</h2>{body}</div></body></html>"
+    )
+
+
+def _confirm_archive_row(con: sqlite3.Connection, archive_id: int) -> dict | None:
+    row = con.execute(
+        "SELECT id, print_name, filename, user_verdict, user_verdict_source, user_verdict_at, "
+        "confirm_token, confirm_token_used_at FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+    return None if row is None else dict(row)
+
+
+def _confirm_run_row(con: sqlite3.Connection, run_id: int) -> dict | None:
+    row = con.execute(
+        "SELECT id, archive_id, status, user_verdict, user_verdict_source, user_verdict_at, "
+        "confirm_token, confirm_token_used_at FROM print_log_entries WHERE id = ?", (run_id,)).fetchone()
+    return None if row is None else dict(row)
+
+
+def _confirm_latest_run(con: sqlite3.Connection, archive_id: int) -> dict | None:
+    row = con.execute(
+        "SELECT id, archive_id, status, user_verdict, user_verdict_source, user_verdict_at, "
+        "confirm_token, confirm_token_used_at FROM print_log_entries "
+        "WHERE archive_id = ? AND status != 'running' ORDER BY started_at DESC, id DESC LIMIT 1",
+        (archive_id,)).fetchone()
+    return None if row is None else dict(row)
+
+
+def _confirm_token_holder(con: sqlite3.Connection, token: str) -> tuple[dict, dict | None] | None:
+    if not token:
+        return None
+    row = con.execute(
+        "SELECT id FROM print_log_entries WHERE confirm_token = ? AND status != 'running' LIMIT 1",
+        (token,)).fetchone()
+    if row is not None:
+        run = _confirm_run_row(con, int(row["id"]))
+        if run is None or run["archive_id"] is None:
+            return None
+        archive = _confirm_archive_row(con, int(run["archive_id"]))
+        return None if archive is None else (archive, run)
+    row = con.execute("SELECT id FROM print_archives WHERE confirm_token = ? LIMIT 1", (token,)).fetchone()
+    if row is None:
+        return None
+    archive = _confirm_archive_row(con, int(row["id"]))
+    return None if archive is None else (archive, None)
+
+
+def _confirm_already_answered_page(con: sqlite3.Connection, archive: dict, run: dict | None) -> str:
+    name = html.escape(archive["print_name"] or archive["filename"] or "")
+    answered = run if run is not None else archive
+    used_at = answered["user_verdict_at"] or answered["confirm_token_used_at"]
+    when = _confirm_when(used_at)
+    how = _CONFIRM_SOURCE_PHRASES.get(answered["user_verdict_source"] or "")
+    label = _CONFIRM_LABELS.get(answered["user_verdict"] or "")
+    if label:
+        recorded = f"Recorded as <strong>{label}</strong>"
+        if how:
+            recorded += f" {how}"
+        if when:
+            recorded += f" on {when}"
+        recorded += "."
+    else:
+        recorded = "This prompt was already answered and the verdict has since been cleared."
+    external = _setting_get(con, "external_url")
+    base = external.rstrip("/") if external else os.environ.get("APP_URL", "http://localhost:5173").rstrip("/")
+    run_param = f"&run={run['id']}" if run is not None else ""
+    link = html.escape(f"{base}/archives?confirm={archive['id']}{run_param}")
+    glyph = "&#10003;" if answered["user_verdict"] == "good" else (
+        "&#10007;" if answered["user_verdict"] else "&#8505;")
+    return _confirm_page(
+        glyph, "Already answered",
+        f"<p style='color:#9ca3af'>{name}</p>"
+        f"<p style='color:#9ca3af'>{recorded}</p>"
+        f"<p><a style='color:#00ae42' href='{link}'>Open this print in Bambuddy</a> to change it.</p>")
+
+
+def _confirm_prompt_page(archive: dict, verdict: str, tap: bool, unattended: bool) -> str:
+    name = html.escape(archive["print_name"] or archive["filename"] or "")
+    label = html.escape(_CONFIRM_LABELS.get(verdict, verdict))
+    form = (
+        "<form method='post' id='confirm-form'>"
+        "<button type='submit' style='font: inherit; font-size:1.1rem; padding:0.9rem 2rem;"
+        " border:0; border-radius:0.5rem; background:#00ae42; color:#fff'>Yes, record it</button>"
+        "</form>")
+    script = ("<script>document.getElementById('confirm-form').submit();</script>"
+              if tap and not unattended else "")
+    return _confirm_page(
+        "&#63;", "Confirm this outcome",
+        f"<p style='color:#9ca3af'>{name}</p>"
+        f"<p style='color:#9ca3af'>Record this print as <strong>{label}</strong>?</p>"
+        f"{form}{script}")
+
+
+def archive_confirm(token: str, verdict: str, is_post: bool, tap: bool, unattended: bool) -> tuple[int, object, bool]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}, False
+    if verdict not in ("good", "reject"):
+        return 400, {"detail": "Verdict must be 'good' or 'reject'"}, False
+    con = db_connect()
+    try:
+        holder = _confirm_token_holder(con, token)
+        if holder is None:
+            return 404, {"detail": "Confirmation link is invalid or was already used"}, False
+        archive, run = holder
+        used_holder = run if run is not None else archive
+        if used_holder["confirm_token_used_at"] is not None:
+            return 200, _confirm_already_answered_page(con, archive, run), True
+        if not is_post:
+            return 200, _confirm_prompt_page(archive, verdict, tap, unattended), True
+        # Record the verdict on the run it answers; mirror to the archive when
+        # that run is the latest finished one (or there is no run at all).
+        latest = _confirm_latest_run(con, int(archive["id"]))
+        target = run if run is not None else latest
+        now = _confirm_now()
+        if target is not None:
+            con.execute(
+                "UPDATE print_log_entries SET user_verdict = ?, user_verdict_source = 'link', "
+                "user_verdict_at = ?, confirm_token_used_at = CASE WHEN confirm_token IS NOT NULL AND "
+                "confirm_token != '' AND confirm_token_used_at IS NULL THEN ? ELSE confirm_token_used_at END "
+                "WHERE id = ?", (verdict, now, now, int(target["id"])))
+            if latest is None or int(latest["id"]) == int(target["id"]):
+                con.execute(
+                    "UPDATE print_archives SET user_verdict = ?, user_verdict_source = 'link', "
+                    "user_verdict_at = ?, confirm_token_used_at = CASE WHEN confirm_token IS NOT NULL AND "
+                    "confirm_token != '' AND confirm_token_used_at IS NULL THEN ? ELSE confirm_token_used_at END "
+                    "WHERE id = ?", (verdict, now, now, int(archive["id"])))
+        else:
+            con.execute(
+                "UPDATE print_archives SET user_verdict = ?, user_verdict_source = 'link', "
+                "user_verdict_at = ?, confirm_token_used_at = CASE WHEN confirm_token IS NOT NULL AND "
+                "confirm_token != '' AND confirm_token_used_at IS NULL THEN ? ELSE confirm_token_used_at END "
+                "WHERE id = ?", (verdict, now, now, int(archive["id"])))
+        con.commit()
+        label = "Good part" if verdict == "good" else "Rejected"
+        name = html.escape(archive["print_name"] or archive["filename"] or "")
+        glyph = "&#10003;" if verdict == "good" else "&#10007;"
+        return 200, _confirm_page(
+            glyph, label,
+            f"<p style='color:#9ca3af'>{name}</p>"
+            "<p style='color:#9ca3af'>Saved &mdash; you can close this page.</p>"), True
+    finally:
+        con.close()
 
 
 def archives_runs(archive_id: int) -> tuple[int, object]:
@@ -14101,6 +14302,24 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 self.wfile.write(body)
 
+        if len(segs) == 3 and segs[0] == "confirm" and method in ("GET", "POST"):
+            ua = (self.headers.get("User-Agent") or "").lower()
+            unattended = any(marker in ua for marker in _CONFIRM_UNATTENDED_AGENTS)
+            for header, markers in (("Purpose", ("prefetch", "preview")),
+                                    ("X-Purpose", ("prefetch", "preview")),
+                                    ("X-Moz", ("prefetch",)),
+                                    ("Sec-Purpose", ("prefetch",))):
+                value = (self.headers.get(header) or "").lower()
+                if value and any(marker in value for marker in markers):
+                    unattended = True
+            status, body, is_html = archive_confirm(
+                unquote(segs[1]), unquote(segs[2]), method == "POST",
+                params.get("tap") == "1", unattended)
+            if is_html:
+                self._send(status, "text/html; charset=utf-8", str(body).encode("utf-8"), cache=False)
+            else:
+                self._result(status, body)
+            return True
         if method == "GET":
             if len(segs) == 5 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "media" and segs[2] == "dl":
                 archive_id = int(segs[0])

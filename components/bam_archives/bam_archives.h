@@ -198,4 +198,18 @@ cJSON *bam_archives_upload_f3d_json(int64_t archive_id, const uint8_t *data, siz
                                     int *status);
 cJSON *bam_archives_delete_f3d_json(int64_t archive_id, int *status);
 }
+
+struct BamConfirmResponse {
+  int status = 400;
+  bool html = false;
+  std::string body;
+};
+
+// One-tap post-print outcome confirmation: GET/POST
+// /api/v1/archives/confirm/{token}/{verdict}. The token is the credential; GET
+// renders the prompt / already-answered HTML page without writing, POST records
+// the verdict (source 'link') on the run it asks about and mirrors it to the
+// archive for the latest finished run while retiring the spent token.
+BamConfirmResponse bam_archives_confirm_handle(const std::string &token, const std::string &verdict, bool is_post,
+                                               bool tap, bool unattended);
 #endif

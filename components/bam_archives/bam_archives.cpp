@@ -32,7 +32,8 @@ constexpr const char *kArchiveCols =
     "id, printer_id, filename, file_path, file_size, content_hash, thumbnail_path, print_name, print_time_seconds, "
     "filament_used_grams, filament_type, filament_color, layer_height, nozzle_diameter, bed_type, sliced_for_model, "
     "status, extra_data, makerworld_url, designer, external_url, is_favorite, tags, notes, cost, failure_reason, "
-    "quantity, user_verdict, user_verdict_source, created_by_id, created_at, deleted_at, photos, timelapse_path";
+    "quantity, user_verdict, user_verdict_source, created_by_id, created_at, deleted_at, photos, timelapse_path, "
+    "user_verdict_at, confirm_requested, confirm_token, confirm_token_used_at";
 
 struct ArchiveRow {
   int64_t id = 0;
@@ -40,11 +41,14 @@ struct ArchiveRow {
   int64_t printer_id = 0;
   std::string filename, file_path, thumbnail_path, print_name, filament_type, filament_color, bed_type,
       sliced_for_model, status = "completed", extra_data, makerworld_url, designer, external_url, tags, notes,
-      failure_reason, user_verdict, user_verdict_source, created_at, deleted_at, photos, timelapse_path;
+      failure_reason, user_verdict, user_verdict_source, created_at, deleted_at, photos, timelapse_path,
+      user_verdict_at, confirm_token, confirm_token_used_at;
   bool has_thumbnail = false, has_print_name = false, has_time = false, has_grams = false, has_layer = false,
        has_nozzle = false, has_bed_type = false, has_model = false, has_extra = false, has_tags = false,
        has_notes = false, has_cost = false, has_failure = false, has_creator = false, has_deleted = false,
-       is_favorite = false, has_verdict = false, has_verdict_source = false, has_photos = false;
+       is_favorite = false, has_verdict = false, has_verdict_source = false, has_photos = false,
+       has_verdict_at = false, has_confirm_requested = false, has_confirm_token = false,
+       has_confirm_token_used = false, confirm_requested = false;
   int64_t file_size = 0, print_time_seconds = 0, quantity = 1, created_by_id = 0;
   double filament_used_grams = 0.0, layer_height = 0.0, nozzle_diameter = 0.0, cost = 0.0;
   std::string content_hash;
@@ -113,6 +117,14 @@ void load_archive_row(sqlite3_stmt *st, ArchiveRow &a) {
   a.has_photos = col_has(st, 32);
   a.photos = col_str(st, 32);
   a.timelapse_path = col_str(st, 33);
+  a.has_verdict_at = col_has(st, 34);
+  a.user_verdict_at = col_str(st, 34);
+  a.has_confirm_requested = col_has(st, 35);
+  a.confirm_requested = sqlite3_column_int(st, 35) != 0;
+  a.has_confirm_token = col_has(st, 36);
+  a.confirm_token = col_str(st, 36);
+  a.has_confirm_token_used = col_has(st, 37);
+  a.confirm_token_used_at = col_str(st, 37);
 }
 
 void nullable_add_str(cJSON *o, const char *k, bool has, const std::string &v) {
@@ -190,8 +202,12 @@ cJSON *archive_to_json(const ArchiveRow &a) {
   cJSON_AddNumberToObject(o, "quantity", static_cast<double>(a.quantity));
   nullable_add_str(o, "user_verdict", a.has_verdict, a.user_verdict);
   nullable_add_str(o, "user_verdict_source", a.has_verdict_source, a.user_verdict_source);
-  cJSON_AddNullToObject(o, "user_verdict_at");
-  cJSON_AddBoolToObject(o, "confirm_requested", false);
+  if (a.has_verdict_at && !a.user_verdict_at.empty()) {
+    cJSON_AddStringToObject(o, "user_verdict_at", to_iso_datetime(a.user_verdict_at).c_str());
+  } else {
+    cJSON_AddNullToObject(o, "user_verdict_at");
+  }
+  cJSON_AddBoolToObject(o, "confirm_requested", a.confirm_requested);
   cJSON_AddBoolToObject(o, "clears_plate", false);
   cJSON_AddNullToObject(o, "run_id");
   cJSON_AddNullToObject(o, "latest_run_id");
@@ -409,7 +425,9 @@ esp_err_t bam_archives_init(const char *data_dir) {
       "status VARCHAR(20) DEFAULT 'completed', started_at DATETIME, completed_at DATETIME, extra_data TEXT, "
       "makerworld_url VARCHAR(500), designer VARCHAR(255), external_url VARCHAR(500), is_favorite BOOLEAN DEFAULT 0, "
       "tags TEXT, notes TEXT, cost REAL, failure_reason VARCHAR(100), quantity INTEGER DEFAULT 1, "
-      "user_verdict VARCHAR(10), user_verdict_source VARCHAR(16), created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, "
+      "user_verdict VARCHAR(10), user_verdict_source VARCHAR(16), user_verdict_at DATETIME, "
+      "confirm_requested BOOLEAN DEFAULT 0, confirm_token VARCHAR(64), confirm_token_used_at DATETIME, "
+      "created_by_id INTEGER REFERENCES users (id) ON DELETE SET NULL, "
       "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, deleted_at DATETIME, photos TEXT, "
       "timelapse_path VARCHAR(500));",
       "CREATE INDEX IF NOT EXISTS ix_print_archives_printer_id ON print_archives (printer_id);",
@@ -439,8 +457,8 @@ esp_err_t bam_archives_init(const char *data_dir) {
       "archive_id INTEGER NOT NULL REFERENCES print_archives (id) ON DELETE CASCADE, "
       "merged_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
       "CREATE INDEX IF NOT EXISTS ix_archive_aliases_archive_id ON archive_aliases (archive_id);",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '19') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 19 THEN '19' ELSE value END;",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '20') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 20 THEN '20' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;
@@ -449,6 +467,12 @@ esp_err_t bam_archives_init(const char *data_dir) {
   // databases get the columns via ALTER; already-present column errors are ignored.
   exec_sql_locked("ALTER TABLE print_archives ADD COLUMN photos TEXT;");
   exec_sql_locked("ALTER TABLE print_archives ADD COLUMN timelapse_path VARCHAR(500);");
+  exec_sql_locked("ALTER TABLE print_archives ADD COLUMN user_verdict_at DATETIME;");
+  exec_sql_locked("ALTER TABLE print_archives ADD COLUMN confirm_requested BOOLEAN DEFAULT 0;");
+  exec_sql_locked("ALTER TABLE print_archives ADD COLUMN confirm_token VARCHAR(64);");
+  exec_sql_locked("ALTER TABLE print_archives ADD COLUMN confirm_token_used_at DATETIME;");
+  exec_sql_locked("CREATE UNIQUE INDEX IF NOT EXISTS ix_print_archives_confirm_token "
+                  "ON print_archives (confirm_token) WHERE confirm_token IS NOT NULL;");
   return ESP_OK;
 }
 
@@ -5166,6 +5190,354 @@ cJSON *bam_archives_purge_settings_put_json(const cJSON *body, int *status) {
 
 
 }  // extern "C"
+
+namespace {
+
+struct ConfirmArchive {
+  int64_t id = 0;
+  std::string print_name, filename, user_verdict, user_verdict_source, user_verdict_at,
+      confirm_token, confirm_token_used_at;
+};
+
+struct ConfirmRun {
+  int64_t id = 0, archive_id = 0;
+  std::string user_verdict, user_verdict_source, user_verdict_at, confirm_token, confirm_token_used_at;
+};
+
+bool confirm_load_archive(sqlite3 *db, int64_t id, ConfirmArchive *out) {
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT id, print_name, filename, user_verdict, user_verdict_source, user_verdict_at, "
+                         "confirm_token, confirm_token_used_at FROM print_archives WHERE id = ?1 LIMIT 1;",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_int64(st, 1, id);
+  bool found = false;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    ConfirmArchive a;
+    a.id = sqlite3_column_int64(st, 0);
+    a.print_name = col_str(st, 1);
+    a.filename = col_str(st, 2);
+    a.user_verdict = col_str(st, 3);
+    a.user_verdict_source = col_str(st, 4);
+    a.user_verdict_at = col_str(st, 5);
+    a.confirm_token = col_str(st, 6);
+    a.confirm_token_used_at = col_str(st, 7);
+    *out = std::move(a);
+    found = true;
+  }
+  sqlite3_finalize(st);
+  return found;
+}
+
+bool confirm_load_run(sqlite3 *db, int64_t id, ConfirmRun *out) {
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT id, archive_id, user_verdict, user_verdict_source, user_verdict_at, "
+                         "confirm_token, confirm_token_used_at FROM print_log_entries WHERE id = ?1 LIMIT 1;",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_int64(st, 1, id);
+  bool found = false;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    ConfirmRun r;
+    r.id = sqlite3_column_int64(st, 0);
+    r.archive_id = sqlite3_column_type(st, 1) == SQLITE_NULL ? 0 : sqlite3_column_int64(st, 1);
+    r.user_verdict = col_str(st, 2);
+    r.user_verdict_source = col_str(st, 3);
+    r.user_verdict_at = col_str(st, 4);
+    r.confirm_token = col_str(st, 5);
+    r.confirm_token_used_at = col_str(st, 6);
+    *out = std::move(r);
+    found = true;
+  }
+  sqlite3_finalize(st);
+  return found;
+}
+
+bool confirm_latest_run(sqlite3 *db, int64_t archive_id, ConfirmRun *out) {
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT id FROM print_log_entries WHERE archive_id = ?1 AND status != 'running' "
+                         "ORDER BY started_at DESC, id DESC LIMIT 1;",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_int64(st, 1, archive_id);
+  bool found = false;
+  int64_t run_id = 0;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    run_id = sqlite3_column_int64(st, 0);
+    found = true;
+  }
+  sqlite3_finalize(st);
+  return found && confirm_load_run(db, run_id, out);
+}
+
+bool confirm_find_holder(sqlite3 *db, const std::string &token, ConfirmArchive *archive, ConfirmRun *run,
+                         bool *has_run) {
+  *has_run = false;
+  if (token.empty()) return false;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT id FROM print_log_entries WHERE confirm_token = ?1 AND status != 'running' "
+                         "LIMIT 1;",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(st, 1, token.c_str(), static_cast<int>(token.size()), SQLITE_TRANSIENT);
+  bool run_found = sqlite3_step(st) == SQLITE_ROW;
+  const int64_t run_id = run_found ? sqlite3_column_int64(st, 0) : 0;
+  sqlite3_finalize(st);
+  if (run_found) {
+    ConfirmRun r;
+    if (!confirm_load_run(db, run_id, &r) || r.archive_id <= 0) return false;
+    if (!confirm_load_archive(db, r.archive_id, archive)) return false;
+    *run = std::move(r);
+    *has_run = true;
+    return true;
+  }
+  if (sqlite3_prepare_v2(db, "SELECT id FROM print_archives WHERE confirm_token = ?1 LIMIT 1;", -1, &st,
+                         nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(st, 1, token.c_str(), static_cast<int>(token.size()), SQLITE_TRANSIENT);
+  const bool archive_found = sqlite3_step(st) == SQLITE_ROW;
+  const int64_t archive_id = archive_found ? sqlite3_column_int64(st, 0) : 0;
+  sqlite3_finalize(st);
+  return archive_found && confirm_load_archive(db, archive_id, archive);
+}
+
+std::string confirm_now_sql() {
+  time_t now = time(nullptr);
+  struct tm tmv = {};
+  gmtime_r(&now, &tmv);
+  char buf[32];
+  strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+  return buf;
+}
+
+bool confirm_format_when(const std::string &raw, std::string *out) {
+  if (raw.size() < 16) return false;
+  std::string s = raw.substr(0, 16);
+  if (s[10] == 'T') s[10] = ' ';
+  const int digit_pos[] = {0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15};
+  for (int i : digit_pos) {
+    if (s[static_cast<size_t>(i)] < '0' || s[static_cast<size_t>(i)] > '9') return false;
+  }
+  if (s[4] != '-' || s[7] != '-' || s[10] != ' ' || s[13] != ':') return false;
+  *out = s + " UTC";
+  return true;
+}
+
+std::string confirm_html_escape(const std::string &s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (char c : s) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&#x27;"; break;
+      default: out += c; break;
+    }
+  }
+  return out;
+}
+
+std::string confirm_page(const std::string &glyph, const std::string &heading, const std::string &body) {
+  return "<!doctype html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'>"
+         "<title>Bambuddy</title></head>"
+         "<body style='font-family: system-ui, sans-serif; background:#1a1d21; color:#fff; display:flex;"
+         " align-items:center; justify-content:center; min-height:90vh; margin:0'>"
+         "<div style='text-align:center; padding:0 1.5rem; max-width:32rem'>"
+         "<div style='font-size:3rem'>" +
+         glyph + "</div><h2>" + heading + "</h2>" + body + "</div></body></html>";
+}
+
+std::string confirm_display_name(const ConfirmArchive &archive) {
+  return !archive.print_name.empty() ? archive.print_name : archive.filename;
+}
+
+std::string confirm_already_answered_html(sqlite3 *db, const ConfirmArchive &archive, const ConfirmRun *run) {
+  const std::string name = confirm_html_escape(confirm_display_name(archive));
+  const std::string &verdict = run != nullptr ? run->user_verdict : archive.user_verdict;
+  const std::string &source = run != nullptr ? run->user_verdict_source : archive.user_verdict_source;
+  std::string used_at = run != nullptr ? run->user_verdict_at : archive.user_verdict_at;
+  if (used_at.empty()) used_at = run != nullptr ? run->confirm_token_used_at : archive.confirm_token_used_at;
+  std::string when;
+  const bool has_when = confirm_format_when(used_at, &when);
+  std::string how;
+  if (source == "dialog") how = "in the app";
+  else if (source == "link") how = "with a one-tap link";
+  else if (source == "plate_clear") how = "automatically when the print plate was cleared";
+  else if (source == "printer_card") how = "from the printer card";
+  else if (source == "api") how = "through the API";
+  else if (source == "reaction") how = "with a reaction in chat";
+  std::string label;
+  if (verdict == "good") label = "Good part";
+  else if (verdict == "reject") label = "Rejected";
+  std::string recorded;
+  if (!label.empty()) {
+    recorded = "Recorded as <strong>" + label + "</strong>";
+    if (!how.empty()) recorded += " " + how;
+    if (has_when) recorded += " on " + when;
+    recorded += ".";
+  } else {
+    recorded = "This prompt was already answered and the verdict has since been cleared.";
+  }
+  std::string raw;
+  std::string base;
+  if (setting_get_locked("external_url", raw) && !raw.empty()) {
+    base = raw;
+  } else {
+    const char *env = getenv("APP_URL");
+    base = (env != nullptr && *env != '\0') ? env : "http://localhost:5173";
+  }
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  std::string link = base + "/archives?confirm=" + std::to_string(archive.id);
+  if (run != nullptr) link += "&run=" + std::to_string(run->id);
+  const std::string glyph = verdict == "good" ? "&#10003;" : (verdict == "reject" ? "&#10007;" : "&#8505;");
+  const std::string body = "<p style='color:#9ca3af'>" + name + "</p>" +
+                           "<p style='color:#9ca3af'>" + recorded + "</p>" +
+                           "<p><a style='color:#00ae42' href='" + confirm_html_escape(link) +
+                           "'>Open this print in Bambuddy</a> to change it.</p>";
+  return confirm_page(glyph, "Already answered", body);
+}
+
+std::string confirm_prompt_html(const ConfirmArchive &archive, const std::string &verdict, bool tap,
+                                bool unattended) {
+  const std::string name = confirm_html_escape(confirm_display_name(archive));
+  const std::string raw_label = verdict == "good" ? "Good part" : "Rejected";
+  const std::string label = confirm_html_escape(raw_label);
+  const std::string form =
+      "<form method='post' id='confirm-form'>"
+      "<button type='submit' style='font: inherit; font-size:1.1rem; padding:0.9rem 2rem;"
+      " border:0; border-radius:0.5rem; background:#00ae42; color:#fff'>Yes, record it</button></form>";
+  const std::string script =
+      tap && !unattended ? "<script>document.getElementById('confirm-form').submit();</script>" : "";
+  const std::string body = "<p style='color:#9ca3af'>" + name + "</p>" +
+                           "<p style='color:#9ca3af'>Record this print as <strong>" + label +
+                           "</strong>?</p>" + form + script;
+  return confirm_page("&#63;", "Confirm this outcome", body);
+}
+
+bool confirm_record_verdict(sqlite3 *db, const ConfirmArchive &archive, const ConfirmRun *target,
+                            const ConfirmRun *latest, bool has_latest, const std::string &verdict) {
+  if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+  const std::string now = confirm_now_sql();
+  bool ok = true;
+  if (target != nullptr) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "UPDATE print_log_entries SET user_verdict = ?1, user_verdict_source = 'link', "
+                           "user_verdict_at = ?2, confirm_token_used_at = CASE WHEN confirm_token IS NOT NULL AND "
+                           "confirm_token != '' AND confirm_token_used_at IS NULL THEN ?2 ELSE confirm_token_used_at "
+                           "END WHERE id = ?3;",
+                           -1, &st, nullptr) != SQLITE_OK) {
+      ok = false;
+    } else {
+      sqlite3_bind_text(st, 1, verdict.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(st, 3, target->id);
+      if (sqlite3_step(st) != SQLITE_DONE) ok = false;
+      sqlite3_finalize(st);
+    }
+  }
+  const bool touch_archive = target == nullptr || !has_latest || latest->id == target->id;
+  if (ok && touch_archive) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "UPDATE print_archives SET user_verdict = ?1, user_verdict_source = 'link', "
+                           "user_verdict_at = ?2, confirm_token_used_at = CASE WHEN confirm_token IS NOT NULL AND "
+                           "confirm_token != '' AND confirm_token_used_at IS NULL THEN ?2 ELSE confirm_token_used_at "
+                           "END WHERE id = ?3;",
+                           -1, &st, nullptr) != SQLITE_OK) {
+      ok = false;
+    } else {
+      sqlite3_bind_text(st, 1, verdict.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(st, 3, archive.id);
+      if (sqlite3_step(st) != SQLITE_DONE) ok = false;
+      sqlite3_finalize(st);
+    }
+  }
+  if (!ok) {
+    sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+  if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+BamConfirmResponse bam_archives_confirm_handle(const std::string &token, const std::string &verdict, bool is_post,
+                                               bool tap, bool unattended) {
+  BamConfirmResponse res;
+  if (!s_initialized) {
+    res.status = 503;
+    res.body = kStorageNotReadyDetail;
+    return res;
+  }
+  if (verdict != "good" && verdict != "reject") {
+    res.status = 400;
+    res.body = "Verdict must be 'good' or 'reject'";
+    return res;
+  }
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) {
+    res.status = 503;
+    res.body = kStorageNotReadyDetail;
+    return res;
+  }
+  ConfirmArchive archive;
+  ConfirmRun holder_run;
+  bool has_run = false;
+  if (!confirm_find_holder(db, token, &archive, &holder_run, &has_run)) {
+    res.status = 404;
+    res.body = "Confirmation link is invalid or was already used";
+    return res;
+  }
+  const std::string &used_at = has_run ? holder_run.confirm_token_used_at : archive.confirm_token_used_at;
+  if (!used_at.empty()) {
+    res.status = 200;
+    res.html = true;
+    res.body = confirm_already_answered_html(db, archive, has_run ? &holder_run : nullptr);
+    return res;
+  }
+  if (!is_post) {
+    res.status = 200;
+    res.html = true;
+    res.body = confirm_prompt_html(archive, verdict, tap, unattended);
+    return res;
+  }
+  ConfirmRun latest;
+  const bool has_latest = confirm_latest_run(db, archive.id, &latest);
+  const ConfirmRun *target = has_run ? &holder_run : (has_latest ? &latest : nullptr);
+  if (!confirm_record_verdict(db, archive, target, has_latest ? &latest : nullptr, has_latest, verdict)) {
+    res.status = 500;
+    res.body = "Failed to record verdict";
+    return res;
+  }
+  const std::string label = verdict == "good" ? "Good part" : "Rejected";
+  const std::string glyph = verdict == "good" ? "&#10003;" : "&#10007;";
+  const std::string name = confirm_html_escape(confirm_display_name(archive));
+  res.status = 200;
+  res.html = true;
+  res.body = confirm_page(glyph, label,
+                          "<p style='color:#9ca3af'>" + name + "</p>"
+                          "<p style='color:#9ca3af'>Saved &mdash; you can close this page.</p>");
+  return res;
+}
+
 
 bool bam_archives_read_file(int64_t archive_id, bool thumbnail, std::string *bytes, std::string *filename,
                             std::string *content_type, int64_t *mtime_out, int *status) {

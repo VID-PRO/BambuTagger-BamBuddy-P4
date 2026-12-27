@@ -530,8 +530,13 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   catalogue/default rate pricing, half-up rounding, latest completed run mirror, Spoolman
   preserve mode, `archives:update_all` gate; simulator +
   `tests/test_simulator_archive_recalculate_costs.py`
+- [x] Outcome confirmation links (`GET/POST /api/v1/archives/confirm/{token}/{verdict}`,
+  schema v20 / 32 tables adds archive verdict/confirm columns): unauthenticated capability
+  tokens, HTML prompt/already-answered pages, one-tap self-submit gating, single-use token
+  retirement, latest-run archive mirror, external_url link; simulator +
+  `tests/test_simulator_archive_confirm.py`
 - [x] Archive merge (`GET /api/v1/archives/merge-count|merge-preview`,
-  `POST /api/v1/archives/merge`, schema v19 / 32 tables adds `archive_aliases`): duplicate
+  `POST /api/v1/archives/merge`, schema v19 adds `archive_aliases`, now v20 / 32): duplicate
   groups by hash/owner/project, busy/recent/running/queued and conflicting-file skips,
   run/queue/folder moves, photo merge, flattened aliases, soft-delete; simulator +
   `tests/test_simulator_archive_merge.py`

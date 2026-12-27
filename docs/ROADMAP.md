@@ -282,6 +282,12 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: outcome confirmation links** (`GET/POST /archives/confirm/{token}/{verdict}`,
+      schema v20 / 32 tables adds archive `user_verdict_at`, `confirm_requested`, `confirm_token`,
+      `confirm_token_used_at`): unauthenticated capability tokens on runs/archives, HTML prompt
+      and already-answered pages, tap/Unattended fetch self-submit gating, single-use token
+      retirement, latest-run archive mirror, external_url link; simulator +
+      `tests/test_simulator_archive_confirm.py`.
 - [x] **Phase 2c: archive merge** (`GET /archives/merge-count`, `GET /archives/merge-preview`,
       `POST /archives/merge`, schema v19 / 32 tables adds `archive_aliases`): duplicate groups
       by hash/owner/project, busy (printing/recent/running/queued) and conflicting-file skips,
@@ -495,7 +501,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v19 / 32 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v20 / 32 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and
