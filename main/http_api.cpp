@@ -2362,6 +2362,41 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "image/png");
     return httpd_resp_send(req, thumb.empty() ? nullptr : reinterpret_cast<const char *>(thumb.data()), thumb.size());
   }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "delete-impact") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    int status = 500;
+    cJSON *resp = bam_archives_delete_impact_json(id, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "file") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    std::string bytes, filename, content_type;
+    int status = 500;
+    if (!bam_archives_read_file(id, false, &bytes, &filename, &content_type, nullptr, &status)) {
+      if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "File not found");
+    }
+    std::string safe_name;
+    for (unsigned char c : filename) {
+      if (c >= 0x20 && c != 0x7F && c != '"' && c != '\\') safe_name += static_cast<char>(c);
+    }
+    httpd_resp_set_type(req, "application/vnd.ms-package.3dmanufacturing-3dmodel+xml");
+    char disp[400];
+    snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", safe_name.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
   if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

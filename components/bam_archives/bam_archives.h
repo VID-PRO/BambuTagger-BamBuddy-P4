@@ -54,5 +54,8 @@ cJSON *bam_archives_create_from_3mf_json(const uint8_t *data, size_t len, const 
 // sets the file modification time (for the thumbnail ETag).
 bool bam_archives_read_file(int64_t archive_id, bool thumbnail, std::string *bytes, std::string *filename,
                             std::string *content_type, int64_t *mtime_out, int *status);
+// GET /archives/{id}/delete-impact: {
+// related_queue_items, currently_printing } for related print_queue rows.
+cJSON *bam_archives_delete_impact_json(int64_t archive_id, int *status);
 }
 #endif

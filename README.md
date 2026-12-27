@@ -401,6 +401,11 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   pending with cleared error/completed_at, URL-decoded normalized model lookup across active
   printers (`{acknowledged, restored}` / `{acknowledged, printers}`), idempotent zero counts;
   simulator + `tests/test_simulator_queue_resume.py`
+- [x] Archive delete-impact + named file download (`GET /api/v1/archives/{id}/delete-impact`,
+  `/archives/{id}/file/{filename}`; schema stays v15 / 30 tables): related queue row count and
+  currently-printing count over `print_queue.archive_id`, stored 3MF download under cosmetic
+  URL filename with archive filename disposition and 3MF content type, visibility/read scope
+  gates and error paths; simulator + `tests/test_simulator_archive_impact_file.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

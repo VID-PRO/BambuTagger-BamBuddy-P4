@@ -238,6 +238,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       previous-success skipped-to-pending restore (printer route only), URL-decoded normalized
       model lookup over active printers, `{acknowledged, restored}` / `{acknowledged, printers}`
       responses; simulator + `tests/test_simulator_queue_resume.py`.
+- [x] **Phase 2c: archive delete-impact + named file download**
+      (`GET /api/v1/archives/{id}/delete-impact`, `/archives/{id}/file/{filename}`,
+      `docs/ARCHIVES.md`): related queue item / currently-printing counts, cosmetic URL filename
+      serving stored 3MF bytes with archive filename disposition, ownership/read-scope gates
+      and error paths; simulator + `tests/test_simulator_archive_impact_file.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

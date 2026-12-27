@@ -1193,3 +1193,31 @@ bool bam_archives_read_file(int64_t archive_id, bool thumbnail, std::string *byt
   if (status != nullptr) *status = 200;
   return true;
 }
+
+cJSON *bam_archives_delete_impact_json(int64_t archive_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, "Archive storage not ready", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'printing' THEN 1 ELSE 0 END), 0) "
+                         "FROM print_queue WHERE archive_id = ?1;",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to read delete impact", status);
+  }
+  sqlite3_bind_int64(st, 1, archive_id);
+  int64_t total = 0, printing = 0;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    total = sqlite3_column_int64(st, 0);
+    printing = sqlite3_column_int64(st, 1);
+  }
+  sqlite3_finalize(st);
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "related_queue_items", static_cast<double>(total));
+  cJSON_AddNumberToObject(o, "currently_printing", static_cast<double>(printing));
+  if (status != nullptr) *status = 200;
+  return o;
+}

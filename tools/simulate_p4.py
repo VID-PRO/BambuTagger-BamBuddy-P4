@@ -12061,6 +12061,45 @@ class Handler(BaseHTTPRequestHandler):
                     "variable_layer_height": req["variable_layer_height"],
                 })
                 return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "delete-impact":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                con = db_connect()
+                try:
+                    row = con.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'printing' THEN 1 ELSE 0 END), 0) "
+                        "FROM print_queue WHERE archive_id = ?", (archive_id,)).fetchone()
+                    total, printing = int(row[0]), int(row[1])
+                finally:
+                    con.close()
+                self._result(200, {"related_queue_items": total, "currently_printing": printing})
+                return True
+            if len(segs) == 3 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "file" and segs[2]:
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                body = visible_archive(archive_id, caller, read_all)
+                if body is None:
+                    return True
+                status, res = archives_read_file(archive_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found")
+                    return True
+                safe = "".join(ch for ch in (body.get("filename") or "") if ord(ch) >= 0x20 and ord(ch) != 0x7F
+                               and ch not in '"\\')
+                send_binary(res["bytes"], "application/vnd.ms-package.3dmanufacturing-3dmodel+xml", {
+                    "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
+                return True
             if not segs:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:
