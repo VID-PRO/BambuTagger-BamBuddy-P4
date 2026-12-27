@@ -244,6 +244,27 @@ void bam_ws_broadcast_spool_assignment_changed(int64_t printer_id, int64_t ams_i
 
 void bam_ws_broadcast_printer_locations_changed(void) { broadcast_raw("{\"type\":\"printer_locations_changed\"}"); }
 
+void bam_ws_broadcast_archive_created(bool has_printer, int64_t printer_id) {
+  char pid[32] = "null";
+  if (has_printer) std::snprintf(pid, sizeof(pid), "%lld", static_cast<long long>(printer_id));
+  char buf[160];
+  std::snprintf(buf, sizeof(buf), "{\"type\":\"archive_created\",\"data\":{\"printer_id\":%s}}", pid);
+  broadcast_raw(buf);
+}
+
+void bam_ws_broadcast_archive_updated(bool has_printer, int64_t printer_id) {
+  char pid[32] = "null";
+  if (has_printer) std::snprintf(pid, sizeof(pid), "%lld", static_cast<long long>(printer_id));
+  char buf[200];
+  std::snprintf(buf, sizeof(buf),
+                "{\"type\":\"archive_updated\",\"printer_id\":%s,\"data\":{\"printer_id\":%s}}", pid, pid);
+  broadcast_raw(buf);
+}
+
+void bam_ws_broadcast_library_files_changed(void) {
+  broadcast_raw("{\"type\":\"library_files_changed\",\"data\":{}}");
+}
+
 void bam_ws_broadcast_printer_plates_changed(int64_t printer_id, bool has_remaining, int64_t remaining,
                                              bool has_capacity, int64_t capacity) {
   char rem[32] = "null";

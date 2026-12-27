@@ -441,6 +441,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   old-file cleanup, download with octet-stream/stored basename disposition, delete clearing
   `f3d_path`, visibility/ownership/API-key scopes; simulator +
   `tests/test_simulator_archive_f3d.py`
+- [x] Archive/library realtime events (`/api/v1/ws`): `archive_created` on archive upload,
+  `archive_updated` on PATCH/favorite/delete/source/F3D/upload-source, `library_files_changed`
+  on library file/folder/tag/variant/move/bulk/purge/trash mutations (GETs/settings silent);
+  simulator + `tests/test_simulator_realtime_archive_library.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

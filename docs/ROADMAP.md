@@ -270,6 +270,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `_source` derivation, newest active archive, `.3mf`/ZIP validation) with
       `archives:update_all`/API-key scope; simulator +
       `tests/test_simulator_archive_source_tokens.py`.
+- [x] **Phase 2c: archive/library realtime events** (`archive_created`, `archive_updated`,
+      `library_files_changed` via `/api/v1/ws`, `docs/REALTIME.md`): archive upload/patch/
+      favorite/delete/source/F3D/upload-source and library mutation broadcasts; simulator +
+      `tests/test_simulator_realtime_archive_library.py`.
 - [x] **Phase 2c: archive F3D attachment** (`POST/GET/DELETE /api/v1/archives/{id}/f3d`,
       `docs/ARCHIVES.md`): `.f3d` upload under `f3d/`, replacement and delete clearing
       `f3d_path`, download with octet-stream/stored disposition, ownership/API-key gates;

@@ -72,15 +72,15 @@ the simulator calls the matching `ws_broadcast_*` helpers in the same places.
 | `spool_assignment_changed` | Assignment create (target slot); `move=true` also announces each vacated slot **before** the target slot; assignment delete; spool delete/archive announce each freed slot **after** `inventory_changed`. | `{"type":"spool_assignment_changed","printer_id":P,"ams_id":A,"tray_id":T}` |
 | `printer_locations_changed` | Printer locations create/patch/delete/assign. | `{"type":"printer_locations_changed"}` |
 | `printer_plates_changed` | `PATCH /api/v1/printers/{id}` when the body carries `plate_capacity` or `plates_remaining`. | `{"type":"printer_plates_changed","printer_id":P,"data":{"plates_remaining":int\|null,"plate_capacity":int\|null}}` |
+| `archive_created` | Archive upload (`POST /api/v1/archives/upload` on success). | `{"type":"archive_created","data":{"printer_id":P\|null}}` |
+| `archive_updated` | Archive PATCH, favorite toggle, delete, source upload/delete, F3D upload/delete, `POST /archives/upload-source` (after successful commit). | `{"type":"archive_updated","printer_id":P\|null,"data":{"printer_id":P\|null}}` |
+| `library_files_changed` | Library mutations: file upload/update/soft+hard delete/restore/trash-empty, folder create/update/delete, tags create/update/delete/bulk-assign, variant-group create/update/members/delete, move, bulk-delete, purge (not GETs or settings PUTs). | `{"type":"library_files_changed","data":{}}` |
 
 Not yet emitted / not ported: `printer_status`, `print_start`, `print_complete`,
-`print_confirm_request`, `archive_created`, `archive_updated`, `library_files_changed`,
-`missing_spool_assignment`, queue toasts (`queue_item_*`), `spoolbuddy_*` — these depend on
-MQTT/FTPS telemetry, queue/library or SpoolBuddy features from the remaining Phase-2c work.
-Archive writes exist since the print-archives slice (`docs/ARCHIVES.md`) and queue writes
-since the print-queue slice (`docs/QUEUE.md`) and library writes since `docs/LIBRARY.md`,
-but they do not emit `library_files_changed`, `archive_created`,
-`archive_updated` or `queue_item_*` events yet.
+`print_confirm_request`, `missing_spool_assignment`, queue toasts (`queue_item_*`),
+`spoolbuddy_*` — these depend on MQTT/FTPS telemetry, scheduler dispatch or SpoolBuddy
+features from the remaining Phase-2c work. Archive and library writes now emit
+`archive_created`, `archive_updated` and `library_files_changed` (table above).
 
 ## Deviations / deferred
 

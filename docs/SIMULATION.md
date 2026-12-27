@@ -322,6 +322,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   unknown ids, non-pending/ownership skips, printer rebind/mismatch/same-printer/null-printer
   resolution clearing, message composition, review-gate and clears_plate pre-check permissions,
   own-only/update-all/API-key gates and SD-missing paths
+- `tests/test_simulator_realtime_archive_library.py` - WebSocket delivery of archive_created
+  (printer/null), archive_updated on PATCH/favorite/source/F3D/upload-source/delete, and
+  library_files_changed for file/folder/trash mutations plus JWT ws-token connection; GETs
+  and settings PUTs stay silent
 - `tests/test_simulator_archive_f3d.py` - F3D attachment upload/download/delete lifecycle
   (extension validation, path sanitizing, replacement, missing disk/archive, clear errors),
   read/update/delete ownership and API-key scopes, SD-missing paths

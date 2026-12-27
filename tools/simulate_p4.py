@@ -11104,6 +11104,35 @@ def ws_broadcast_printer_locations_changed() -> None:
     ws_broadcast({"type": "printer_locations_changed"})
 
 
+def ws_broadcast_archive_created(printer_id: int | None) -> None:
+    ws_broadcast({"type": "archive_created", "data": {"printer_id": printer_id}})
+
+
+def ws_broadcast_archive_updated(printer_id: int | None) -> None:
+    ws_broadcast({"type": "archive_updated", "printer_id": printer_id, "data": {"printer_id": printer_id}})
+
+
+def ws_broadcast_library_files_changed() -> None:
+    ws_broadcast({"type": "library_files_changed", "data": {}})
+
+
+def _ws_archive_printer(archive_id: int) -> tuple[bool, int | None]:
+    con = db_connect()
+    try:
+        row = con.execute("SELECT printer_id FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        return False, None
+    return True, (int(row["printer_id"]) if row["printer_id"] is not None else None)
+
+
+def _ws_archive_updated_by_id(archive_id: int) -> None:
+    found, pid = _ws_archive_printer(archive_id)
+    if found:
+        ws_broadcast_archive_updated(pid)
+
+
 def ws_broadcast_printer_plates_changed(printer_id: int, plates_remaining: int | None,
                                         plate_capacity: int | None) -> None:
     ws_broadcast({"type": "printer_plates_changed", "printer_id": int(printer_id),
@@ -11124,6 +11153,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, code: int, obj: object, www_auth: bool = False,
               headers: dict[str, str] | None = None) -> None:
+        self._last_status = code
         body = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -12593,7 +12623,10 @@ class Handler(BaseHTTPRequestHandler):
             payload = read_json_body()
             if payload is None:
                 return True
-            self._result(*archives_update(archive_id, payload))
+            res_status, updated = archives_update(archive_id, payload)
+            self._result(res_status, updated)
+            if res_status == 200 and isinstance(updated, dict):
+                ws_broadcast_archive_updated(updated.get("printer_id"))
             return True
         if method == "DELETE":
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "f3d":
@@ -12619,6 +12652,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 self._result(200, {"status": "deleted"})
+                _ws_archive_updated_by_id(archive_id)
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source":
                 archive_id = int(segs[0])
@@ -12644,6 +12678,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 self._result(200, {"status": "deleted"})
+                _ws_archive_updated_by_id(archive_id)
                 return True
             if len(segs) == 2 and segs[0] == "tags":
                 res = self._authorize(("archives:update_all",))
@@ -12672,7 +12707,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not can_own(caller, body):
                     self._error(403, "You can only delete your own archives")
                     return True
-            self._result(*archives_delete(archive_id, purge))
+            found_ws, ws_pid = _ws_archive_printer(archive_id)
+            res_status, deleted = archives_delete(archive_id, purge)
+            self._result(res_status, deleted)
+            if res_status == 200 and found_ws:
+                ws_broadcast_archive_updated(ws_pid)
             return True
         if method == "POST":
             if segs == ["purge"]:
@@ -12746,6 +12785,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 self._result(200, {"status": "uploaded", "f3d_path": rel, "filename": safe})
+                _ws_archive_updated_by_id(archive_id)
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source-slicer-token":
                 archive_id = int(segs[0])
@@ -12846,6 +12886,7 @@ class Handler(BaseHTTPRequestHandler):
                     con.close()
                 self._result(200, {"status": "uploaded", "archive_id": archive_id, "archive_name": archive_name,
                                    "source_3mf_path": rel, "filename": safe})
+                _ws_archive_updated_by_id(archive_id)
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "source":
                 archive_id = int(segs[0])
@@ -12912,6 +12953,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 self._result(200, {"status": "uploaded", "source_3mf_path": rel, "filename": safe})
+                _ws_archive_updated_by_id(archive_id)
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "slicer-token":
                 archive_id = int(segs[0])
@@ -12967,8 +13009,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(400, "Invalid request body")
                     return True
                 created_by = archive_user(caller)
-                self._result(*archives_create(upload[1], upload[0], printer_id is not None, printer_id,
-                                              bool(prefer), created_by))
+                res_status, created = archives_create(upload[1], upload[0], printer_id is not None, printer_id,
+                                                      bool(prefer), created_by)
+                self._result(res_status, created)
+                if res_status == 200 and isinstance(created, dict):
+                    ws_broadcast_archive_created(created.get("printer_id"))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "favorite":
                 archive_id = int(segs[0])
@@ -12978,7 +13023,10 @@ class Handler(BaseHTTPRequestHandler):
                 caller, read_all = access
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
-                self._result(*archives_favorite(archive_id))
+                res_status, fav = archives_favorite(archive_id)
+                self._result(res_status, fav)
+                if res_status == 200 and isinstance(fav, dict):
+                    ws_broadcast_archive_updated(fav.get("printer_id"))
                 return True
             self._error(404, "Not Found")
             return True
@@ -14516,6 +14564,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._external_links_request(path, method):
             return
         if self._library_request(path, method, urlparse(self.path).query):
+            if 200 <= getattr(self, "_last_status", 0) < 300 and "/settings" not in path:
+                ws_broadcast_library_files_changed()
             return
         if self._queue_request(path, method, urlparse(self.path).query):
             return
@@ -14542,6 +14592,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._external_links_request(parsed.path, "DELETE"):
             return
         if self._library_request(parsed.path, "DELETE", parsed.query):
+            if 200 <= getattr(self, "_last_status", 0) < 300:
+                ws_broadcast_library_files_changed()
             return
         if self._queue_request(parsed.path, "DELETE", parsed.query):
             return
@@ -14562,6 +14614,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._external_links_request(parsed.path, "POST"):
             return
         if self._library_request(parsed.path, "POST", parsed.query):
+            if 200 <= getattr(self, "_last_status", 0) < 300:
+                ws_broadcast_library_files_changed()
             return
         if self._queue_request(parsed.path, "POST", parsed.query):
             return

@@ -46,6 +46,9 @@ void bam_ws_broadcast_spool_assignment_changed(int64_t printer_id, int64_t ams_i
 void bam_ws_broadcast_printer_locations_changed(void);
 void bam_ws_broadcast_printer_plates_changed(int64_t printer_id, bool has_remaining, int64_t remaining,
                                              bool has_capacity, int64_t capacity);
+void bam_ws_broadcast_archive_created(bool has_printer, int64_t printer_id);
+void bam_ws_broadcast_archive_updated(bool has_printer, int64_t printer_id);
+void bam_ws_broadcast_library_files_changed(void);
 
 #ifdef __cplusplus
 }

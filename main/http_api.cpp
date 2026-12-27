@@ -129,6 +129,22 @@ esp_err_t send_auth_result(httpd_req_t *req, cJSON *body, int status, bool www_a
   return send_api_result(req, body, status, www_auth);
 }
 
+void ws_archive_event_from_json(bool created, const cJSON *doc, int status) {
+  if (doc == nullptr || status != 200) return;
+  const cJSON *pid = cJSON_GetObjectItemCaseSensitive(doc, "printer_id");
+  const bool has = cJSON_IsNumber(pid);
+  const int64_t value = has ? static_cast<int64_t>(pid->valuedouble) : 0;
+  if (created) bam_ws_broadcast_archive_created(has, value);
+  else bam_ws_broadcast_archive_updated(has, value);
+}
+
+void ws_archive_updated_by_id(int64_t archive_id) {
+  int st = 500;
+  cJSON *row = bam_archives_get_json(archive_id, &st);
+  ws_archive_event_from_json(false, row, st);
+  cJSON_Delete(row);
+}
+
 // Runs the Phase-1c permission gate. On denial the error response is sent and
 // *send_err holds its result; returns true when the handler may proceed.
 bool gate_or_respond(httpd_req_t *req, const char *const *perms, size_t perm_count, bool require_any,
@@ -1960,6 +1976,7 @@ esp_err_t archives_upload_handler(httpd_req_t *req) {
   cJSON *resp = bam_archives_create_from_3mf_json(reinterpret_cast<const uint8_t *>(part.data), part.size,
                                                   part.filename.c_str(), has_printer, printer_id, prefer_filename,
                                                   caller.has_user ? caller.user_id : 0, &status);
+  ws_archive_event_from_json(true, resp, status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2650,6 +2667,7 @@ esp_err_t archives_patch_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_archives_update_json(id, doc, &status);
   cJSON_Delete(doc);
+  ws_archive_event_from_json(false, resp, status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2674,6 +2692,7 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     cJSON_Delete(row);
     int status = 500;
     cJSON *resp = bam_archives_delete_f3d_json(id, &status);
+    if (status == 200) ws_archive_updated_by_id(id);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "source") {
@@ -2685,6 +2704,7 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     cJSON_Delete(row);
     int status = 500;
     cJSON *resp = bam_archives_delete_source_json(id, &status);
+    if (status == 200) ws_archive_updated_by_id(id);
     return send_api_result(req, resp, status, false);
   }
   if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
@@ -2704,8 +2724,12 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     cJSON_Delete(row);
     if (!owned) return send_error_json(req, 403, "You can only delete your own archives");
   }
+  int ws_st = 500;
+  cJSON *ws_row = bam_archives_get_json(id, &ws_st);
   int status = 500;
   cJSON *resp = bam_archives_delete_json(id, purge, &status);
+  if (status == 200) ws_archive_event_from_json(false, ws_row, ws_st);
+  cJSON_Delete(ws_row);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2744,6 +2768,7 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     int status = 500;
     cJSON *resp = bam_archives_upload_f3d_json(id, reinterpret_cast<const uint8_t *>(part.data), part.size,
                                                part.filename.c_str(), &status);
+    if (status == 200) ws_archive_updated_by_id(id);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "source-slicer-token") {
@@ -2789,6 +2814,10 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     int status = 500;
     cJSON *resp = bam_archives_upload_source_by_name_json(reinterpret_cast<const uint8_t *>(part.data), part.size,
                                                           part.filename.c_str(), pn.c_str(), &status);
+    if (status == 200 && resp != nullptr) {
+      const cJSON *aid = cJSON_GetObjectItemCaseSensitive(resp, "archive_id");
+      if (cJSON_IsNumber(aid)) ws_archive_updated_by_id(static_cast<int64_t>(aid->valuedouble));
+    }
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "source") {
@@ -2811,6 +2840,7 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     int status = 500;
     cJSON *resp = bam_archives_upload_source_json(id, reinterpret_cast<const uint8_t *>(part.data), part.size,
                                                   part.filename.c_str(), &status);
+    if (status == 200) ws_archive_updated_by_id(id);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "slicer-token") {
@@ -2840,6 +2870,7 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
   cJSON_Delete(row);
   int status = 500;
   cJSON *resp = bam_archives_favorite_json(id, &status);
+  ws_archive_event_from_json(false, resp, status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -3223,6 +3254,7 @@ esp_err_t library_files_upload_handler(httpd_req_t *req) {
   cJSON *resp = bam_library_file_create_from_3mf_json(
       reinterpret_cast<const uint8_t *>(part.data), part.size, part.filename.c_str(), clears_plate, folder_id, &actor,
       &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3453,6 +3485,7 @@ esp_err_t library_files_put_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_file_update_json(id, doc, &actor, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3467,6 +3500,7 @@ esp_err_t library_files_delete_handler(httpd_req_t *req) {
   library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
   cJSON *resp = bam_library_file_delete_json(id, &actor, &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3495,6 +3529,7 @@ esp_err_t library_folders_create_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_folder_create_json(doc, &actor, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3541,6 +3576,7 @@ esp_err_t library_folders_put_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_folder_update_json(id, doc, &actor, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3555,6 +3591,7 @@ esp_err_t library_folders_delete_handler(httpd_req_t *req) {
   library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
   cJSON *resp = bam_library_folder_delete_json(id, &actor, &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3598,6 +3635,7 @@ esp_err_t library_trash_restore_handler(httpd_req_t *req) {
   library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
   cJSON *resp = bam_library_trash_restore_json(id, &actor, &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3612,6 +3650,7 @@ esp_err_t library_trash_hard_delete_handler(httpd_req_t *req) {
   library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
   cJSON *resp = bam_library_trash_hard_delete_json(id, &actor, &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3625,6 +3664,7 @@ esp_err_t library_trash_empty_handler(httpd_req_t *req) {
   library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
   cJSON *resp = bam_library_trash_empty_json(&actor, &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3676,6 +3716,7 @@ esp_err_t library_purge_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_purge_execute_json(doc, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3703,6 +3744,7 @@ esp_err_t library_tags_create_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_tag_create_json(doc, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3718,6 +3760,7 @@ esp_err_t library_tags_patch_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_tag_update_json(id, doc, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3730,6 +3773,7 @@ esp_err_t library_tags_delete_handler(httpd_req_t *req) {
   if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
   int status = 500;
   cJSON *resp = bam_library_tag_delete_json(id, &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3748,6 +3792,7 @@ esp_err_t library_tags_bulk_assign_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_tags_bulk_assign_json(doc, &actor, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3764,6 +3809,7 @@ esp_err_t library_variant_groups_create_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_variant_group_create_json(doc, &actor, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3803,6 +3849,7 @@ esp_err_t library_variant_groups_patch_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_variant_group_update_json(group_id, doc, &actor, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3822,6 +3869,7 @@ esp_err_t library_variant_groups_add_member_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_variant_group_add_member_json(group_id, doc, &actor, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3845,6 +3893,7 @@ esp_err_t library_variant_groups_delete_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = remove_member ? bam_library_variant_group_remove_member_json(group_id, file_id, &actor, &status)
                               : bam_library_variant_group_delete_json(group_id, &actor, &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3876,6 +3925,7 @@ esp_err_t library_files_move_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_files_move_json(doc, &actor, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
@@ -3892,6 +3942,7 @@ esp_err_t library_bulk_delete_handler(httpd_req_t *req) {
   int status = 500;
   cJSON *resp = bam_library_bulk_delete_json(doc, &actor, &status);
   cJSON_Delete(doc);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
   return send_api_result(req, resp, status, false);
 }
 
