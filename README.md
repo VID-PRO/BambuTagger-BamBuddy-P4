@@ -546,6 +546,9 @@ batches implemented; library-file sources since the library slice)
   groups by hash/owner/project, busy/recent/running/queued and conflicting-file skips,
   run/queue/folder moves, photo merge, flattened aliases, soft-delete; simulator +
   `tests/test_simulator_archive_merge.py`
+- [x] Library ZIP extraction (`POST /api/v1/library/files/extract-zip`): nested folder
+  recreation, ZIP-named folder reuse, flattening, external-folder gates, clears_plate
+  permission, per-file errors; simulator + `tests/test_simulator_library_extract_zip.py`
 - [x] Non-3MF library uploads (`POST /api/v1/library/files`): generic file_type
   classification, raw storage, gcode embedded thumbnail extraction, small-image thumbnail
   copy, duplicate detection; simulator + `tests/test_simulator_library_non3mf.py`

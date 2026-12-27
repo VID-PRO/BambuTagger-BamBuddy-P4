@@ -10538,6 +10538,136 @@ def library_file_create(content: bytes, filename: str, clears_plate: bool, folde
         if con is not None:
             con.close()
 
+def _lib_find_writable_folder(con: sqlite3.Connection, name: str, parent_id: int | None,
+                                  actor: dict | None) -> int | None:
+    if parent_id is None:
+        rows = con.execute(
+            f"SELECT {_FOLDER_COLUMNS} FROM library_folders WHERE name = ? AND parent_id IS NULL ORDER BY id",
+            (name,)).fetchall()
+    else:
+        rows = con.execute(
+            f"SELECT {_FOLDER_COLUMNS} FROM library_folders WHERE name = ? AND parent_id = ? ORDER BY id",
+            (name, parent_id)).fetchall()
+    for row in rows:
+        if _folder_can_write(row, actor):
+            return int(row["id"])
+    return None
+
+
+def _lib_create_folder_row(con: sqlite3.Connection, name: str, parent_id: int | None,
+                           actor: dict | None) -> int:
+    uid = _lib_uid(actor)
+    shared = 1 if (actor is None or uid <= 0) else 0
+    cur = con.execute(
+        "INSERT INTO library_folders (name, parent_id, created_by_id, shared) VALUES (?, ?, ?, ?)",
+        (name, parent_id, uid if uid > 0 else None, shared))
+    con.commit()
+    return int(cur.lastrowid)
+
+
+def library_extract_zip(content: bytes, filename: str, folder_id: int | None, preserve_structure: bool,
+                        create_folder_from_zip: bool, generate_stl_thumbnails: bool, clears_plate: bool,
+                        actor: dict | None) -> tuple[int, object]:
+    del generate_stl_thumbnails  # STL rendering stays host-only on the P4
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    base_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if not base_name.lower().endswith(".zip"):
+        return 400, {"detail": "Only ZIP files are supported"}
+    con = db_connect()
+    try:
+        if folder_id is not None:
+            check = _writable_check(con, folder_id, actor)
+            if check is not None:
+                return check
+            flags = con.execute(
+                "SELECT is_external, external_readonly FROM library_folders WHERE id = ?",
+                (folder_id,)).fetchone()
+            if flags is not None and flags["is_external"]:
+                if flags["external_readonly"]:
+                    return 403, {"detail": "Cannot extract ZIP to a read-only external folder"}
+                return 400, {"detail": "Cannot extract ZIP directly into an external folder. "
+                                       "Extract the ZIP on the external mount and run 'Scan External Folder' instead."}
+    finally:
+        con.close()
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile:
+        return 400, {"detail": "Invalid or corrupted ZIP file"}
+    except Exception as exc:  # noqa: BLE001
+        return 500, {"detail": f"ZIP extraction failed: {exc}"}
+    files: list[dict] = []
+    errors: list[dict] = []
+    folders_created = 0
+    folder_cache: dict[str, int] = {}
+    try:
+        zip_folder_id: int | None = folder_id
+        if create_folder_from_zip and base_name:
+            zip_folder_name = base_name[:-4]
+            con = db_connect()
+            try:
+                existing = _lib_find_writable_folder(con, zip_folder_name, folder_id, actor)
+                if existing is not None:
+                    zip_folder_id = existing
+                else:
+                    zip_folder_id = _lib_create_folder_row(con, zip_folder_name, folder_id, actor)
+                    folders_created += 1
+            finally:
+                con.close()
+        file_list = [
+            name for name in zf.namelist()
+            if not name.endswith("/")
+            and not name.startswith("__MACOSX")
+            and not name.rsplit("/", 1)[-1].startswith(".")
+        ]
+        for zip_path in file_list:
+            try:
+                target_folder_id = zip_folder_id
+                if preserve_structure:
+                    dir_path = zip_path.rsplit("/", 1)[0] if "/" in zip_path else ""
+                    if dir_path:
+                        current_parent = zip_folder_id
+                        current_path = ""
+                        for part in dir_path.split("/"):
+                            if not part:
+                                continue
+                            current_path = f"{current_path}/{part}" if current_path else part
+                            if current_path in folder_cache:
+                                current_parent = folder_cache[current_path]
+                            else:
+                                con = db_connect()
+                                try:
+                                    found = _lib_find_writable_folder(con, part, current_parent, actor)
+                                    if found is not None:
+                                        current_parent = found
+                                    else:
+                                        current_parent = _lib_create_folder_row(
+                                            con, part, current_parent, actor)
+                                        folders_created += 1
+                                finally:
+                                    con.close()
+                                folder_cache[current_path] = current_parent
+                        target_folder_id = current_parent
+                file_name = zip_path.rsplit("/", 1)[-1]
+                data = zf.read(zip_path)
+                st, body = library_file_create(data, file_name, clears_plate, target_folder_id, actor)
+                if st == 200 and isinstance(body, dict):
+                    files.append({"filename": file_name, "file_id": int(body["id"]),
+                                  "folder_id": target_folder_id})
+                else:
+                    detail = body.get("detail", "Extraction failed") if isinstance(body, dict) else "Extraction failed"
+                    errors.append({"filename": file_name, "error": str(detail)})
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"filename": zip_path.rsplit("/", 1)[-1], "error": str(exc)})
+    finally:
+        try:
+            zf.close()
+        except Exception:
+            pass
+    return 200, {"extracted": len(files), "folders_created": folders_created,
+                 "files": files, "errors": errors}
+
+
 def library_file_update(file_id: int, payload: object, actor: dict | None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -18693,6 +18823,61 @@ class Handler(BaseHTTPRequestHandler):
                 "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
             return True
         if method == "POST":
+            if path == "/api/v1/library/files/extract-zip":
+                res = self._authorize(("library:upload",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                caller = res["caller"]
+                folder_id = None
+                if "folder_id" in params:
+                    raw = params["folder_id"]
+                    if not (raw.isdigit() and int(raw) > 0):
+                        self._error(422, "Invalid request")
+                        return True
+                    folder_id = int(raw)
+                preserve_structure = parse_bool("preserve_structure", True)
+                create_folder_from_zip = parse_bool("create_folder_from_zip", False)
+                generate_stl_thumbnails = parse_bool("generate_stl_thumbnails", True)
+                clears_plate = parse_bool("clears_plate", False)
+                if (preserve_structure is None or create_folder_from_zip is None
+                        or generate_stl_thumbnails is None or clears_plate is None):
+                    self._error(422, "Invalid request")
+                    return True
+                if clears_plate and not self._authorize(("printers:clear_plate",))["allowed"]:
+                    self._error(403, "Setting clears_plate requires printers:clear_plate")
+                    return True
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._error(400, "Invalid request body")
+                    return True
+                if length > _ARCHIVE_MAX_UPLOAD:
+                    self._error(413, "File too large")
+                    return True
+                raw = self.rfile.read(length)
+                upload = None
+                try:
+                    message = email.message_from_bytes(
+                        b"Content-Type: " + self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                        b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                    if message.is_multipart():
+                        for part in message.get_payload():
+                            if part.get_param("name", header="content-disposition") == "file":
+                                upload = (part.get_filename(), part.get_payload(decode=True))
+                                break
+                except Exception:
+                    upload = None
+                if upload is None or upload[0] is None or upload[1] is None:
+                    self._error(400, "Invalid request body")
+                    return True
+                self._result(*library_extract_zip(
+                    upload[1], upload[0], folder_id, bool(preserve_structure),
+                    bool(create_folder_from_zip), bool(generate_stl_thumbnails), bool(clears_plate),
+                    build_actor(caller)))
+                return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "print":
                 res = self._authorize(("queue:create",))
                 if not res["allowed"]:

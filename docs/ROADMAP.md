@@ -224,6 +224,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: library ZIP extraction** (`POST /api/v1/library/files/extract-zip`):
+      `.zip` upload, nested folder recreation (`preserve_structure`), ZIP-named folder
+      (`create_folder_from_zip`, reusable), flat extraction, external-folder gates,
+      `clears_plate` permission, per-file errors, per-file classifier/storage; simulator +
+      `tests/test_simulator_library_extract_zip.py`.
 - [x] **Phase 2c: non-3MF library uploads** (`POST /api/v1/library/files`): generic
       extension classification, raw storage/download, SHA-256 duplicates, `.gcode` embedded
       thumbnail extraction, small-image thumbnail copy, metadata null; simulator +

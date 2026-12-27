@@ -4528,6 +4528,51 @@ esp_err_t library_files_list_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+esp_err_t library_files_extract_zip_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"library:upload"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  std::string v;
+  int64_t folder_id = 0;
+  if (query_value(req, "folder_id", v)) {
+    if (!parse_positive_id(v, &folder_id)) return send_error_json(req, 422, "Invalid request");
+  }
+  bool preserve_structure = true, create_folder_from_zip = false, generate_stl_thumbnails = true,
+       clears_plate = false;
+  if (query_value(req, "preserve_structure", v) && !parse_bool_query_value(v, &preserve_structure)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  if (query_value(req, "create_folder_from_zip", v) && !parse_bool_query_value(v, &create_folder_from_zip)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  if (query_value(req, "generate_stl_thumbnails", v) && !parse_bool_query_value(v, &generate_stl_thumbnails)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  if (query_value(req, "clears_plate", v) && !parse_bool_query_value(v, &clears_plate)) {
+    return send_error_json(req, 422, "Invalid request");
+  }
+  if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+  if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
+    return send_error_json(req, 413, "File too large");
+  }
+  std::string body;
+  if (!read_body_limit(req, kMaxArchiveUploadBytes, body)) return send_error_json(req, 400, "Invalid request body");
+  MultipartFile part;
+  if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part) || !part.found) {
+    return send_error_json(req, 400, "Invalid request body");
+  }
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_extract_zip_json(reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                             part.filename.c_str(), folder_id, preserve_structure,
+                                             create_folder_from_zip, generate_stl_thumbnails, clears_plate,
+                                             &actor, &status);
+  if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t library_files_upload_handler(httpd_req_t *req) {
   static const char *const perms[] = {"library:upload"};
   bam_auth_caller_t caller = {};
@@ -5690,6 +5735,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/library/bulk-delete/", HTTP_POST, library_bulk_delete_handler);
   register_uri(s_httpd, "/api/v1/library/files/add-to-queue", HTTP_POST, library_files_add_to_queue_handler);
   register_uri(s_httpd, "/api/v1/library/files/add-to-queue/", HTTP_POST, library_files_add_to_queue_handler);
+  register_uri(s_httpd, "/api/v1/library/files/extract-zip", HTTP_POST, library_files_extract_zip_handler);
 
   // Phase 2c: library variant groups (CRUD + member add/remove + by-file lookup).
   register_uri(s_httpd, "/api/v1/library/variant-groups", HTTP_POST, library_variant_groups_create_handler);

@@ -49,6 +49,14 @@ cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bo
 cJSON *bam_library_file_get_json(int64_t file_id, int *status);
 cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename, bool clears_plate,
                                              int64_t folder_id, const bam_library_actor_t *actor, int *status);
+// POST /library/files/extract-zip: extracts a ZIP into the library, creating
+// nested folders when preserve_structure (default true) and a ZIP-named folder
+// when create_folder_from_zip. `generate_stl_thumbnails` is accepted for API
+// compatibility; STL rendering stays host-only on the P4.
+cJSON *bam_library_extract_zip_json(const uint8_t *data, size_t len, const char *filename, int64_t folder_id,
+                                    bool preserve_structure, bool create_folder_from_zip,
+                                    bool generate_stl_thumbnails, bool clears_plate,
+                                    const bam_library_actor_t *actor, int *status);
 cJSON *bam_library_file_update_json(int64_t file_id, const cJSON *body, const bam_library_actor_t *actor, int *status);
 cJSON *bam_library_file_delete_json(int64_t file_id, const bam_library_actor_t *actor, int *status);
 

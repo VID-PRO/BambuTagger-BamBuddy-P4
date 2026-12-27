@@ -324,6 +324,47 @@ bool parse(const uint8_t *data, size_t len, Metadata *out) {
   return true;
 }
 
+bool zip_read_all(const uint8_t *data, size_t len, size_t max_entry_size, size_t max_total_size,
+                  std::vector<ZipMember> *out) {
+  if (out == nullptr) return false;
+  out->clear();
+  if (data == nullptr) return false;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) {
+    if (len < 22) return false;
+    const size_t min_pos = len > 65557 ? len - 65557 : 0;
+    for (size_t pos = len - 22;; pos--) {
+      if (rd32(data + pos) == kSigEocd) return rd16(data + pos + 10) == 0;
+      if (pos == min_pos) break;
+    }
+    return false;
+  }
+  size_t total = 0;
+  for (const auto &entry : index.entries) {
+    ZipMember m;
+    m.name = entry.first;
+    m.is_directory = !m.name.empty() && m.name.back() == '/';
+    if (!m.is_directory) {
+      const uint32_t usize = entry.second.uncomp_size;
+      if (usize > max_entry_size || total + usize > max_total_size) {
+        out->clear();
+        return false;
+      }
+      if (usize == 0) {
+        m.data.clear();
+      } else {
+        if (!extract_entry(index, entry.second, max_entry_size, m.data)) {
+          out->clear();
+          return false;
+        }
+        total += m.data.size();
+      }
+    }
+    out->push_back(std::move(m));
+  }
+  return true;
+}
+
 namespace {
 
 // Plate index encoded in a `...plate_<n>.gcode` member, or -1 (upstream

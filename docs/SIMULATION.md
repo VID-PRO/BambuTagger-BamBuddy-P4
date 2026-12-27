@@ -320,6 +320,9 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
   per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
   cloning + candidate-file read gates, library-read ownership
+- `tests/test_simulator_library_extract_zip.py` - ZIP extraction (nested folders,
+  preserve_structure/create_folder_from_zip, flattening, folder reuse, external-folder
+  gates, per-file corrupt 3MF errors, clears_plate and API-key/ownership gates)
 - `tests/test_simulator_library_non3mf.py` - non-3MF uploads (STL/STEP/PDF/PNG/gcode/
   no-extension/zip) with file_type classification, raw download, hash duplicates, gcode
   embedded thumbnail extraction and small-image thumbnail copy, 3MF validation unchanged

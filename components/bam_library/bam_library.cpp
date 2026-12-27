@@ -1371,6 +1371,216 @@ std::vector<uint8_t> lib_gcode_thumbnail(const uint8_t *data, size_t len) {
   return result;
 }
 
+// ---- POST /library/files/extract-zip ---------------------------------------
+
+int64_t extract_folder_find_or_create(const std::string &name, int64_t parent_id, bool has_parent,
+                                      const bam_library_actor_t *actor, int *folders_created, bool *ok) {
+  *ok = false;
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return 0;
+  const std::string where = has_parent ? " WHERE name = ?1 AND parent_id = ?2 ORDER BY id;"
+                                       : " WHERE name = ?1 AND parent_id IS NULL ORDER BY id;";
+  const std::string sql = std::string(kFolderSelect) + where;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    if (has_parent) sqlite3_bind_int64(st, 2, parent_id);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      FolderRow f;
+      load_folder_row(st, f);
+      if (folder_can_write(f, actor)) {
+        sqlite3_finalize(st);
+        *ok = true;
+        return f.id;
+      }
+    }
+    sqlite3_finalize(st);
+  }
+  const int64_t created_by = actor_uid(actor);
+  const bool shared = created_by == 0;
+  const char *insert =
+      "INSERT INTO library_folders (name, parent_id, created_by_id, shared) VALUES (?1, ?2, ?3, ?4);";
+  if (sqlite3_prepare_v2(db, insert, -1, &st, nullptr) != SQLITE_OK) return 0;
+  sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+  if (has_parent) sqlite3_bind_int64(st, 2, parent_id); else sqlite3_bind_null(st, 2);
+  if (created_by > 0) sqlite3_bind_int64(st, 3, created_by); else sqlite3_bind_null(st, 3);
+  sqlite3_bind_int(st, 4, shared ? 1 : 0);
+  const bool done = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!done) return 0;
+  if (folders_created != nullptr) (*folders_created)++;
+  *ok = true;
+  return sqlite3_last_insert_rowid(db);
+}
+
+cJSON *bam_library_extract_zip_json(const uint8_t *data, size_t len, const char *filename, int64_t folder_id,
+                                    bool preserve_structure, bool create_folder_from_zip,
+                                    bool generate_stl_thumbnails, bool clears_plate,
+                                    const bam_library_actor_t *actor, int *status) {
+  (void)generate_stl_thumbnails;
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  const std::string base = base_filename(filename != nullptr ? filename : "");
+  const std::string lower = to_lower_ascii(base);
+  if (lower.size() < 4 || lower.compare(lower.size() - 4, 4, ".zip") != 0) {
+    return status_error(400, "Only ZIP files are supported", status);
+  }
+  if (clears_plate && actor != nullptr && actor->auth_enabled && !actor->clear_plate) {
+    return status_error(403, "Setting clears_plate requires printers:clear_plate", status);
+  }
+  if (folder_id > 0) {
+    const char *err = nullptr;
+    {
+      DbLock lock;
+      sqlite3 *db = bam_storage_db();
+      if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+      const char *check = folder_writable_check_locked(db, folder_id, actor);
+      if (check[0] == '4') return status_error(404, "Folder not found", status);
+      if (check[0] == '3') {
+        return status_error(403, "You can only add to your own folders and folders shared with everyone", status);
+      }
+      bool is_external = false, external_readonly = false;
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, "SELECT is_external, external_readonly FROM library_folders WHERE id = ?1;", -1,
+                             &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, folder_id);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+          is_external = sqlite3_column_int(st, 0) != 0;
+          external_readonly = sqlite3_column_int(st, 1) != 0;
+        }
+        sqlite3_finalize(st);
+      }
+      if (is_external && external_readonly) err = "readonly";
+      else if (is_external) err = "external";
+    }
+    if (err != nullptr && std::string(err) == "readonly") {
+      return status_error(403, "Cannot extract ZIP to a read-only external folder", status);
+    }
+    if (err != nullptr) {
+      return status_error(400, "Cannot extract ZIP directly into an external folder. Extract the ZIP on the "
+                               "external mount and run 'Scan External Folder' instead.", status);
+    }
+  } else {
+    folder_id = 0;
+  }
+
+  std::vector<bamthreemf::ZipMember> members;
+  if (!bamthreemf::zip_read_all(data, len, 16UL * 1024UL * 1024UL, 48UL * 1024UL * 1024UL, &members)) {
+    return status_error(400, "Invalid or corrupted ZIP file", status);
+  }
+
+  cJSON *root = cJSON_CreateObject();
+  cJSON *files_arr = cJSON_CreateArray();
+  cJSON *errors_arr = cJSON_CreateArray();
+  if (root == nullptr || files_arr == nullptr || errors_arr == nullptr) {
+    if (root != nullptr) cJSON_Delete(root);
+    if (files_arr != nullptr) cJSON_Delete(files_arr);
+    if (errors_arr != nullptr) cJSON_Delete(errors_arr);
+    return status_error(500, "ZIP extraction failed", status);
+  }
+  cJSON_AddItemToObject(root, "files", files_arr);
+  cJSON_AddItemToObject(root, "errors", errors_arr);
+
+  int folders_created = 0;
+  int64_t zip_folder_id = folder_id;
+  if (create_folder_from_zip && !base.empty()) {
+    const std::string folder_name = base.size() >= 4 ? base.substr(0, base.size() - 4) : base;
+    bool ok = false;
+    const int64_t fid = extract_folder_find_or_create(folder_name, folder_id, folder_id > 0, actor,
+                                                       &folders_created, &ok);
+    if (!ok) {
+      cJSON_Delete(root);
+      return status_error(500, "ZIP extraction failed", status);
+    }
+    zip_folder_id = fid;
+  }
+
+  std::map<std::string, int64_t> folder_cache;
+  for (const auto &member : members) {
+    if (member.is_directory) continue;
+    if (member.name.size() >= 1 && member.name.back() == '/') continue;
+    if (member.name.rfind("__MACOSX", 0) == 0) continue;
+    const std::string fname = base_filename(member.name);
+    if (fname.empty() || fname[0] == '.') continue;
+    int64_t target_folder = zip_folder_id;
+    bool folder_ok = true;
+    if (preserve_structure) {
+      const size_t slash = member.name.find_last_of('/');
+      if (slash != std::string::npos && slash > 0) {
+        const std::string dir_path = member.name.substr(0, slash);
+        int64_t current_parent = zip_folder_id;
+        std::string current_path;
+        size_t pos = 0;
+        while (pos <= dir_path.size() && folder_ok) {
+          const size_t next = dir_path.find('/', pos);
+          const std::string part = next == std::string::npos ? dir_path.substr(pos)
+                                                             : dir_path.substr(pos, next - pos);
+          if (!part.empty()) {
+            current_path = current_path.empty() ? part : current_path + "/" + part;
+            const auto hit = folder_cache.find(current_path);
+            if (hit != folder_cache.end()) {
+              current_parent = hit->second;
+            } else {
+              bool ok = false;
+              const int64_t fid = extract_folder_find_or_create(part, current_parent, current_parent > 0, actor,
+                                                                 &folders_created, &ok);
+              if (!ok) {
+                folder_ok = false;
+                break;
+              }
+              current_parent = fid;
+              folder_cache[current_path] = fid;
+            }
+          }
+          if (next == std::string::npos) break;
+          pos = next + 1;
+        }
+        target_folder = current_parent;
+      }
+    }
+    if (!folder_ok) {
+      cJSON *err = cJSON_CreateObject();
+      if (err != nullptr) {
+        cJSON_AddStringToObject(err, "filename", fname.c_str());
+        cJSON_AddStringToObject(err, "error", "Could not create folder");
+        cJSON_AddItemToArray(errors_arr, err);
+      }
+      continue;
+    }
+    int st = 500;
+    cJSON *resp = bam_library_file_create_from_3mf_json(
+        member.data.empty() ? nullptr : member.data.data(), member.data.size(), fname.c_str(), clears_plate,
+        target_folder, actor, &st);
+    if (st == 200 && resp != nullptr) {
+      const cJSON *id_j = cJSON_GetObjectItemCaseSensitive(resp, "id");
+      cJSON *item = cJSON_CreateObject();
+      if (item != nullptr) {
+        cJSON_AddStringToObject(item, "filename", fname.c_str());
+        cJSON_AddNumberToObject(item, "file_id", cJSON_IsNumber(id_j) ? id_j->valuedouble : 0);
+        if (target_folder > 0) cJSON_AddNumberToObject(item, "folder_id", static_cast<double>(target_folder));
+        else cJSON_AddNullToObject(item, "folder_id");
+        cJSON_AddItemToArray(files_arr, item);
+      }
+    } else {
+      const cJSON *detail = resp != nullptr ? cJSON_GetObjectItemCaseSensitive(resp, "detail") : nullptr;
+      const std::string msg = cJSON_IsString(detail) && detail->valuestring != nullptr ? detail->valuestring
+                                                                                     : "Extraction failed";
+      cJSON *err = cJSON_CreateObject();
+      if (err != nullptr) {
+        cJSON_AddStringToObject(err, "filename", fname.c_str());
+        cJSON_AddStringToObject(err, "error", msg.c_str());
+        cJSON_AddItemToArray(errors_arr, err);
+      }
+    }
+    cJSON_Delete(resp);
+  }
+  cJSON_AddNumberToObject(root, "extracted", cJSON_GetArraySize(files_arr));
+  cJSON_AddNumberToObject(root, "folders_created", folders_created);
+  if (status != nullptr) *status = 200;
+  return root;
+}
+
 cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename, bool clears_plate,
                                              int64_t folder_id, const bam_library_actor_t *actor, int *status) {
   if (status != nullptr) *status = 500;

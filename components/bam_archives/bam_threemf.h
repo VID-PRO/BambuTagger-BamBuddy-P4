@@ -39,6 +39,17 @@ struct Metadata {
 // unset (a valid but unsliced 3MF yields has_slice_info=false).
 bool parse(const uint8_t *data, size_t len, Metadata *out);
 
+// Generic ZIP member listing (used by POST /library/files/extract-zip).
+struct ZipMember {
+  std::string name;
+  std::vector<uint8_t> data;
+  bool is_directory = false;
+};
+// False when the buffer is not a readable ZIP, an entry exceeds
+// `max_entry_size`, or the total uncompressed bytes exceed `max_total_size`.
+bool zip_read_all(const uint8_t *data, size_t len, size_t max_entry_size, size_t max_total_size,
+                  std::vector<ZipMember> *out);
+
 // Selection of a `*.gcode` plate member for the gcode download routes.
 // `plate == 0`: no explicit plate (lowest numbered plate_N.gcode, else the
 // first `.gcode` member); `plate > 0`: exact `plate_N.gcode` (zero-padded
