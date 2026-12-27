@@ -109,6 +109,16 @@ cJSON *bam_print_log_patch_json(int64_t entry_id, const cJSON *body, bool can_mo
 cJSON *bam_print_log_delete_json(int64_t entry_id, bool can_modify_all, int64_t user_id, int *status);
 cJSON *bam_print_log_clear_json(int *status);
 bool bam_print_log_thumbnail(int64_t entry_id, bool read_all, int64_t user_id, std::string *bytes, int *status);
+// GET /archives/{id}/runs/{run_id}/timelapse: the run's own timelapse
+// (print_log_entries.timelapse_path) with archive print name filename;
+// status 404 Run not found / 411 Timelapse not found / 410 Timelapse file not found.
+bool bam_archives_run_timelapse(int64_t archive_id, int64_t run_id, std::string *bytes, std::string *content_type,
+                                std::string *download_filename, int64_t *mtime_out, int *status);
+// GET /archives/prints: PrintLogResponse of runs whose visible active archive
+// ended (COALESCE(completed_at, created_at)) inside [date_from, date_to]
+// (UTC day bounds), ordered by run id ASC; owner_user_id 0 = all owners.
+cJSON *bam_archives_prints_json(const char *date_from, const char *date_to, bool has_printer, int64_t printer_id,
+                                int limit, int offset, int64_t owner_user_id, int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

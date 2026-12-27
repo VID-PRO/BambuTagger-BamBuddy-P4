@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive prints calendar + run timelapse** (`GET /archives/prints`,
+      `GET /archives/{id}/runs/{run_id}/timelapse`): UTC-day ended-run calendar ordered by
+      run id with archive visibility, run-owned timelapse path safety/headers/media-token
+      gate; simulator + `tests/test_simulator_archive_prints.py`.
 - [x] **Phase 2c: print log API** (`/api/v1/print-log*`): list with search/printer/user/status/
       date filters, whitelisted sort + NULLs last, paging, deleted archive ids; PATCH
       failure_reason/status/notes with vocab validation + archive latest-run mirror; single

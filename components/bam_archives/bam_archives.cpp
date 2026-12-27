@@ -1966,6 +1966,203 @@ void print_log_mirror_latest(sqlite3 *db, int64_t archive_id) {
 
 }  // namespace
 
+namespace {
+
+std::string timelapse_ext_lower(const std::string &filename);
+std::string timelapse_content_type(const std::string &stored_path);
+
+const char *kPrintLogColsE =
+    "e.id, e.archive_id, e.queue_item_id, e.print_name, e.plate_id, e.printer_name, e.printer_id, e.status, "
+    "e.started_at, e.completed_at, e.duration_seconds, e.filament_type, e.filament_color, e.filament_used_grams, "
+    "e.cost, e.energy_kwh, e.energy_cost, e.wear_cost, e.failure_reason, e.user_verdict, e.user_verdict_source, "
+    "e.confirm_requested, e.duration_unmeasured, e.quantity, e.notes, e.photos, e.timelapse_path, "
+    "e.thumbnail_path, e.created_by_id, e.created_by_username, e.created_at";
+
+bool timelapse_rel_safe(const std::string &rel) {
+  if (rel.empty() || rel[0] == '/' || rel.find('\\') != std::string::npos) return false;
+  size_t pos = 0;
+  while (pos <= rel.size()) {
+    const size_t slash = rel.find('/', pos);
+    const std::string part = rel.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos);
+    if (part == "..") return false;
+    if (slash == std::string::npos) break;
+    pos = slash + 1;
+  }
+  return true;
+}
+
+bool prints_day_bounds(const char *date_raw, bool is_end, std::string *out) {
+  if (date_raw == nullptr || date_raw[0] == '\0') return false;
+  const std::string raw = date_raw;
+  if (raw.size() != 10) return false;
+  int64_t sec = 0;
+  bool has_time = false;
+  if (!export_parse_datetime(raw, &has_time, &sec) || has_time) return false;
+  if (is_end) sec += 86399;
+  time_t t = static_cast<time_t>(sec);
+  struct tm tmv = {};
+  gmtime_r(&t, &tmv);
+  char buf[32];
+  strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+  *out = buf;
+  return true;
+}
+
+}  // namespace
+
+bool bam_archives_run_timelapse(int64_t archive_id, int64_t run_id, std::string *bytes, std::string *content_type,
+                                std::string *download_filename, int64_t *mtime_out, int *status) {
+  if (status != nullptr) *status = 404;
+  if (!s_initialized) {
+    if (status != nullptr) *status = 503;
+    return false;
+  }
+  std::string archive_name;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
+      if (status != nullptr) *status = 503;
+      return false;
+    }
+    ArchiveRow a;
+    if (!load_archive_by_id_locked(archive_id, a)) {
+      if (status != nullptr) *status = 404;
+      return false;
+    }
+    archive_name = a.print_name;
+  }
+  std::string rel;
+  bool found_run = false;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
+      if (status != nullptr) *status = 503;
+      return false;
+    }
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT archive_id, timelapse_path FROM print_log_entries WHERE id = ?1 AND "
+                               "status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
+      return false;
+    }
+    sqlite3_bind_int64(st, 1, run_id);
+    if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_type(st, 0) != SQLITE_NULL &&
+        sqlite3_column_int64(st, 0) == archive_id) {
+      found_run = true;
+      if (sqlite3_column_type(st, 1) != SQLITE_NULL) {
+        const unsigned char *t = sqlite3_column_text(st, 1);
+        rel.assign(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 1)));
+      }
+    }
+    sqlite3_finalize(st);
+  }
+  if (!found_run) {
+    if (status != nullptr) *status = 404;  // Run not found
+    return false;
+  }
+  if (rel.empty()) {
+    if (status != nullptr) *status = 411;  // Timelapse not found
+    return false;
+  }
+  if (!timelapse_rel_safe(rel)) {
+    if (status != nullptr) *status = 410;
+    return false;
+  }
+  const std::string full = full_path(rel);
+  struct stat st = {};
+  if (stat(full.c_str(), &st) != 0 || !read_file(full, bytes)) {
+    if (status != nullptr) *status = 410;
+    return false;
+  }
+  const std::string ext_raw = timelapse_ext_lower(rel);
+  if (content_type != nullptr) *content_type = timelapse_content_type(rel);
+  const std::string ext = (ext_raw == ".mp4" || ext_raw == ".avi" || ext_raw == ".mkv") ? ext_raw : ".mp4";
+  if (download_filename != nullptr) {
+    *download_filename = (archive_name.empty() ? std::string("timelapse") : archive_name) + ext;
+  }
+  if (mtime_out != nullptr) *mtime_out = static_cast<int64_t>(st.st_mtime);
+  if (status != nullptr) *status = 200;
+  return true;
+}
+
+cJSON *bam_archives_prints_json(const char *date_from, const char *date_to, bool has_printer, int64_t printer_id,
+                                int limit, int offset, int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (limit < 1 || limit > 1000 || offset < 0) return status_error(422, "Invalid request", status);
+  std::string from_sql, to_sql;
+  if (!prints_day_bounds(date_from, false, &from_sql) || !prints_day_bounds(date_to, true, &to_sql)) {
+    return status_error(422, "Invalid request", status);
+  }
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) return nullptr;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
+      cJSON_Delete(root);
+      return status_error(503, kStorageNotReadyDetail, status);
+    }
+    std::string where =
+        "e.status != 'running' AND a.deleted_at IS NULL AND "
+        "COALESCE(e.completed_at, e.created_at) >= ? AND COALESCE(e.completed_at, e.created_at) <= ?";
+    struct Bind {
+      bool is_int;
+      int64_t i;
+      std::string s;
+    };
+    std::vector<Bind> binds = {{false, 0, from_sql}, {false, 0, to_sql}};
+    if (owner_user_id != 0) {
+      where += " AND a.created_by_id = ?";
+      binds.push_back({true, owner_user_id, ""});
+    }
+    if (has_printer) {
+      where += " AND e.printer_id = ?";
+      binds.push_back({true, printer_id, ""});
+    }
+    auto bind_all = [&binds](sqlite3_stmt *st) {
+      for (size_t i = 0; i < binds.size(); i++) {
+        const int idx = static_cast<int>(i) + 1;
+        if (binds[i].is_int) sqlite3_bind_int64(st, idx, binds[i].i);
+        else sqlite3_bind_text(st, idx, binds[i].s.c_str(), static_cast<int>(binds[i].s.size()), SQLITE_TRANSIENT);
+      }
+    };
+    int total = 0;
+    {
+      const std::string csql = "SELECT COUNT(*) FROM print_log_entries e JOIN print_archives a ON a.id = e.archive_id "
+                               "WHERE " + where + ";";
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, csql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        bind_all(st);
+        if (sqlite3_step(st) == SQLITE_ROW) total = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+      }
+    }
+    cJSON *items = cJSON_CreateArray();
+    const std::string sql = std::string("SELECT ") + kPrintLogColsE +
+                            " FROM print_log_entries e JOIN print_archives a ON a.id = e.archive_id WHERE " + where +
+                            " ORDER BY e.id ASC LIMIT ? OFFSET ?;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      bind_all(st);
+      const int lip = static_cast<int>(binds.size()) + 1;
+      sqlite3_bind_int(st, lip, limit);
+      sqlite3_bind_int(st, lip + 1, offset);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        cJSON *item = print_log_entry_json_from_stmt(st);
+        if (item != nullptr) cJSON_AddItemToArray(items, item);
+      }
+      sqlite3_finalize(st);
+    }
+    cJSON_AddItemToObject(root, "items", items);
+    cJSON_AddNumberToObject(root, "total", total);
+    cJSON_AddItemToObject(root, "deleted_archive_ids", cJSON_CreateArray());
+  }
+  if (status != nullptr) *status = 200;
+  return root;
+}
+
 cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,
                                const char *created_by_username, const char *status_filter, const char *date_from,
                                const char *date_to, int limit, int offset, const char *sort_by,

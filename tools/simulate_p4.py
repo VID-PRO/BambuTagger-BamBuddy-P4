@@ -8321,6 +8321,79 @@ def print_log_thumbnail(entry_id: int, read_all: bool, user_id: int | None) -> t
     return 200, {"bytes": data, "content_type": "image/png"}
 
 
+def archive_run_timelapse(archive_id: int, run_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        archive = _archive_row(con, archive_id)
+        run = con.execute("SELECT archive_id, timelapse_path, status FROM print_log_entries WHERE id = ?",
+                          (run_id,)).fetchone()
+    finally:
+        con.close()
+    if archive is None or run is None or run["status"] == "running" or run["archive_id"] != archive_id:
+        return 404, {"detail": "Run not found"}
+    rel = run["timelapse_path"]
+    if not rel:
+        return 404, {"detail": "Timelapse not found"}
+    parts = str(rel).replace("\\", "/").split("/")
+    if str(rel).startswith("/") or "\\" in str(rel) or ".." in parts:
+        return 404, {"detail": "Timelapse file not found"}
+    path = SIM_DATA / rel
+    try:
+        data = path.read_bytes()
+        mtime = int(path.stat().st_mtime)
+    except OSError:
+        return 404, {"detail": "Timelapse file not found"}
+    low = str(rel).lower()
+    suffix = next((s for s in (".mp4", ".avi", ".mkv") if low.endswith(s)), ".mp4")
+    if low.endswith(".avi"):
+        ctype = "video/x-msvideo"
+    elif low.endswith(".mkv"):
+        ctype = "video/x-matroska"
+    else:
+        ctype = "video/mp4"
+    return 200, {"bytes": data, "content_type": ctype, "mtime": mtime,
+                 "filename": f"{archive['print_name'] or 'timelapse'}{suffix}"}
+
+
+def archives_prints(date_from: str, date_to: str, has_printer: bool, printer_id: int | None,
+                    limit: int, offset: int, owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if limit < 1 or limit > 1000 or offset < 0:
+        return 422, {"detail": "Invalid request"}
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_from) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_to):
+            raise ValueError
+        d_from = datetime.date.fromisoformat(date_from)
+        d_to = datetime.date.fromisoformat(date_to)
+    except ValueError:
+        return 422, {"detail": "Invalid request"}
+    start = f"{d_from.isoformat()} 00:00:00"
+    end = f"{d_to.isoformat()} 23:59:59"
+    cols = ", ".join(f"e.{c.strip()}" for c in _PRINT_LOG_ROW_COLUMNS.split(","))
+    where = ("e.status != 'running' AND a.deleted_at IS NULL AND "
+             "COALESCE(e.completed_at, e.created_at) >= ? AND COALESCE(e.completed_at, e.created_at) <= ?")
+    args: list[object] = [start, end]
+    if owner_user_id is not None and owner_user_id != 0:
+        where += " AND a.created_by_id = ?"
+        args.append(owner_user_id)
+    if has_printer:
+        where += " AND e.printer_id = ?"
+        args.append(printer_id)
+    con = db_connect()
+    try:
+        total = int(con.execute(f"SELECT COUNT(*) FROM print_log_entries e JOIN print_archives a "
+                                f"ON a.id = e.archive_id WHERE {where}", args).fetchone()[0])
+        rows = con.execute(
+            f"SELECT {cols} FROM print_log_entries e JOIN print_archives a ON a.id = e.archive_id "
+            f"WHERE {where} ORDER BY e.id ASC LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
+    finally:
+        con.close()
+    return 200, {"items": [print_log_entry_json(r) for r in rows], "total": total, "deleted_archive_ids": []}
+
+
 def archives_runs(archive_id: int) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -13483,6 +13556,75 @@ class Handler(BaseHTTPRequestHandler):
                 owner = None if read_all else (archive_user(caller) or -1)
                 self._result(*archives_search(q, has_printer, printer_id, has_project, project_id, status_filter,
                                               owner, limit, offset))
+                return True
+            if segs == ["prints"]:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if "date_from" not in params or "date_to" not in params:
+                    self._error(422, "Invalid request")
+                    return True
+                try:
+                    has_printer = "printer_id" in params
+                    printer_id = int(params["printer_id"]) if has_printer else None
+                    limit = int(params.get("limit", "500"))
+                    offset = int(params.get("offset", "0"))
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                owner = None if read_all else (archive_user(caller) or -1)
+                self._result(*archives_prints(params["date_from"], params["date_to"], has_printer, printer_id,
+                                              limit, offset, owner))
+                return True
+            if len(segs) == 4 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "runs" \
+                    and segs[2].isdigit() and int(segs[2]) > 0 and segs[3] == "timelapse":
+                archive_id, run_id = int(segs[0]), int(segs[2])
+                con = db_connect()
+                try:
+                    auth_on = _is_auth_enabled(con)
+                finally:
+                    con.close()
+                if not auth_on:
+                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                else:
+                    token = params.get("token", "")
+                    if token:
+                        username = verify_media_token(token)
+                        if not username:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        con = db_connect()
+                        try:
+                            user = _load_user(con, "username", username)
+                        finally:
+                            con.close()
+                        if user is None or not user["is_active"]:
+                            self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
+                            return True
+                        if _has_permission(user, "archives:read_all"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                        elif _has_permission(user, "archives:read_own"):
+                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                        else:
+                            self._error(403, "Missing permission: archives:read_own or archives:read_all")
+                            return True
+                    else:
+                        access = ownership("archives:read_all", "archives:read_own")
+                        if access is None:
+                            return True
+                        caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                status, res = archive_run_timelapse(archive_id, run_id)
+                if status != 200:
+                    self._result(status, res)
+                    return True
+                send_binary(res["bytes"], res["content_type"], {
+                    "Content-Disposition": build_content_disposition("attachment", res["filename"]),
+                    "Cache-Control": "no-cache, must-revalidate",
+                    "ETag": f'"{res["mtime"]}"',
+                })
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "runs":
                 archive_id = int(segs[0])

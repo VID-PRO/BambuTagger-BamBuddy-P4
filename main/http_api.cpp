@@ -2360,6 +2360,7 @@ cJSON *plates_result_to_json(const bamthreemf::PlatesResult &pr, const char *id_
 esp_err_t archives_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
+  int64_t run_id = 0;
   if (segs.size() == 5 && parse_positive_id(segs[0], &id) && segs[1] == "media" && segs[2] == "dl") {
     auto send_download_error = [&req](int code, const char *message) -> esp_err_t {
       httpd_resp_set_status(req, code == 403 ? "403 Forbidden" : "404 Not Found");
@@ -2807,6 +2808,68 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
     int status = 500;
     cJSON *resp = bam_archives_last_per_printer_json(owner, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() == 4 && parse_positive_id(segs[0], &id) && segs[1] == "runs" &&
+      parse_positive_id(segs[2], &run_id) && segs[3] == "timelapse") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!archive_thumbnail_access(req, &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    std::string bytes, content_type, download_name;
+    int64_t mtime = 0;
+    int status = 404;
+    if (!bam_archives_run_timelapse(id, run_id, &bytes, &content_type, &download_name, &mtime, &status)) {
+      if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
+      if (status == 411) return send_error_json(req, 404, "Timelapse not found");
+      if (status == 410) return send_error_json(req, 404, "Timelapse file not found");
+      return send_error_json(req, 404, "Run not found");
+    }
+    const std::string disp = content_disposition_header("attachment", download_name);
+    char etag[48];
+    snprintf(etag, sizeof(etag), "\"%lld\"", static_cast<long long>(mtime));
+    httpd_resp_set_type(req, content_type.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp.c_str());
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, must-revalidate");
+    httpd_resp_set_hdr(req, "ETag", etag);
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
+  if (segs.size() == 1 && segs[0] == "prints") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    std::string raw_from, raw_to;
+    if (!query_value(req, "date_from", raw_from) || !query_value(req, "date_to", raw_to)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    const std::string date_from = url_decode_path(raw_from);
+    const std::string date_to = url_decode_path(raw_to);
+    bool has_printer = false;
+    int64_t printer_id = 0;
+    int64_t limit64 = 500, offset64 = 0;
+    auto parse_int_param = [&req](const char *name, bool *present, int64_t *out) -> bool {
+      std::string v;
+      if (!query_value(req, name, v)) {
+        *present = false;
+        return true;
+      }
+      *present = true;
+      v = bamauth::trim_copy(v);
+      if (!v.empty() && v[0] == '+') v.erase(0, 1);
+      return parse_signed_int_str(v, out);
+    };
+    bool has_limit = false, has_offset = false;
+    if (!parse_int_param("printer_id", &has_printer, &printer_id) ||
+        !parse_int_param("limit", &has_limit, &limit64) || !parse_int_param("offset", &has_offset, &offset64)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    if (limit64 < 1 || limit64 > 1000 || offset64 < 0) return send_error_json(req, 422, "Invalid request");
+    const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+    int status = 500;
+    cJSON *resp = bam_archives_prints_json(date_from.c_str(), date_to.c_str(), has_printer, printer_id,
+                                           static_cast<int>(limit64), static_cast<int>(offset64), owner, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "runs") {
