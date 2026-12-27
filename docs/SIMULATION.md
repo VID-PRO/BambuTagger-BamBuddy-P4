@@ -329,6 +329,8 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   stop pending/status errors, printing cancellation offline error message + archive
   reconcile/archive_updated event, non-printing archive untouched, own-only/update-all/API-key
   gates and SD-missing paths
+- `tests/test_simulator_archive_last_per_printer.py` - latest active archive per printer,
+  started_at precedence/ties/soft-delete fallback, ownership and API-key gates
 - `tests/test_simulator_archive_project_page.py` - project-page metadata/entity/mesh parsing,
   image list URLs/bytes/types, PATCH ZIP rewrite/escaping/errors, media-token/ownership gates
 - `tests/test_simulator_archive_search.py` - archive LIKE search across all six fields,

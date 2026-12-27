@@ -614,6 +614,38 @@ bool load_archive_file_bytes_locked(int64_t archive_id, std::string *rel_path, s
 
 }  // namespace
 
+cJSON *bam_archives_last_per_printer_json(int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  const bool owner_filter = owner_user_id != 0;
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    std::string sql = std::string("SELECT ") + kArchiveCols +
+                      " FROM print_archives a WHERE a.deleted_at IS NULL AND a.printer_id IS NOT NULL ";
+    if (owner_filter) sql += "AND a.created_by_id = ?1 ";
+    sql += "AND a.id = (SELECT b.id FROM print_archives b WHERE b.deleted_at IS NULL "
+           "AND b.printer_id = a.printer_id ";
+    if (owner_filter) sql += "AND b.created_by_id = ?1 ";
+    sql += "ORDER BY COALESCE(b.started_at, b.created_at) DESC, b.id DESC LIMIT 1) ORDER BY a.printer_id ASC;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      if (owner_filter) sqlite3_bind_int64(st, 1, owner_user_id);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        ArchiveRow a;
+        load_archive_row(st, a);
+        cJSON_AddItemToArray(arr, archive_to_json(a));
+      }
+      sqlite3_finalize(st);
+    }
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
+}
+
 cJSON *bam_archives_project_page_json(int64_t archive_id, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);

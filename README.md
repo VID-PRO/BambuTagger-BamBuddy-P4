@@ -471,6 +471,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   decoding + mesh skipping, Auxiliaries image lists, media-token image serving, escaped
   PATCH metadata rewrite of stored 3MF ZIP; simulator +
   `tests/test_simulator_archive_project_page.py`
+- [x] Archive last-per-printer fallback (`GET /api/v1/archives/last-per-printer`): one
+  latest active archive card per printer ordered by started_at/created_at/id within
+  ownership scope (no print-log runs yet); simulator +
+  `tests/test_simulator_archive_last_per_printer.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

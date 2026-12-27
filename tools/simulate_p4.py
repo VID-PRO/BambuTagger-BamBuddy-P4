@@ -5806,6 +5806,31 @@ def archives_get(archive_id: int) -> tuple[int, object]:
         con.close()
 
 
+def archives_last_per_printer(owner_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if owner_user_id is not None and owner_user_id < 0:
+        return 200, []
+    sql = (f"SELECT {_ARCHIVE_COLUMNS} FROM print_archives a "
+           "WHERE a.deleted_at IS NULL AND a.printer_id IS NOT NULL")
+    args: list[object] = []
+    if owner_user_id is not None:
+        sql += " AND a.created_by_id = ?"
+        args.append(owner_user_id)
+    sql += (" AND a.id = (SELECT b.id FROM print_archives b WHERE b.deleted_at IS NULL "
+            "AND b.printer_id = a.printer_id")
+    if owner_user_id is not None:
+        sql += " AND b.created_by_id = ?"
+        args.append(owner_user_id)
+    sql += " ORDER BY COALESCE(b.started_at, b.created_at) DESC, b.id DESC LIMIT 1) ORDER BY a.printer_id ASC"
+    con = db_connect()
+    try:
+        rows = con.execute(sql, args).fetchall()
+        return 200, [_archive_to_json(r) for r in rows]
+    finally:
+        con.close()
+
+
 def archives_search(q: str, has_printer: bool, printer_id: int | None, has_project: bool, project_id: int | None,
                     status_filter: str | None, owner_user_id: int | None, limit: int,
                     offset: int) -> tuple[int, object]:
@@ -12457,6 +12482,14 @@ class Handler(BaseHTTPRequestHandler):
             return not (value.isdigit() and int(value) > 0)
 
         if method == "GET":
+            if segs == ["last-per-printer"]:
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                owner = None if read_all else (archive_user(caller) or -1)
+                self._result(*archives_last_per_printer(owner))
+                return True
             if segs == ["search"]:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:

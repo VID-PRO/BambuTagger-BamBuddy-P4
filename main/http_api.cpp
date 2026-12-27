@@ -2494,6 +2494,15 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
+  if (segs.size() == 1 && segs[0] == "last-per-printer") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
+    int status = 500;
+    cJSON *resp = bam_archives_last_per_printer_json(owner, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "project-page") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

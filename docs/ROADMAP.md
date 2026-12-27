@@ -282,6 +282,10 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `/stop`, `docs/QUEUE.md`): ownership/404/preheat 409, printing-only stop validation,
       offline cancellation queue/archive reconciliation + archive_updated event; simulator +
       `tests/test_simulator_queue_start_stop.py`.
+- [x] **Phase 2c: archive last-per-printer** (`GET /archives/last-per-printer`, no print-log
+      table required): one latest active archive card per printer ordered by
+      `COALESCE(started_at, created_at) DESC, id DESC` within ownership scope; simulator +
+      `tests/test_simulator_archive_last_per_printer.py`.
 - [x] **Phase 2c: archive project page** (`GET/PATCH /archives/{id}/project-page`,
       `GET /archives/{id}/project-image/{path}`): mesh-skipping metadata parser with repeated
       HTML entity decoding, ZIP list images + verbatim media serving, metadata PATCH with

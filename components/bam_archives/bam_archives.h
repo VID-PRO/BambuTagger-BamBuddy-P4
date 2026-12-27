@@ -31,6 +31,7 @@ cJSON *bam_archives_rebuild_search_index_json(int *status);
 // GET/PATCH /archives/{id}/project-page and GET /archives/{id}/project-image/{path}:
 // reads the stored 3MF, parses 3D/3dmodel.model metadata / Auxiliaries images,
 // and (PATCH) rewrites the 3MF ZIP with escaped metadata replacements.
+cJSON *bam_archives_last_per_printer_json(int64_t owner_user_id, int *status);
 cJSON *bam_archives_project_page_json(int64_t archive_id, int *status);
 cJSON *bam_archives_update_project_page_json(int64_t archive_id, const cJSON *body, int *status);
 cJSON *bam_archives_update_json(int64_t archive_id, const cJSON *body, int *status);

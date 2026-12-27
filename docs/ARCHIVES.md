@@ -9,7 +9,8 @@ routes. Schema **v10** adds `print_archives`
 `main/http_api.cpp`; files under `/sdcard/bambuddy/archives/`. Simulator mirror +
 `tests/test_simulator_archives.py`, `tests/test_simulator_archives_tags_purge.py`,
 `tests/test_simulator_plates.py`, `tests/test_simulator_archive_qrcode.py`,
-`tests/test_simulator_archive_search.py` and `tests/test_simulator_archive_project_page.py`.
+`tests/test_simulator_archive_search.py`, `tests/test_simulator_archive_project_page.py` and
+`tests/test_simulator_archive_last_per_printer.py`.
 
 ## Endpoints
 
@@ -21,6 +22,7 @@ routes. Schema **v10** adds `print_archives`
 | `PATCH` | `/api/v1/archives/{id}` | `archives:update_all` / `archives:update_own` | JSON object <= 16 KiB; fields below; invisible rows `404 Archive not found` |
 | `POST` | `/api/v1/archives/{id}/favorite` | `archives:update_all` / `archives:update_own` | Toggles `is_favorite`, returns the updated archive |
 | `DELETE` | `/api/v1/archives/{id}` | `archives:delete_all` / `archives:delete_own` | Default soft delete (`deleted_at`, files removed); `?purge_stats=true` hard-deletes the row. Both paths first delete every related `print_queue` row (`archive_id = id`) and answer `409 Cannot delete archive - <N> related queue item(s) are currently printing. Stop the print first, then retry.` when any related queue item has status `printing` (nothing changes). Returns `{"status": "deleted", "purged_from_stats": bool}`. Own-only caller deleting someone else's row: `403 You can only delete your own archives`; missing/already deleted: `404 Archive not found` |
+| `GET` | `/api/v1/archives/last-per-printer` | `archives:read_all` / `archives:read_own` | Latest active archive per printer (`deleted_at IS NULL`, `printer_id IS NOT NULL`, read-own restricted to `created_by_id`), one row per printer chosen by `COALESCE(started_at, created_at) DESC, id DESC` inside the caller's scope, returned as `ArchiveResponse[]` ordered by `printer_id` ascending. Print-log runs do not exist on the P4, so the upstream per-run card/outcome fields stay absent/default (`run_count: 0`, `run_id: null`, `time_accuracy: null`, ...); printers without any active visible archive have no card |
 | `GET` | `/api/v1/archives/search` | `archives:read_all` / `archives:read_own` | `q` required, >= 2 decoded characters (`422 Invalid request` when missing/short/invalid). Optional `printer_id` / `project_id` signed ints (`=0` matches nothing), `status` exact string, `limit` (default 50; negative = no limit, clamped to int32) and `offset` (default 0; negative = 0). No FTS5 table exists on the P4, so this is the upstream LIKE fallback: ASCII case-insensitive substring match (`%q%`, wildcard chars in `q` are not escaped) across `print_name`, `filename`, `tags`, `notes`, `designer`, `filament_type`; active rows only, read-own restricted to `created_by_id`; ordered `created_at DESC, id DESC`; returns `ArchiveResponse[]` |
 | `POST` | `/api/v1/archives/search/rebuild-index` | `archives:update_all` | No FTS index/table on the P4: no-op that counts all `print_archives` rows (including soft-deleted) and returns `{"message": "Search index rebuilt with N entries"}` |
 | `GET` | `/api/v1/archives/tags` | `archives:read_all` / `archives:read_own` | Unique tokens from the CSV `tags` column of active (`deleted_at IS NULL`) archives in caller scope (read_own: `created_by_id ==` caller user id; auth off: all), trimmed, empty tokens ignored. Returns `[{name, count}]` sorted by `count` descending, then `lower(name)` ascending (ties keep archive scan order). Deleted archives are never listed |
@@ -153,7 +155,7 @@ when absent from the 3MF; `created_at` is ISO with `T`.
 
 ## Deferred (upstream routes not in this slice)
 
-`/archives/upload-bulk`, `/merge*`, `/last-per-printer`, `/slim`, `/prints`,
+`/archives/upload-bulk`, `/merge*`, `/slim`, `/prints`,
 `/analysis/failures`, `/compare`, `/export*`, `/stats*` (depends on the print-log
 table), `/{id}/runs*`, `/{id}/timelapse*`,
 `/{id}/printer-media`, `/{id}/media*`, `/recalculate-costs`,
