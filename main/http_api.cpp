@@ -1750,6 +1750,9 @@ esp_err_t external_links_reorder_handler(httpd_req_t *req) {
 // ---- /api/v1/archives (Phase 2c: 3MF print archives) -----------------------
 
 constexpr size_t kMaxArchiveUploadBytes = 16 * 1024 * 1024;
+constexpr const char *kArchiveWholeDetail =
+    "This archive was also printed on printers outside your access, so only someone who can see all of them can "
+    "change or remove it";
 
 struct OwnershipAccess {
   bool read_all = true;
@@ -1827,7 +1830,7 @@ bool archive_owned(const cJSON *archive, const OwnershipAccess &access) {
 cJSON *archive_get_visible(httpd_req_t *req, int64_t id, const OwnershipAccess &access, int *status_out,
                            esp_err_t *send_err) {
   int status = 500;
-  cJSON *obj = bam_archives_get_json(id, &status);
+  cJSON *obj = bam_archives_get_scoped_json(id, &access.caller, &status);
   if (status != 200) {
     *send_err = send_api_result(req, obj, status, false);
     return nullptr;
@@ -1839,6 +1842,32 @@ cJSON *archive_get_visible(httpd_req_t *req, int64_t id, const OwnershipAccess &
   }
   if (status_out != nullptr) *status_out = status;
   return obj;
+}
+
+bool archive_require_whole(httpd_req_t *req, int64_t id, const OwnershipAccess &access, esp_err_t *send_err) {
+  if (!bam_archives_whole_scope_allows(id, &access.caller)) {
+    *send_err = send_error_json(req, 403, kArchiveWholeDetail);
+    return false;
+  }
+  return true;
+}
+
+bool archive_get_visible_whole(httpd_req_t *req, int64_t id, const OwnershipAccess &access, esp_err_t *send_err) {
+  cJSON *row = archive_get_visible(req, id, access, nullptr, send_err);
+  if (row == nullptr) return false;
+  cJSON_Delete(row);
+  return archive_require_whole(req, id, access, send_err);
+}
+
+bool archive_payload_requires_whole(const cJSON *doc) {
+  static const char *const kWholeFields[] = {
+      "print_name",  "failure_reason", "external_url", "status",       "user_verdict",
+      "user_verdict_source", "cost",   "filament_used_grams", "quantity", "printer_id"};
+  if (doc == nullptr) return false;
+  for (const char *name : kWholeFields) {
+    if (cJSON_GetObjectItemCaseSensitive(doc, name) != nullptr) return true;
+  }
+  return false;
 }
 
 bool parse_bool_query_value(const std::string &v, bool *out) {
@@ -1970,8 +1999,19 @@ bool archive_thumbnail_access(httpd_req_t *req, OwnershipAccess *out, esp_err_t 
       out->auth_enabled = true;
       out->caller.auth_enabled = true;
       out->caller.via_jwt = true;
+      out->caller.via_api_key = false;
       out->caller.has_user = true;
       out->caller.user_id = uid;
+      out->caller.has_api_key = false;
+      out->caller.api_key_id = 0;
+      {
+        bamauth::DbLock lock;
+        bamauth::UserRow user;
+        if (bamauth::load_user_by_id_locked(uid, user)) {
+          std::snprintf(out->caller.username, sizeof(out->caller.username), "%.99s", user.username.c_str());
+          out->caller.is_admin = user.is_admin();
+        }
+      }
       return true;
     }
     if (rc == 401) {
@@ -2011,7 +2051,7 @@ esp_err_t archives_list_handler(httpd_req_t *req) {
   }
   int status = 500;
   cJSON *resp = bam_archives_list_json(has_printer, printer_id, access.read_all ? 0 : access.user_id, limit, offset,
-                                       &status);
+                                       &access.caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2074,6 +2114,9 @@ esp_err_t archives_upload_handler(httpd_req_t *req) {
   if (query_value(req, "prefer_filename_for_name", v)) {
     if (!parse_bool_query_value(v, &prefer_filename)) return send_error_json(req, 422, "Invalid request");
   }
+  if (has_printer && !bam_archives_caller_printer_allowed(&caller, true, printer_id)) {
+    return send_error_json(req, 404, "Printer not found");
+  }
   if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
   if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
     return send_error_json(req, 413, "File too large");
@@ -2107,6 +2150,9 @@ esp_err_t archives_upload_bulk_handler(httpd_req_t *req) {
   bool prefer_filename = false;
   if (query_value(req, "prefer_filename_for_name", v)) {
     if (!parse_bool_query_value(v, &prefer_filename)) return send_error_json(req, 422, "Invalid request");
+  }
+  if (has_printer && !bam_archives_caller_printer_allowed(&caller, true, printer_id)) {
+    return send_error_json(req, 404, "Printer not found");
   }
   constexpr size_t kMaxBulkUploadBytes = 32 * 1024 * 1024;
   if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
@@ -2460,13 +2506,13 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     }
     std::string stored_name;
     int avail_st = 404;
-    if (!bam_archives_timelapse_available(id, &stored_name, nullptr, &avail_st)) {
+    if (!bam_archives_timelapse_available(id, &stored_name, nullptr, nullptr, &avail_st)) {
       if (avail_st == 410) return send_download_error(404, "The attached timelapse is no longer on disk.");
       return send_download_error(404, "This print has no attached timelapse.");
     }
     std::string bytes, content_type, download_name;
     int get_st = 404;
-    if (!bam_archives_get_timelapse(id, &bytes, &content_type, &download_name, nullptr, &get_st)) {
+    if (!bam_archives_get_timelapse(id, &bytes, &content_type, &download_name, nullptr, nullptr, &get_st)) {
       if (get_st == 410) return send_download_error(404, "The attached timelapse is no longer on disk.");
       return send_download_error(404, "This print has no attached timelapse.");
     }
@@ -2493,7 +2539,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
     const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
     int status = 500;
-    cJSON *resp = bam_archives_tags_list_json(owner, &status);
+    cJSON *resp = bam_archives_tags_list_json(owner, &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && segs[0] == "purge" && segs[1] == "preview") {
@@ -2758,11 +2804,12 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
   }
   if (segs.size() == 1 && (segs[0] == "merge-count" || segs[0] == "merge-preview")) {
     static const char *const perms[] = {"archives:update_all", "archives:delete_all"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 2, true, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 2, true, false, &caller, &send_err)) return send_err;
     int status = 500;
-    cJSON *resp = segs[0] == "merge-count" ? bam_archives_merge_count_json(&status)
-                                           : bam_archives_merge_preview_json(&status);
+    cJSON *resp = segs[0] == "merge-count" ? bam_archives_merge_count_json(&caller, &status)
+                                           : bam_archives_merge_preview_json(&caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 1 && segs[0] == "compare") {
@@ -2795,7 +2842,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     if (ids.size() > 5) return send_error_json(req, 400, "Maximum 5 archives can be compared at once");
     const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
     int status = 500;
-    cJSON *resp = bam_archives_compare_json(ids.data(), ids.size(), owner, &status);
+    cJSON *resp = bam_archives_compare_json(ids.data(), ids.size(), owner, &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 1 && segs[0] == "export") {
@@ -2845,8 +2892,8 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
                                               has_project, project_id, has_status ? status.c_str() : nullptr,
                                               has_from ? date_from.c_str() : nullptr,
                                               has_to ? date_to.c_str() : nullptr,
-                                              has_search ? search.c_str() : nullptr, owner, &csv, &filename,
-                                              &status_code);
+                                              has_search ? search.c_str() : nullptr, owner, &access.caller, &csv,
+                                              &filename, &status_code);
     if (status_code != 200) return send_api_result(req, err, status_code, false);
     const std::string disp = content_disposition_header("attachment", filename);
     httpd_resp_set_type(req, "text/csv");
@@ -2886,7 +2933,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     std::string bytes, content_type, download_name;
     int64_t mtime = 0;
     int status = 404;
-    if (!bam_archives_get_timelapse(id, &bytes, &content_type, &download_name, &mtime, &status)) {
+    if (!bam_archives_get_timelapse(id, &bytes, &content_type, &download_name, &mtime, &access.caller, &status)) {
       if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
       if (status == 410) return send_error_json(req, 404, "Timelapse file not found");
       return send_error_json(req, 404, "Timelapse not found");
@@ -2910,7 +2957,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     const std::string photo_name = url_decode_path(segs[2]);
     std::string bytes, content_type;
     int status = 404;
-    if (!bam_archives_get_photo(id, photo_name, &bytes, &content_type, &status)) {
+    if (!bam_archives_get_photo(id, photo_name, &access.caller, &bytes, &content_type, &status)) {
       if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
       return send_error_json(req, 404, "Photo not found");
     }
@@ -2924,7 +2971,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
     const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
     int status = 500;
-    cJSON *resp = bam_archives_last_per_printer_json(owner, &status);
+    cJSON *resp = bam_archives_last_per_printer_json(owner, &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 4 && parse_positive_id(segs[0], &id) && segs[1] == "runs" &&
@@ -2938,7 +2985,8 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     std::string bytes, content_type, download_name;
     int64_t mtime = 0;
     int status = 404;
-    if (!bam_archives_run_timelapse(id, run_id, &bytes, &content_type, &download_name, &mtime, &status)) {
+    if (!bam_archives_run_timelapse(id, run_id, &bytes, &content_type, &download_name, &mtime, &access.caller,
+                                    &status)) {
       if (status == 503) return send_error_json(req, 503, "Archive storage not ready");
       if (status == 411) return send_error_json(req, 404, "Timelapse not found");
       if (status == 410) return send_error_json(req, 404, "Timelapse file not found");
@@ -2955,8 +3003,9 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
   }
   if (segs.size() == 1 && segs[0] == "stats") {
     static const char *const perms[] = {"stats:read"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
     std::string tz_raw;
     if (query_value(req, "tz", tz_raw) && url_decode_path(tz_raw).size() > 64) {
       return send_error_json(req, 422, "Invalid request");
@@ -2972,14 +3021,14 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     }
     if (has_cb) {
       const char *fperms[] = {"stats:filter_by_user"};
-      bam_auth_caller_t caller = {};
+      bam_auth_caller_t filter_caller = {};
       int st = 0;
       bool www = false;
       char detail[128] = "";
       const std::string authz = get_header(req, "Authorization");
       const std::string api_key = get_header(req, "X-API-Key");
-      if (!bam_auth_authorize(authz.c_str(), api_key.c_str(), fperms, 1, false, false, &caller, &st, &www, detail,
-                              sizeof(detail))) {
+      if (!bam_auth_authorize(authz.c_str(), api_key.c_str(), fperms, 1, false, false, &filter_caller, &st, &www,
+                              detail, sizeof(detail))) {
         if (st == 403) return send_error_json(req, 403, "Permission stats:filter_by_user required");
         return send_auth_failure(req, st, detail[0] != '\0' ? detail : "Forbidden", www);
       }
@@ -2991,13 +3040,14 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     const std::string date_to = has_dt ? url_decode_path(dt_raw) : "";
     int status = 500;
     cJSON *resp = bam_archives_stats_json(has_df, date_from.c_str(), has_dt, date_to.c_str(), has_cb, created_by_id,
-                                          &status);
+                                          &caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && segs[0] == "stats" && segs[1] == "export") {
     static const char *const perms[] = {"stats:read"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
     auto query_int = [&req](const char *name, bool *present, int64_t *out) -> bool {
       std::string v;
       if (!query_value(req, name, v)) {
@@ -3017,14 +3067,14 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     }
     if (has_cb) {
       const char *fperms[] = {"stats:filter_by_user"};
-      bam_auth_caller_t caller = {};
+      bam_auth_caller_t filter_caller = {};
       int st = 0;
       bool www = false;
       char detail[128] = "";
       const std::string authz = get_header(req, "Authorization");
       const std::string api_key = get_header(req, "X-API-Key");
-      if (!bam_auth_authorize(authz.c_str(), api_key.c_str(), fperms, 1, false, false, &caller, &st, &www, detail,
-                              sizeof(detail))) {
+      if (!bam_auth_authorize(authz.c_str(), api_key.c_str(), fperms, 1, false, false, &filter_caller, &st, &www,
+                              detail, sizeof(detail))) {
         if (st == 403) return send_error_json(req, 403, "Permission stats:filter_by_user required");
         return send_auth_failure(req, st, detail[0] != '\0' ? detail : "Forbidden", www);
       }
@@ -3036,7 +3086,8 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     std::string csv, filename;
     int status = 500;
     cJSON *err = bam_archives_stats_export_csv_json(fmt.c_str(), days, has_printer, printer_id, has_project,
-                                                    project_id, has_cb, created_by_id, &csv, &filename, &status);
+                                                    project_id, has_cb, created_by_id, &caller, &csv, &filename,
+                                                    &status);
     if (status != 200) return send_api_result(req, err, status, false);
     const std::string disp = content_disposition_header("attachment", filename);
     httpd_resp_set_type(req, "text/csv");
@@ -3094,7 +3145,8 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     int status = 500;
     cJSON *resp = bam_archives_failure_analysis_json(has_days, days, has_df ? date_from.c_str() : nullptr,
                                                      has_dt ? date_to.c_str() : nullptr, has_printer, printer_id,
-                                                     has_project, project_id, has_cb, created_by_id, &status);
+                                                     has_project, project_id, has_cb, created_by_id, &access.caller,
+                                                     &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 1 && segs[0] == "slim") {
@@ -3162,7 +3214,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     int status = 500;
     cJSON *resp = bam_archives_slim_json(has_from ? date_from.c_str() : nullptr,
                                         has_to ? date_to.c_str() : nullptr, has_cb, cb_id, limit, offset,
-                                        &status);
+                                        &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 1 && segs[0] == "prints") {
@@ -3198,7 +3250,8 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     const int64_t owner = access.read_all ? 0 : (access.user_id > 0 ? access.user_id : -1);
     int status = 500;
     cJSON *resp = bam_archives_prints_json(date_from.c_str(), date_to.c_str(), has_printer, printer_id,
-                                           static_cast<int>(limit64), static_cast<int>(offset64), owner, &status);
+                                           static_cast<int>(limit64), static_cast<int>(offset64), owner,
+                                           &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "runs") {
@@ -3209,7 +3262,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     if (row == nullptr) return send_err;
     cJSON_Delete(row);
     int status = 500;
-    cJSON *resp = bam_archives_runs_json(id, &status);
+    cJSON *resp = bam_archives_runs_json(id, &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "project-page") {
@@ -3337,7 +3390,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     int status_code = 500;
     cJSON *resp = bam_archives_search_json(q.c_str(), has_printer, printer_id, has_project, project_id,
                                            has_status ? status.c_str() : nullptr, owner, limit, offset,
-                                           &status_code);
+                                           &access.caller, &status_code);
     return send_api_result(req, resp, status_code, false);
   }
   if (segs.size() == 1 && segs[0] == "no-3mf-warning") {
@@ -3345,7 +3398,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
     int status = 500;
-    cJSON *resp = bam_archives_no_3mf_warning_json(access.read_all ? 0 : access.user_id, &status);
+    cJSON *resp = bam_archives_no_3mf_warning_json(access.read_all ? 0 : access.user_id, &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "capabilities") {
@@ -3407,7 +3460,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     if (row == nullptr) return send_err;
     cJSON_Delete(row);
     int status = 500;
-    cJSON *resp = bam_archives_duplicates_json(id, access.read_all ? 0 : access.user_id, &status);
+    cJSON *resp = bam_archives_duplicates_json(id, access.read_all ? 0 : access.user_id, &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "similar") {
@@ -3423,7 +3476,8 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     if (row == nullptr) return send_err;
     cJSON_Delete(row);
     int status = 500;
-    cJSON *resp = bam_archives_similar_json(id, access.read_all ? 0 : access.user_id, limit, &status);
+    cJSON *resp = bam_archives_similar_json(id, access.read_all ? 0 : access.user_id, limit, &access.caller,
+                                            &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "delete-impact") {
@@ -3466,13 +3520,7 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
     int status = 500;
-    cJSON *resp = bam_archives_get_json(id, &status);
-    if (status == 404) {
-      cJSON_Delete(resp);
-      resp = nullptr;
-      const int64_t target = bam_archives_alias_target(id);
-      if (target > 0) resp = bam_archives_get_json(target, &status);
-    }
+    cJSON *resp = bam_archives_get_with_alias_scoped_json(id, &access.caller, &status);
     if (status != 200) return send_api_result(req, resp, status, false);
     if (!archive_owned(resp, access)) {
       cJSON_Delete(resp);
@@ -3543,9 +3591,7 @@ esp_err_t archives_patch_handler(httpd_req_t *req) {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
-    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
-    if (row == nullptr) return send_err;
-    cJSON_Delete(row);
+    if (!archive_get_visible_whole(req, id, access, &send_err)) return send_err;
     cJSON *doc = nullptr;
     if (!read_json_object(req, &doc, &send_err)) return send_err;
     int status = 500;
@@ -3562,8 +3608,12 @@ esp_err_t archives_patch_handler(httpd_req_t *req) {
   cJSON_Delete(row);
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
+  if (archive_payload_requires_whole(doc) && !bam_archives_whole_scope_allows(id, &access.caller)) {
+    cJSON_Delete(doc);
+    return send_error_json(req, 403, kArchiveWholeDetail);
+  }
   int status = 500;
-  cJSON *resp = bam_archives_update_json(id, doc, &status);
+  cJSON *resp = bam_archives_update_json(id, doc, &access.caller, &status);
   cJSON_Delete(doc);
   ws_archive_event_from_json(false, resp, status);
   return send_api_result(req, resp, status, false);
@@ -3573,11 +3623,12 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   if (segs.size() == 2 && segs[0] == "tags") {
     static const char *const perms[] = {"archives:update_all"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
     const std::string tag = url_decode_path(segs[1]);
     int status = 500;
-    cJSON *resp = bam_archives_tags_delete_json(tag.c_str(), &status);
+    cJSON *resp = bam_archives_tags_delete_json(tag.c_str(), &caller, &status);
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
@@ -3585,9 +3636,7 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
-    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
-    if (row == nullptr) return send_err;
-    cJSON_Delete(row);
+    if (!archive_get_visible_whole(req, id, access, &send_err)) return send_err;
     int status = 500;
     cJSON *resp = bam_archives_delete_timelapse_json(id, &status);
     if (status == 200) ws_archive_updated_by_id(id);
@@ -3602,16 +3651,14 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     cJSON_Delete(row);
     const std::string photo_name = url_decode_path(segs[2]);
     int status = 500;
-    cJSON *resp = bam_archives_delete_photo_json(id, photo_name, &status);
+    cJSON *resp = bam_archives_delete_photo_json(id, photo_name, &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "f3d") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
-    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
-    if (row == nullptr) return send_err;
-    cJSON_Delete(row);
+    if (!archive_get_visible_whole(req, id, access, &send_err)) return send_err;
     int status = 500;
     cJSON *resp = bam_archives_delete_f3d_json(id, &status);
     if (status == 200) ws_archive_updated_by_id(id);
@@ -3621,9 +3668,7 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:delete_all", "archives:delete_own", &access, &send_err)) return send_err;
-    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
-    if (row == nullptr) return send_err;
-    cJSON_Delete(row);
+    if (!archive_get_visible_whole(req, id, access, &send_err)) return send_err;
     int status = 500;
     cJSON *resp = bam_archives_delete_source_json(id, &status);
     if (status == 200) ws_archive_updated_by_id(id);
@@ -3638,14 +3683,18 @@ esp_err_t archives_delete_handler(httpd_req_t *req) {
   if (query_value(req, "purge_stats", v) && !parse_bool_query_value(v, &purge)) {
     return send_error_json(req, 422, "Invalid request");
   }
-  if (!access.read_all) {
-    int st = 500;
-    cJSON *row = bam_archives_get_json(id, &st);
-    if (st != 200) return send_api_result(req, row, st, false);
-    const bool owned = archive_owned(row, access);
-    cJSON_Delete(row);
-    if (!owned) return send_error_json(req, 403, "You can only delete your own archives");
+  int vis_status = 500;
+  cJSON *vis_row = bam_archives_get_scoped_json(id, &access.caller, &vis_status);
+  if (vis_status != 200) return send_api_result(req, vis_row, vis_status, false);
+  if (!bam_archives_whole_scope_allows(id, &access.caller)) {
+    cJSON_Delete(vis_row);
+    return send_error_json(req, 403, kArchiveWholeDetail);
   }
+  if (!access.read_all && !archive_owned(vis_row, access)) {
+    cJSON_Delete(vis_row);
+    return send_error_json(req, 403, "You can only delete your own archives");
+  }
+  cJSON_Delete(vis_row);
   int ws_st = 500;
   cJSON *ws_row = bam_archives_get_json(id, &ws_st);
   int status = 500;
@@ -3666,9 +3715,7 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
-    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
-    if (row == nullptr) return send_err;
-    cJSON_Delete(row);
+    if (!archive_get_visible_whole(req, id, access, &send_err)) return send_err;
     // P4 archives always carry their uploaded file (file_path NOT NULL; no
     // no-3MF fallback archive path exists), so attachment is always a conflict.
     return send_error_json(req, 409, "This archive already has its print file");
@@ -3677,20 +3724,22 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
   if (segs.size() == 1 && segs[0] == "upload-bulk") return archives_upload_bulk_handler(req);
   if (segs.size() == 1 && segs[0] == "recalculate-costs") {
     static const char *const perms[] = {"archives:update_all"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
     int status = 500;
-    cJSON *resp = bam_archives_recalculate_costs_json(&status);
+    cJSON *resp = bam_archives_recalculate_costs_json(&caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 1 && segs[0] == "merge") {
     static const char *const perms[] = {"archives:update_all", "archives:delete_all"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 2, true, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 2, true, false, &caller, &send_err)) return send_err;
     cJSON *doc = nullptr;
     if (!read_json_object(req, &doc, &send_err)) return send_err;
     int status = 500;
-    cJSON *resp = bam_archives_merge_json(doc, &status);
+    cJSON *resp = bam_archives_merge_json(doc, &caller, &status);
     cJSON_Delete(doc);
     if (status == 200 && resp != nullptr) {
       const cJSON *merged = cJSON_GetObjectItemCaseSensitive(resp, "merged");
@@ -3704,10 +3753,11 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
   }
   if (segs.size() == 1 && segs[0] == "backfill-hashes") {
     static const char *const perms[] = {"archives:update_all"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
     int status = 500;
-    cJSON *resp = bam_archives_backfill_hashes_json(&status);
+    cJSON *resp = bam_archives_backfill_hashes_json(&caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && segs[0] == "search" && segs[1] == "rebuild-index") {
@@ -3750,7 +3800,7 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     cJSON_Delete(row);
     std::string stored_name;
     int av_st = 404;
-    if (!bam_archives_timelapse_available(id, &stored_name, nullptr, &av_st)) {
+    if (!bam_archives_timelapse_available(id, &stored_name, nullptr, &access.caller, &av_st)) {
       if (av_st == 503) return send_error_json(req, 503, "Archive storage not ready");
       if (av_st == 410) return send_error_json(req, 404, "Timelapse file not found");
       return send_error_json(req, 404, "Timelapse not found");
@@ -3767,13 +3817,16 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
   }
   if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "timelapse" && segs[2] == "upload") {
     static const char *const perms[] = {"archives:update_all"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
-    OwnershipAccess all_access = {};
-    all_access.read_all = true;
-    cJSON *row = archive_get_visible(req, id, all_access, nullptr, &send_err);
-    if (row == nullptr) return send_err;
-    cJSON_Delete(row);
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+    int vis_status = 500;
+    cJSON *vis_row = bam_archives_get_scoped_json(id, &caller, &vis_status);
+    if (vis_status != 200) return send_api_result(req, vis_row, vis_status, false);
+    cJSON_Delete(vis_row);
+    if (!bam_archives_whole_scope_allows(id, &caller)) {
+      return send_error_json(req, 403, kArchiveWholeDetail);
+    }
     constexpr size_t kMaxTimelapseBytes = 64 * 1024 * 1024;
     if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
     if (static_cast<size_t>(req->content_len) > kMaxTimelapseBytes) {
@@ -3814,16 +3867,14 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     }
     int status = 500;
     cJSON *resp = bam_archives_upload_photo_json(id, reinterpret_cast<const uint8_t *>(part.data), part.size,
-                                                 part.filename.c_str(), &status);
+                                                 part.filename.c_str(), &access.caller, &status);
     return send_api_result(req, resp, status, false);
   }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "f3d") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
-    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
-    if (row == nullptr) return send_err;
-    cJSON_Delete(row);
+    if (!archive_get_visible_whole(req, id, access, &send_err)) return send_err;
     if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
     if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
       return send_error_json(req, 413, "File too large");
@@ -3865,8 +3916,9 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
   }
   if (segs.size() == 1 && segs[0] == "upload-source") {
     static const char *const perms[] = {"archives:update_all"};
+    bam_auth_caller_t caller = {};
     esp_err_t send_err = ESP_OK;
-    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
     if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
     if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
       return send_error_json(req, 413, "File too large");
@@ -3882,7 +3934,7 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     if (query_value(req, "print_name", pn_raw)) pn = url_decode_path(pn_raw);
     int status = 500;
     cJSON *resp = bam_archives_upload_source_by_name_json(reinterpret_cast<const uint8_t *>(part.data), part.size,
-                                                          part.filename.c_str(), pn.c_str(), &status);
+                                                          part.filename.c_str(), pn.c_str(), &caller, &status);
     if (status == 200 && resp != nullptr) {
       const cJSON *aid = cJSON_GetObjectItemCaseSensitive(resp, "archive_id");
       if (cJSON_IsNumber(aid)) ws_archive_updated_by_id(static_cast<int64_t>(aid->valuedouble));
@@ -3893,9 +3945,7 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "archives:update_all", "archives:update_own", &access, &send_err)) return send_err;
-    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
-    if (row == nullptr) return send_err;
-    cJSON_Delete(row);
+    if (!archive_get_visible_whole(req, id, access, &send_err)) return send_err;
     if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
     if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
       return send_error_json(req, 413, "File too large");
@@ -3938,7 +3988,7 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
   if (row == nullptr) return send_err;
   cJSON_Delete(row);
   int status = 500;
-  cJSON *resp = bam_archives_favorite_json(id, &status);
+  cJSON *resp = bam_archives_favorite_json(id, &access.caller, &status);
   ws_archive_event_from_json(false, resp, status);
   return send_api_result(req, resp, status, false);
 }
@@ -5413,8 +5463,9 @@ esp_err_t archives_tags_rename_handler(httpd_req_t *req) {
   if (segs.size() != 1 || segs[0].empty()) return send_error_json(req, 404, "Not Found");
   const std::string old_tag = url_decode_path(segs[0]);
   static const char *const perms[] = {"archives:update_all"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   const cJSON *nj = cJSON_GetObjectItemCaseSensitive(doc, "new_name");
@@ -5426,7 +5477,7 @@ esp_err_t archives_tags_rename_handler(httpd_req_t *req) {
   cJSON_Delete(doc);
   if (new_name.empty()) return send_error_json(req, 400, "new_name is required");
   int status = 500;
-  cJSON *resp = bam_archives_tags_rename_json(old_tag.c_str(), new_name.c_str(), &status);
+  cJSON *resp = bam_archives_tags_rename_json(old_tag.c_str(), new_name.c_str(), &caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -5550,8 +5601,14 @@ esp_err_t library_files_add_to_queue_handler(httpd_req_t *req) {
 void projects_actor_fill(httpd_req_t *req, const bam_auth_caller_t &caller, bam_projects_actor_t *actor) {
   *actor = {};
   actor->auth_enabled = caller.auth_enabled;
+  actor->via_api_key = caller.via_api_key;
+  actor->via_jwt = caller.via_jwt;
   actor->has_user = caller.has_user;
+  actor->is_admin = caller.is_admin;
+  actor->has_api_key = caller.has_api_key;
   actor->user_id = caller.has_user ? caller.user_id : 0;
+  actor->api_key_id = caller.api_key_id;
+  std::snprintf(actor->username, sizeof(actor->username), "%.99s", caller.username);
   const std::string authorization = get_header(req, "Authorization");
   const std::string api_key = get_header(req, "X-API-Key");
   actor->library_read_all = request_caller_can(authorization, api_key, "library:read_all");

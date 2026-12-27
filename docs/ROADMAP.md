@@ -232,6 +232,21 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       add-to-queue `printer_id` scope `404 Printer not found` and restricted-API-key model rule
       `400 A caller limited to certain printers...`; simulator +
       `tests/test_simulator_printer_scope_library.py`.
+- [x] **Phase 2c: printer scope for projects** (upstream #1727, `docs/PROJECTS.md`):
+      scoped archive previews (strict archive printer scope; stats stay unscoped), project
+      archive lists (by-run visibility + scoped archive views), queue lists and file-progress
+      queue counts (non-strict queue printer scope), timeline runs/legacy archives/queue
+      items, BOM archive links (hidden/null + `400 Archive not found`) and batch
+      add/remove-archives/add-queue editable-row scope for JWT users and API keys; simulator
+      + `tests/test_simulator_printer_scope_projects.py`.
+- [x] **Phase 2c: printer scope for archives** (upstream #1727, `docs/ARCHIVES.md`):
+      by-run archive visibility on lists/search/tags/no-3MF-warning/export/backfill and
+      detail/media 404s, scoped archive views (latest in-scope run, hidden finish
+      photos/timelapse, run energy/wear), media hiding for photos/timelapse/runs, whole-archive
+      `403` on non-file PATCH fields/delete/project-page/source/timelapse/F3D/print-file, new
+      PATCH printer scope, run-printer scoping on stats/analysis/slim/prints and stats export,
+      whole-archive scope for merge/recalculate-costs/upload-source, upload/upload-bulk printer
+      scope; simulator + `tests/test_simulator_printer_scope_archives.py`.
 - [x] **Phase 2c: filament scope policies** (upstream #3522, `docs/AUTH.md` +
       `docs/QUEUE.md`): group rule cleaning (material uppercase, case-insensitive dedupe),
       `UserResponse.filament_policies` for JWT `/auth/me`, `/users` list/get/create/update and
@@ -594,7 +609,7 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
-      fingerprints, AMS labels); remaining printer-scope filtering on archives and projects.
+      fingerprints, AMS labels).
 - [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library
       files/folders core (schema v13, `docs/ARCHIVES.md`, `docs/QUEUE.md`, `docs/LIBRARY.md`);
       remaining: slicer → server upload flow, library sweeper,

@@ -285,12 +285,12 @@ Styled printer-location groups (#2962): the location name itself stays the free-
 
 - Printer communication: MQTT status/telemetry, FTPS file/print jobs, `/printers/{id}/status`,
   connect/disconnect, discovery, diagnostics, camera, WLED, plate detection, maintenance.
-- **Printer-scope filtering follows in later slices** for archives and projects; the core
-  (groups/API-key
-  validation + persistence, `/printers`, `/printer-locations`, secret visibility, delete
-  cleanup), print log, maintenance, inventory AMS assignments, the print queue (see
-  `docs/QUEUE.md`), WebSocket event delivery (see `docs/REALTIME.md`), and library folder
-  archive links + add-to-queue (see `docs/LIBRARY.md`) are enforced.
+- **Printer-scope filtering is enforced across the ported route families**: the core
+  (groups/API-key validation + persistence, `/printers`, `/printer-locations`, secret
+  visibility, delete cleanup), print log, maintenance, inventory AMS assignments, the print
+  queue (see `docs/QUEUE.md`), WebSocket event delivery (see `docs/REALTIME.md`), library
+  folder archive links + add-to-queue (see `docs/LIBRARY.md`), archives (see
+  `docs/ARCHIVES.md`) and projects (see `docs/PROJECTS.md`).
   Filament rules scopes are enforced in `/auth/me` + user responses and `POST /queue`
   (`docs/AUTH.md`).
 - Inventory color catalog/suppliers/SKU settings, filament presets, K-profiles, usage history,

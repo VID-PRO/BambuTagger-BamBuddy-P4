@@ -98,7 +98,7 @@ and `tests/test_simulator_archive_alias_print_file.py`.
 | `GET` | `/api/v1/archives/{id}/plate-thumbnail/{plate_index}` | media token (`?token=`) or header ownership | Same media-token/ownership gate as `/thumbnail` (`401 Valid media token required...` for bad/absent-invalid token, `403 Missing permission: archives:read_own or archives:read_all`, `404 Archive not found` for invisible rows). `plate_index` is any signed integer (0/negative -> `404 Thumbnail for plate <n> not found`, non-integer path -> `404 Not Found`). Reads `Metadata/plate_<n>.png` verbatim as `image/png`; missing entry, invalid ZIP or non-PNG member -> `404 Thumbnail for plate <n> not found`; missing file on disk -> `404 Archive file not found` |
 | `GET` | `/api/v1/archives/{id}/filament-requirements` | `archives:read_all` / `archives:read_own` | Visible active archive (`404 Archive not found`), stored file on disk (`404 Archive file not found`; missing SD -> `503 Archive storage not ready`). Query: `plate_id` optional signed int (invalid -> `422 Invalid request`), `full_slots` bool (`true/1/yes/on` / `false/0/no/off`, invalid -> `422 Invalid request`), `request_id` ignored. Returns `{archive_id, filename, plate_id, filaments, mixed_filaments, variable_layer_height}`. `mixed_filaments`: `extract_mixed_filaments_from_3mf` — `<mixed_filament id type color components>` entries from `Metadata/slice_info.config` plates matching `plate_id` (or every plate without a filter, first occurrence per slot wins across plates, sorted by `slot_id`), `{slot_id, type, color, components: [int 1-based physical slots], ratios: [float] (project_settings `filament_mixed_sublayer_ratios` for that slot when length matches components, else []), gradient: {start, end} (from `filament_mixed_gradient == "1"` + two-value `filament_mixed_gradient_range`) or null}`. `variable_layer_height`: `Metadata/layer_heights_profile.txt` exists and has non-whitespace bytes. `filaments`: with `plate_id`, the first `<plate>` whose first `index` metadata parses to it, its direct `<filament>` children; without, every `<filament>` descendant in document order (duplicates across plates kept). A filament is included when `id` is non-empty and (`used_g > 0` or `directly_used`/`used_for_object`/`used_for_support` == `true`, case/whitespace-insensitive): `{slot_id, type, color, used_grams (rounded 1 decimal), used_meters (0 when empty/absent), tray_info_idx, used_in_plate: true}`, sorted by `slot_id`. `full_slots=true` widens a non-empty list to one row per physical project slot from `Metadata/project_settings.config` (`filament_type` / `filament_colour`, mixed slots skipped): used rows kept whole with `used_in_plate: true`, missing project slots added as `{slot_id, type, color, used_grams: 0, used_meters: 0, used_in_plate: false}` (no `tray_info_idx`), used slots beyond the project list appended with `used_in_plate: true`. When no slice_info filaments remain, falls back to project physical slots (same rows with `used_in_plate: true`) and project mixes (`filament_is_mixed` + `filament_mixed_components`, all mixes because plate geometry/sidecar preview is not evaluated on the P4). Malformed `slice_info.config` / invalid UTF-8, non-numeric used filament id or non-numeric non-empty `used_m` abort slice parsing: rows collected so far are returned unsorted (no project fallback, no `full_slots`), while `mixed_filaments` and `variable_layer_height` keep their independently computed values. Unreadable ZIP / missing metadata -> empty defaults |
 
-Ownership gate details: `*_all` is tried first (admin, auth off, API keys whose scope flag maps
+Ownership gate details (printer scope #1727 is enforced across these routes; see below): `*_all` is tried first (admin, auth off, API keys whose scope flag maps
 the permission), then `*_own` with the per-row `created_by_id == caller.user_id` check. Only a
 permission failure (403) falls through to the own check; 401/503 responses are forwarded.
 Without either permission: `403 Missing permission: <own> or <all>`. API-key scope map:
@@ -114,6 +114,33 @@ get `403 API key does not have 'can_manage_archives' permission`. The purge rout
 used for administrative operations`, JWT users without the permission
 `403 Missing required permissions: archives:purge` (Administrators pass via the permission
 grant).
+
+## Printer scope (#1727)
+
+- Visibility for detail/media routes: an archive is visible when `print_archives.printer_id` is NULL or
+  in the caller's scope, or any `print_log_entries` run of the archive has a non-null printer in scope;
+  otherwise `404 Archive not found`. List/search/tags/no-3MF-warning/export use the same by-run
+  predicate; last-per-printer/compare and duplicate/similar candidates use archive printers only.
+- Scoped archive responses (list, search, last-per-printer, get, PATCH/favorite): when the archive
+  printed on printers outside the caller's scope, fields come from the caller's latest in-scope run
+  (`run_id`, `printer_id`, outcome/times/plate, verdict fields), `energy_kwh`/`energy_cost`/`wear_cost`
+  come from the shown run, timing-accuracy fields are cleared, finish photos of out-of-scope runs and
+  the archive's out-of-scope timelapse are hidden (one is subtracted from `timelapse_count`).
+- Media serving hides photos in `hidden_photos` (`404 Photo not found`) and out-of-scope timelapse
+  (`404 Timelapse not found`); `runs` filters runs by run printer scope (NULL allowed), and
+  `runs/{run_id}/timelapse` answers `404 Run not found` for an out-of-scope run.
+- Whole-archive changes require every printer the archive printed on to be in scope: non-file PATCH
+  fields (anything outside `tags`, `notes`, `is_favorite`, `project_id`), DELETE, project-page PATCH,
+  source/timelapse/F3D upload and delete, and print-file answer `403 This archive was also printed on
+  printers outside your access, so only someone who can see all of them can change or remove it`.
+  A new PATCH `printer_id` must be in scope (`404 Printer not found`); photo upload/delete stay
+  visibility/media scoped and return only visible photos.
+- Stats/slim/prints/failure-analysis/stats-export filter runs with non-strict run printer scope;
+  `prints` also requires by-run archive visibility (out-of-scope `printer_id` filter -> empty).
+  Merge groups/count/preview/merge, recalculate-costs and `upload-source` by name only consider
+  archives whose every printer is in scope; backfill-hashes uses by-run scope; upload/upload-bulk
+  reject out-of-scope `printer_id` with `404 Printer not found`. Purge routes and rebuild-index stay
+  admin/global.
 
 ## 3MF ingestion (`bam_threemf.cpp` in memory, stdlib `zipfile` in the simulator)
 
@@ -195,8 +222,8 @@ when absent from the 3MF; `created_at` is ISO with `T`.
 energy/plug snapshot accounting (depends on the print-log
 table), `/{id}/timelapse/info|thumbnails|scan|select|process|job`,
 `/{id}/printer-media`, `/{id}/media*`,
-background auto-purge sweeper (settings persist only), per-printer scope
-filtering, full `extra_data` parsing/`object_count`/MakerWorld-id duplicate detection, print-log row cleanup
+background auto-purge sweeper (settings persist only), full `extra_data` parsing/`object_count`/
+MakerWorld-id duplicate detection, print-log row cleanup
 for `purge_stats=true` (no print-log table yet). Archive writes emit `archive_created`
 (upload) and `archive_updated` (PATCH/favorite/delete/source/F3D/upload-source) realtime
 events (see `docs/REALTIME.md`).

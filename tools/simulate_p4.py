@@ -6395,6 +6395,225 @@ def _archive_photos_list(raw: object) -> list[str] | None:
     return [str(v) for v in value]
 
 
+def _archive_scope_sql(scope: set[int] | None, args: list[object], *, by_runs: bool = False,
+                       table: str = "") -> str | None:
+    """WHERE predicate for archive scope. ``by_runs`` includes archives with an
+    in-scope print log run; ``table`` is a table prefix like ``a.``."""
+    if not by_runs:
+        return _printer_scope_where(scope, f"{table}printer_id", args)
+    if scope is None:
+        return None
+    if not scope:
+        return f"{table}printer_id IS NULL"
+    values = sorted(scope)
+    marks = ",".join("?" * len(values))
+    args.extend(values)
+    args.extend(values)
+    archive_id = f"{table}id" if table else "print_archives.id"
+    return (f"({table}printer_id IS NULL OR {table}printer_id IN ({marks}) OR EXISTS ("
+            f"SELECT 1 FROM print_log_entries pl WHERE pl.archive_id = {archive_id} AND "
+            f"pl.printer_id IS NOT NULL AND pl.printer_id IN ({marks})))")
+
+
+def _archive_runs_for(con: sqlite3.Connection, archive_ids: list[int]) -> dict[int, list[sqlite3.Row]]:
+    ids = sorted({int(i) for i in archive_ids})
+    if not ids:
+        return {}
+    marks = ",".join("?" for _ in ids)
+    rows = con.execute(
+        "SELECT id, archive_id, printer_id, print_name, plate_id, status, started_at, completed_at, "
+        "duration_seconds, energy_kwh, energy_cost, wear_cost, failure_reason, user_verdict, "
+        "user_verdict_source, user_verdict_at, confirm_requested, photos, timelapse_path, "
+        "timelapse_baseline, created_at FROM print_log_entries WHERE archive_id IN (" + marks + ") "
+        "ORDER BY id", ids).fetchall()
+    out: dict[int, list[sqlite3.Row]] = {}
+    for r in rows:
+        out.setdefault(int(r["archive_id"]), []).append(r)
+    return out
+
+
+def _archive_view_of(archive: sqlite3.Row, runs: list[sqlite3.Row],
+                     scope: set[int] | None) -> dict | None:
+    """What a printer-scoped caller sees of one archive beyond what it holds
+    (mirrors upstream archive_scope.view_of)."""
+    if scope is None:
+        return None
+    inside = [r for r in runs if _printer_scope_allows(scope, r["printer_id"])]
+    outside = [r for r in runs if not _printer_scope_allows(scope, r["printer_id"])]
+    archive_inside = _printer_scope_allows(scope, archive["printer_id"])
+    if archive_inside and not outside:
+        return None
+    shown = {p for r in inside for p in (_archive_photos_list(r["photos"]) or [])}
+    hidden = {p for r in outside for p in (_archive_photos_list(r["photos"]) or []) if p not in shown}
+    if not archive_inside:
+        on_runs = {p for r in runs for p in (_archive_photos_list(r["photos"]) or [])}
+        hidden |= {p for p in (_archive_photos_list(archive["photos"]) or [])
+                   if p not in on_runs and p.startswith("finish_")}
+    hidden_timelapse = None
+    if archive["timelapse_path"]:
+        holders = [r for r in runs if r["timelapse_path"] == archive["timelapse_path"]]
+        if holders:
+            if not any(_printer_scope_allows(scope, r["printer_id"]) for r in holders):
+                hidden_timelapse = archive["timelapse_path"]
+        elif not archive_inside:
+            hidden_timelapse = archive["timelapse_path"]
+
+    def latest(of: list[sqlite3.Row]) -> sqlite3.Row:
+        return max(of, key=lambda r: (r["started_at"] is not None,
+                                     r["started_at"] or r["created_at"] or "", int(r["id"])))
+
+    run = shown_run = None
+    newest = latest(runs) if runs else None
+    if not archive_inside or (newest is not None and not _printer_scope_allows(scope, newest["printer_id"])):
+        theirs = [r for r in runs
+                  if r["printer_id"] is not None and _printer_scope_allows(scope, r["printer_id"])]
+        if theirs:
+            run = shown_run = latest(theirs)
+    elif newest is not None:
+        shown_run = newest
+    return {"run": run, "shown": shown_run, "hidden_photos": hidden,
+            "hidden_timelapse": hidden_timelapse}
+
+
+def _archive_scoped_json(data: dict, view: dict | None) -> dict:
+    """Archive response as a caller limited to some printers sees it (mirrors
+    upstream archives._scoped)."""
+    if view is None:
+        return data
+    run = view["run"]
+    if run is not None:
+        data.update({
+            "run_id": int(run["id"]),
+            "printer_id": int(run["printer_id"]) if run["printer_id"] is not None else data["printer_id"],
+            "status": run["status"],
+            "started_at": _iso(run["started_at"]),
+            "completed_at": _iso(run["completed_at"]),
+            "plate_id": int(run["plate_id"]) if run["plate_id"] is not None else data["plate_id"],
+            "failure_reason": run["failure_reason"],
+            "user_verdict": run["user_verdict"],
+            "user_verdict_source": run["user_verdict_source"],
+            "user_verdict_at": _iso(run["user_verdict_at"]) if run["user_verdict_at"] is not None else None,
+            "confirm_requested": (bool(run["confirm_requested"])
+                                  if run["confirm_requested"] is not None else data["confirm_requested"]),
+        })
+        owns_media = (run["photos"] is not None or run["timelapse_path"] is not None
+                      or run["timelapse_baseline"] is not None)
+        if owns_media:
+            data["timelapse_path"] = run["timelapse_path"]
+        if run["photos"] is not None:
+            photos = _archive_photos_list(run["photos"])
+            data["photos"] = photos or None
+        data["actual_time_seconds"] = None
+        data["time_estimate_seconds"] = None
+        data["time_accuracy"] = None
+    data["actual_time_seconds"] = None
+    data["time_estimate_seconds"] = None
+    data["time_accuracy"] = None
+    shown_run = view["shown"]
+    for name in ("energy_kwh", "energy_cost", "wear_cost"):
+        value = shown_run[name] if shown_run is not None else None
+        data[name] = float(value) if value is not None else None
+    hidden_timelapse = view["hidden_timelapse"]
+    if hidden_timelapse is not None:
+        if data["timelapse_path"] == hidden_timelapse:
+            data["timelapse_path"] = None
+        data["timelapse_count"] = max(0, int(data["timelapse_count"]) - 1)
+    if data["photos"]:
+        hidden = view["hidden_photos"]
+        data["photos"] = [p for p in data["photos"] if p not in hidden] or None
+    return data
+
+
+def _archive_scoped_rows(con: sqlite3.Connection, rows: list[sqlite3.Row],
+                         scope: set[int] | None) -> list[dict]:
+    if scope is None:
+        return [_archive_to_json(r) for r in rows]
+    runs = _archive_runs_for(con, [int(r["id"]) for r in rows])
+    out: list[dict] = []
+    for r in rows:
+        data = _archive_to_json(r)
+        view = _archive_view_of(r, runs.get(int(r["id"]), []), scope)
+        out.append(_archive_scoped_json(data, view) if view is not None else data)
+    return out
+
+
+_ARCHIVE_WHOLE_DETAIL = ("This archive was also printed on printers outside your access, so only someone "
+                         "who can see all of them can change or remove it")
+_ARCHIVE_FILE_FIELDS = frozenset({"tags", "notes", "is_favorite", "project_id"})
+_ARCHIVE_UPDATE_FIELDS = frozenset({
+    "print_name", "tags", "notes", "failure_reason", "external_url", "status", "user_verdict",
+    "user_verdict_source", "cost", "filament_used_grams", "quantity", "printer_id", "project_id",
+    "is_favorite",
+})
+
+
+def _archive_whole_scope_sql(scope: set[int] | None, args: list[object], *, table: str = "") -> str | None:
+    """WHERE predicate for archives every print of which is in scope."""
+    if scope is None:
+        return None
+    allowed = _printer_scope_where(scope, f"{table}printer_id", args)
+    archive_id = f"{table}id" if table else "print_archives.id"
+    if not scope:
+        forbidden = (f"SELECT 1 FROM print_log_entries pl WHERE pl.archive_id = {archive_id} AND "
+                     "pl.printer_id IS NOT NULL")
+    else:
+        values = sorted(scope)
+        marks = ",".join("?" * len(values))
+        args.extend(values)
+        forbidden = (f"SELECT 1 FROM print_log_entries pl WHERE pl.archive_id = {archive_id} AND "
+                     f"pl.printer_id IS NOT NULL AND pl.printer_id NOT IN ({marks})")
+    return f"({allowed} AND NOT EXISTS ({forbidden}))"
+
+
+def _archive_whole_in_scope(con: sqlite3.Connection, archive_id: int, archive_printer_id: object,
+                            scope: set[int] | None) -> bool:
+    if scope is None:
+        return True
+    if not _printer_scope_allows(scope, archive_printer_id):
+        return False
+    rows = con.execute("SELECT printer_id FROM print_log_entries WHERE archive_id = ?",
+                       (archive_id,)).fetchall()
+    return all(_printer_scope_allows(scope, r["printer_id"]) for r in rows)
+
+
+def _archive_media_hidden(con: sqlite3.Connection, archive: sqlite3.Row, scope: set[int] | None,
+                          photo: str | None = None) -> bool:
+    """Whether the archive's video (or photo) belongs to an out-of-scope print."""
+    if scope is None:
+        return False
+    runs = _archive_runs_for(con, [int(archive["id"])]).get(int(archive["id"]), [])
+    view = _archive_view_of(archive, runs, scope)
+    if view is None:
+        return False
+    if photo is not None:
+        return photo in view["hidden_photos"]
+    hidden = view["hidden_timelapse"]
+    return hidden is not None and hidden == archive["timelapse_path"]
+
+
+def _archive_visible_photos(con: sqlite3.Connection, archive: sqlite3.Row,
+                            scope: set[int] | None) -> list[str] | None:
+    photos = _archive_photos_list(archive["photos"])
+    if scope is None or not photos:
+        return photos
+    runs = _archive_runs_for(con, [int(archive["id"])]).get(int(archive["id"]), [])
+    view = _archive_view_of(archive, runs, scope)
+    if view is None:
+        return photos
+    hidden = view["hidden_photos"]
+    return [p for p in photos if p not in hidden] or None
+
+
+def _archive_scoped_response(con: sqlite3.Connection, row: sqlite3.Row,
+                             scope: set[int] | None) -> dict:
+    data = _archive_to_json(row)
+    if scope is None:
+        return data
+    runs = _archive_runs_for(con, [int(row["id"])]).get(int(row["id"]), [])
+    view = _archive_view_of(row, runs, scope)
+    return _archive_scoped_json(data, view) if view is not None else data
+
+
 def _archive_to_json(row: sqlite3.Row) -> dict:
     def nstr(key: str) -> str | None:
         value = row[key]
@@ -6462,7 +6681,7 @@ def _archive_row(con: sqlite3.Connection, archive_id: int) -> sqlite3.Row | None
 
 
 def archives_list(has_printer: bool, printer_id: int | None, owner_user_id: int | None,
-                  limit: int, offset: int) -> tuple[int, object]:
+                  limit: int, offset: int, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if limit < 1 or limit > 500 or offset < 0:
@@ -6475,17 +6694,20 @@ def archives_list(has_printer: bool, printer_id: int | None, owner_user_id: int 
     if owner_user_id:
         sql += " AND created_by_id = ?"
         args.append(owner_user_id)
+    clause = _archive_scope_sql(scope, args, by_runs=True)
+    if clause:
+        sql += " AND " + clause
     sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
     args.extend([limit, offset])
     con = db_connect()
     try:
         rows = con.execute(sql, args).fetchall()
-        return 200, [_archive_to_json(r) for r in rows]
+        return 200, _archive_scoped_rows(con, rows, scope)
     finally:
         con.close()
 
 
-def archives_get(archive_id: int) -> tuple[int, object]:
+def archives_get(archive_id: int, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -6493,22 +6715,28 @@ def archives_get(archive_id: int) -> tuple[int, object]:
         row = _archive_row(con, archive_id)
         if row is None:
             return 404, {"detail": "Archive not found"}
-        return 200, _archive_to_json(row)
+        if scope is not None and not _archive_allows_scope(con, archive_id, row["printer_id"], scope):
+            return 404, {"detail": "Archive not found"}
+        return 200, _archive_scoped_response(con, row, scope)
     finally:
         con.close()
 
 
-def archives_get_with_alias(archive_id: int) -> tuple[int, object]:
+def archives_get_with_alias(archive_id: int, scope: set[int] | None = None) -> tuple[int, object]:
     """GET /archives/{id}: a missing or soft-deleted (merged) id resolves once
     through archive_aliases to the archive it went into (upstream resolve_alias).
     Other endpoints keep using the direct id lookup."""
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
-    status, body = archives_get(archive_id)
+    status, body = archives_get(archive_id, scope)
     if status != 404:
         return status, body
     con = db_connect()
     try:
+        active = con.execute("SELECT 1 FROM print_archives WHERE id = ? AND deleted_at IS NULL",
+                             (archive_id,)).fetchone()
+        if active is not None:
+            return 404, {"detail": "Archive not found"}
         row = con.execute("SELECT archive_id FROM archive_aliases WHERE merged_archive_id = ?",
                           (archive_id,)).fetchone()
         target = int(row["archive_id"]) if row is not None else None
@@ -6516,7 +6744,7 @@ def archives_get_with_alias(archive_id: int) -> tuple[int, object]:
         con.close()
     if target is None:
         return 404, {"detail": "Archive not found"}
-    return archives_get(target)
+    return archives_get(target, scope)
 
 
 _EXPORT_LABELS = {
@@ -6609,7 +6837,7 @@ def _export_row_values(row: sqlite3.Row) -> dict:
 def archives_export(format_: str | None, fields_csv: str | None, has_printer: bool, printer_id: int | None,
                     has_project: bool, project_id: int | None, status_filter: str | None,
                     date_from: str | None, date_to: str | None, search: str | None,
-                    owner_user_id: int | None) -> tuple[int, object]:
+                    owner_user_id: int | None, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     fmt = "csv" if format_ is None else format_
@@ -6649,6 +6877,9 @@ def archives_export(format_: str | None, fields_csv: str | None, has_printer: bo
     if owner_user_id is not None and owner_user_id != 0:
         sql += " AND a.created_by_id = ?"
         args.append(owner_user_id)
+    scope_clause = _archive_scope_sql(scope, args, by_runs=True, table="a.")
+    if scope_clause:
+        sql += " AND " + scope_clause
     if has_project and project_id:
         sql += " AND a.project_id = ?"
         args.append(project_id)
@@ -6728,7 +6959,8 @@ def _compare_format_values(field: str, values: list[object]) -> list[object]:
     return out
 
 
-def archives_compare(ids: list[int], owner_user_id: int | None) -> tuple[int, object]:
+def archives_compare(ids: list[int], owner_user_id: int | None,
+                     scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -6746,6 +6978,11 @@ def archives_compare(ids: list[int], owner_user_id: int | None) -> tuple[int, ob
         for archive_id in ids:
             row = by_id.get(archive_id)
             if row is None or row["deleted_at"] is not None or row["created_by_id"] != owner_user_id:
+                return 404, {"detail": "Archive not found"}
+    if scope is not None:
+        for archive_id in ids:
+            row = by_id.get(archive_id)
+            if row is None or not _printer_scope_allows(scope, row["printer_id"]):
                 return 404, {"detail": "Archive not found"}
     if len(by_id) != len(ids):
         missing = set(ids) - set(by_id)
@@ -6808,10 +7045,13 @@ def archives_compare(ids: list[int], owner_user_id: int | None) -> tuple[int, ob
                  "success_correlation": correlation}
 
 
-def archives_last_per_printer(owner_user_id: int | None) -> tuple[int, object]:
+def archives_last_per_printer(owner_user_id: int | None,
+                              scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if owner_user_id is not None and owner_user_id < 0:
+        return 200, []
+    if scope is not None and not scope:
         return 200, []
     sql = (f"SELECT {_ARCHIVE_COLUMNS} FROM print_archives a "
            "WHERE a.deleted_at IS NULL AND a.printer_id IS NOT NULL")
@@ -6819,25 +7059,34 @@ def archives_last_per_printer(owner_user_id: int | None) -> tuple[int, object]:
     if owner_user_id is not None:
         sql += " AND a.created_by_id = ?"
         args.append(owner_user_id)
+    if scope is not None:
+        marks = ",".join("?" * len(scope))
+        sql += f" AND a.printer_id IN ({marks})"
+        args.extend(sorted(scope))
     sql += (" AND a.id = (SELECT b.id FROM print_archives b WHERE b.deleted_at IS NULL "
             "AND b.printer_id = a.printer_id")
     if owner_user_id is not None:
         sql += " AND b.created_by_id = ?"
         args.append(owner_user_id)
+    if scope is not None:
+        sql += f" AND b.printer_id IN ({','.join('?' * len(scope))})"
+        args.extend(sorted(scope))
     sql += " ORDER BY COALESCE(b.started_at, b.created_at) DESC, b.id DESC LIMIT 1) ORDER BY a.printer_id ASC"
     con = db_connect()
     try:
         rows = con.execute(sql, args).fetchall()
-        return 200, [_archive_to_json(r) for r in rows]
+        return 200, _archive_scoped_rows(con, rows, scope)
     finally:
         con.close()
 
 
 def archives_search(q: str, has_printer: bool, printer_id: int | None, has_project: bool, project_id: int | None,
                     status_filter: str | None, owner_user_id: int | None, limit: int,
-                    offset: int) -> tuple[int, object]:
+                    offset: int, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
+    if has_printer and printer_id is not None and not _printer_scope_allows(scope, printer_id):
+        return 200, []
     fields = ("print_name", "filename", "tags", "notes", "designer", "filament_type")
     pattern = f"%{q}%"
     sql = (f"SELECT {_ARCHIVE_COLUMNS} FROM print_archives WHERE deleted_at IS NULL AND ("
@@ -6855,17 +7104,20 @@ def archives_search(q: str, has_printer: bool, printer_id: int | None, has_proje
     if owner_user_id is not None:
         sql += " AND created_by_id = ?"
         args.append(owner_user_id)
+    clause = _archive_scope_sql(scope, args, by_runs=True)
+    if clause:
+        sql += " AND " + clause
     sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
     args.extend([limit, offset])
     con = db_connect()
     try:
         rows = con.execute(sql, args).fetchall()
-        return 200, [_archive_to_json(r) for r in rows]
+        return 200, _archive_scoped_rows(con, rows, scope)
     finally:
         con.close()
 
 
-def archives_recalculate_costs() -> tuple[int, object]:
+def archives_recalculate_costs(scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
 
@@ -6894,10 +7146,12 @@ def archives_recalculate_costs() -> tuple[int, object]:
         for row in con.execute("SELECT type, cost_per_kg FROM filaments").fetchall():
             filaments[str(row["type"])] = float(row["cost_per_kg"] if row["cost_per_kg"] is not None else 25.0)
         archives = con.execute(
-            "SELECT id, filament_used_grams, filament_type, cost FROM print_archives").fetchall()
+            "SELECT id, printer_id, filament_used_grams, filament_type, cost FROM print_archives").fetchall()
         updated = 0
         preserved = 0
         for a in archives:
+            if scope is not None and not _archive_whole_in_scope(con, int(a["id"]), a["printer_id"], scope):
+                continue
             new_cost: float | None = None
             if spoolman_owns and a["cost"] is not None:
                 preserved += 1
@@ -6925,13 +7179,18 @@ def archives_recalculate_costs() -> tuple[int, object]:
                  "usage_repriced": 0, "spoolman_unreachable": 0}
 
 
-def archives_backfill_hashes() -> tuple[int, object]:
+def archives_backfill_hashes(scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
-        rows = con.execute("SELECT id, file_path FROM print_archives WHERE content_hash IS NULL "
-                           "ORDER BY id").fetchall()
+        where = "content_hash IS NULL"
+        args: list[object] = []
+        clause = _archive_scope_sql(scope, args, by_runs=True)
+        if clause:
+            where += " AND " + clause
+        rows = con.execute(f"SELECT id, file_path FROM print_archives WHERE {where} "
+                           "ORDER BY id", args).fetchall()
         updated = 0
         errors: list[dict] = []
         for row in rows:
@@ -7066,7 +7325,8 @@ def _archive_opt_int(payload: dict, key: str, low: int, high: int) -> tuple[bool
     return True, True, number
 
 
-def archives_update(archive_id: int, payload: object) -> tuple[int, object]:
+def archives_update(archive_id: int, payload: object,
+                    scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if not isinstance(payload, dict):
@@ -7134,6 +7394,8 @@ def archives_update(archive_id: int, payload: object) -> tuple[int, object]:
             if printer_v is None:
                 data["printer_id"] = None
             else:
+                if printer_v != row["printer_id"] and not _printer_scope_allows(scope, printer_v):
+                    return 404, {"detail": "Printer not found"}
                 if con.execute("SELECT 1 FROM printers WHERE id = ? LIMIT 1", (printer_v,)).fetchone() is None:
                     return 400, {"detail": "Printer not found"}
                 data["printer_id"] = printer_v
@@ -7147,7 +7409,7 @@ def archives_update(archive_id: int, payload: object) -> tuple[int, object]:
         con.commit()
     finally:
         con.close()
-    return archives_get(archive_id)
+    return archives_get(archive_id, scope)
 
 
 def _slice_filament_used(fe: ET.Element, used_grams: float) -> bool:
@@ -7881,7 +8143,8 @@ def _archive_iso_created(value: object) -> str | None:
     return str(value).replace(" ", "T", 1)
 
 
-def archive_duplicates(archive_id: int, owner_user_id: int) -> tuple[int, object]:
+def archive_duplicates(archive_id: int, owner_user_id: int,
+                       scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -7894,12 +8157,15 @@ def archive_duplicates(archive_id: int, owner_user_id: int) -> tuple[int, object
         seen: set[int] = set()
         owner_sql = " AND created_by_id = ?" if owner_user_id > 0 else ""
         owner_args = [owner_user_id] if owner_user_id > 0 else []
+        scope_args: list[object] = []
+        scope_cond = _printer_scope_where(scope, "printer_id", scope_args)
+        scope_sql = f" AND {scope_cond}" if scope_cond else ""
 
         def add_group(where: str, args: list, match_type: str) -> None:
             rows = con.execute(
                 f"SELECT id, print_name, created_at FROM print_archives WHERE {where} AND id != ? "
-                f"AND deleted_at IS NULL{owner_sql} ORDER BY created_at DESC LIMIT 10",
-                (*args, archive_id, *owner_args)).fetchall()
+                f"AND deleted_at IS NULL{owner_sql}{scope_sql} ORDER BY created_at DESC LIMIT 10",
+                (*args, archive_id, *owner_args, *scope_args)).fetchall()
             for row in rows:
                 iid = int(row["id"])
                 if iid in seen:
@@ -7920,7 +8186,8 @@ def archive_duplicates(archive_id: int, owner_user_id: int) -> tuple[int, object
         con.close()
 
 
-def archive_similar(archive_id: int, owner_user_id: int, limit: int) -> tuple[int, object]:
+def archive_similar(archive_id: int, owner_user_id: int, limit: int,
+                    scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -7936,6 +8203,9 @@ def archive_similar(archive_id: int, owner_user_id: int, limit: int) -> tuple[in
         seen: set[int] = set()
         owner_sql = " AND created_by_id = ?" if owner_user_id > 0 else ""
         owner_args = [owner_user_id] if owner_user_id > 0 else []
+        scope_args: list[object] = []
+        scope_cond = _printer_scope_where(scope, "printer_id", scope_args)
+        scope_sql = f" AND {scope_cond}" if scope_cond else ""
 
         def add_group(col: str, value: str, score: int, reason: str) -> None:
             remaining = limit - len(out) if limit >= 0 else -1
@@ -7943,8 +8213,8 @@ def archive_similar(archive_id: int, owner_user_id: int, limit: int) -> tuple[in
                 return
             rows = con.execute(
                 f"SELECT id, print_name, filename, status, created_at FROM print_archives WHERE {col} = ? "
-                f"AND id != ? AND deleted_at IS NULL{owner_sql} ORDER BY created_at DESC LIMIT ?",
-                (value, archive_id, *owner_args, remaining if remaining >= 0 else -1)).fetchall()
+                f"AND id != ? AND deleted_at IS NULL{owner_sql}{scope_sql} ORDER BY created_at DESC LIMIT ?",
+                (value, archive_id, *owner_args, *scope_args, remaining if remaining >= 0 else -1)).fetchall()
             for row in rows:
                 iid = int(row["id"])
                 if iid in seen:
@@ -8038,7 +8308,7 @@ def _archive_capabilities(content: bytes) -> dict:
             pass
 
 
-def archive_no_3mf_warning(owner_user_id: int) -> tuple[int, object]:
+def archive_no_3mf_warning(owner_user_id: int, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -8049,6 +8319,9 @@ def archive_no_3mf_warning(owner_user_id: int) -> tuple[int, object]:
         if owner_user_id > 0:
             sql += " AND created_by_id = ?"
             args.append(owner_user_id)
+        clause = _archive_scope_sql(scope, args, by_runs=True)
+        if clause:
+            sql += " AND " + clause
         rows = con.execute(sql, args).fetchall()
     finally:
         con.close()
@@ -8163,7 +8436,7 @@ def _gcode_from_3mf(content: bytes, plate: int | None, metadata_only: bool) -> t
         return "zip_error", b""
 
 
-def archives_favorite(archive_id: int) -> tuple[int, object]:
+def archives_favorite(archive_id: int, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -8176,7 +8449,7 @@ def archives_favorite(archive_id: int) -> tuple[int, object]:
         con.commit()
     finally:
         con.close()
-    return archives_get(archive_id)
+    return archives_get(archive_id, scope)
 
 
 def archives_delete(archive_id: int, purge_stats: bool) -> tuple[int, object]:
@@ -8240,7 +8513,8 @@ def _archive_rewrite_tags(raw: str, old_tag: str, new_tag: str | None) -> str | 
     return ", ".join(out)
 
 
-def archive_tags_list(owner_user_id: int | None) -> tuple[int, object]:
+def archive_tags_list(owner_user_id: int | None,
+                      scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -8250,6 +8524,9 @@ def archive_tags_list(owner_user_id: int | None) -> tuple[int, object]:
         if owner_user_id is not None:
             sql += " AND created_by_id = ?"
             args.append(owner_user_id)
+        clause = _archive_scope_sql(scope, args, by_runs=True)
+        if clause:
+            sql += " AND " + clause
         sql += " ORDER BY id"
         counts: dict[str, int] = {}
         for r in con.execute(sql, args).fetchall():
@@ -8262,15 +8539,19 @@ def archive_tags_list(owner_user_id: int | None) -> tuple[int, object]:
         con.close()
 
 
-def archive_tag_rename(old_tag: str, new_name: str) -> tuple[int, object]:
+def archive_tag_rename(old_tag: str, new_name: str,
+                       scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
         affected = 0
         if old_tag != new_name:
-            rows = con.execute("SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL "
-                               "ORDER BY id").fetchall()
+            args: list[object] = []
+            clause = _archive_scope_sql(scope, args, by_runs=True)
+            extra = (" AND " + clause) if clause else ""
+            rows = con.execute("SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL"
+                               + extra + " ORDER BY id", args).fetchall()
             for r in rows:
                 joined = _archive_rewrite_tags(r["tags"], old_tag, new_name)
                 if joined is None:
@@ -8283,15 +8564,18 @@ def archive_tag_rename(old_tag: str, new_name: str) -> tuple[int, object]:
         con.close()
 
 
-def archive_tag_delete(tag_name: str) -> tuple[int, object]:
+def archive_tag_delete(tag_name: str, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
         affected = 0
         if tag_name:
-            rows = con.execute("SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL "
-                               "ORDER BY id").fetchall()
+            args: list[object] = []
+            clause = _archive_scope_sql(scope, args, by_runs=True)
+            extra = (" AND " + clause) if clause else ""
+            rows = con.execute("SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL"
+                               + extra + " ORDER BY id", args).fetchall()
             for r in rows:
                 joined = _archive_rewrite_tags(r["tags"], tag_name, None)
                 if joined is None:
@@ -8617,7 +8901,8 @@ def _photo_dir(archive_id: int) -> Path:
     return SIM_DATA / "archives" / str(archive_id) / _PHOTO_DIR_NAME
 
 
-def archive_upload_photo(archive_id: int, content: bytes, filename: str) -> tuple[int, object]:
+def archive_upload_photo(archive_id: int, content: bytes, filename: str,
+                         scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     base = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
@@ -8638,21 +8923,26 @@ def archive_upload_photo(archive_id: int, content: bytes, filename: str) -> tupl
         con.execute("UPDATE print_archives SET photos = ? WHERE id = ?",
                     (json.dumps(photos, separators=(",", ":")), archive_id))
         con.commit()
+        updated_row = con.execute(f"SELECT {_ARCHIVE_COLUMNS} FROM print_archives WHERE id = ?",
+                                  (archive_id,)).fetchone()
+        visible = _archive_visible_photos(con, updated_row, scope)
     finally:
         con.close()
-    return 200, {"status": "uploaded", "filename": photos[-1], "photos": photos}
+    return 200, {"status": "uploaded", "filename": photos[-1], "photos": visible}
 
 
-def archive_get_photo(archive_id: int, filename: str) -> tuple[int, object]:
+def archive_get_photo(archive_id: int, filename: str,
+                      scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
         row = _archive_row(con, archive_id)
         photos = _archive_photos_list(row["photos"]) if row is not None else None
+        hidden = row is not None and _archive_media_hidden(con, row, scope, filename)
     finally:
         con.close()
-    if row is None or photos is None or filename not in photos:
+    if row is None or photos is None or filename not in photos or hidden:
         return 404, {"detail": "Photo not found"}
     path = _photo_dir(archive_id) / filename
     try:
@@ -8664,7 +8954,8 @@ def archive_get_photo(archive_id: int, filename: str) -> tuple[int, object]:
     return 200, {"bytes": data, "content_type": _PHOTO_TYPES.get(ext, "image/jpeg")}
 
 
-def archive_delete_photo(archive_id: int, filename: str) -> tuple[int, object]:
+def archive_delete_photo(archive_id: int, filename: str,
+                         scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -8673,7 +8964,7 @@ def archive_delete_photo(archive_id: int, filename: str) -> tuple[int, object]:
         if row is None:
             return 404, {"detail": "Archive not found"}
         photos = _archive_photos_list(row["photos"]) or []
-        if filename not in photos:
+        if filename not in photos or _archive_media_hidden(con, row, scope, filename):
             return 404, {"detail": "Photo not found"}
         photos = [p for p in photos if p != filename]
         path = _photo_dir(archive_id) / filename
@@ -8682,9 +8973,12 @@ def archive_delete_photo(archive_id: int, filename: str) -> tuple[int, object]:
         value = json.dumps(photos, separators=(",", ":")) if photos else None
         con.execute("UPDATE print_archives SET photos = ? WHERE id = ?", (value, archive_id))
         con.commit()
+        updated_row = con.execute(f"SELECT {_ARCHIVE_COLUMNS} FROM print_archives WHERE id = ?",
+                                  (archive_id,)).fetchone()
+        visible = _archive_visible_photos(con, updated_row, scope)
     finally:
         con.close()
-    return 200, {"status": "deleted", "photos": photos if photos else None}
+    return 200, {"status": "deleted", "photos": visible}
 
 
 def _timelapse_dir(archive_id: int) -> Path:
@@ -8735,15 +9029,18 @@ def archive_timelapse_upload(archive_id: int, content: bytes, filename: str) -> 
     return 200, {"status": "attached", "filename": safe}
 
 
-def archive_timelapse_meta(archive_id: int) -> tuple[int, dict | Path]:
+def archive_timelapse_meta(archive_id: int,
+                           scope: set[int] | None = None) -> tuple[int, dict | Path]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
         row = _archive_row(con, archive_id)
+        hidden = (row is not None and bool(row["timelapse_path"])
+                  and _archive_media_hidden(con, row, scope))
     finally:
         con.close()
-    if row is None or not row["timelapse_path"]:
+    if row is None or not row["timelapse_path"] or hidden:
         return 404, {"detail": "Timelapse not found"}
     rel = row["timelapse_path"]
     path = SIM_DATA / rel
@@ -9033,17 +9330,19 @@ def print_log_thumbnail(entry_id: int, read_all: bool, user_id: int | None,
     return 200, {"bytes": data, "content_type": "image/png"}
 
 
-def archive_run_timelapse(archive_id: int, run_id: int) -> tuple[int, object]:
+def archive_run_timelapse(archive_id: int, run_id: int,
+                          scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
         archive = _archive_row(con, archive_id)
-        run = con.execute("SELECT archive_id, timelapse_path, status FROM print_log_entries WHERE id = ?",
-                          (run_id,)).fetchone()
+        run = con.execute("SELECT archive_id, timelapse_path, status, printer_id FROM print_log_entries "
+                          "WHERE id = ?", (run_id,)).fetchone()
     finally:
         con.close()
-    if archive is None or run is None or run["status"] == "running" or run["archive_id"] != archive_id:
+    if (archive is None or run is None or run["status"] == "running" or run["archive_id"] != archive_id
+            or not _printer_scope_allows(scope, run["printer_id"])):
         return 404, {"detail": "Run not found"}
     rel = run["timelapse_path"]
     if not rel:
@@ -9081,7 +9380,7 @@ def _parse_date_only(raw: str) -> datetime.datetime | None:
 
 def failure_analysis(days: int | None, date_from: str | None, date_to: str | None,
                      printer_id: int | None, project_id: int | None,
-                     created_by_id: int | None) -> tuple[int, object]:
+                     created_by_id: int | None, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
@@ -9107,6 +9406,9 @@ def failure_analysis(days: int | None, date_from: str | None, date_to: str | Non
             else:
                 non_date.append("created_by_id = ?")
                 non_args.append(created_by_id)
+        scope_clause = _printer_scope_where(scope, "printer_id", non_args)
+        if scope_clause:
+            non_date.append(scope_clause)
         base = list(non_date)
         base_args = list(non_args)
         if date_from or date_to:
@@ -9234,7 +9536,7 @@ def failure_analysis(days: int | None, date_from: str | None, date_to: str | Non
 
 
 def archives_stats(date_from: str | None, date_to: str | None, has_created_by: bool,
-                   created_by_id: int | None) -> tuple[int, object]:
+                   created_by_id: int | None, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     where = ["status != 'running'"]
@@ -9258,6 +9560,9 @@ def archives_stats(date_from: str | None, date_to: str | None, has_created_by: b
         else:
             where.append("created_by_id = ?")
             args.append(created_by_id)
+    scope_clause = _printer_scope_where(scope, "printer_id", args)
+    if scope_clause:
+        where.append(scope_clause)
     clause = " AND ".join(where)
     con = db_connect()
     try:
@@ -9310,7 +9615,8 @@ def archives_stats(date_from: str | None, date_to: str | None, has_created_by: b
             printer_names[str(r["printer_id"])] = r["printer_name"]
         acc_where = (clause.replace("created_at", "e.created_at")
                      .replace("created_by_id", "e.created_by_id")
-                     .replace("status != 'running'", "e.status != 'running'"))
+                     .replace("status != 'running'", "e.status != 'running'")
+                     .replace("printer_id", "e.printer_id"))
         accuracy_rows = con.execute(
             "SELECT e.duration_seconds, e.started_at, e.completed_at, e.printer_id, e.plate_id, "
             "a.print_time_seconds, e.duration_unmeasured FROM print_log_entries e "
@@ -9363,13 +9669,13 @@ def archives_stats(date_from: str | None, date_to: str | None, has_created_by: b
 
 def archives_stats_export(format_: str | None, days: int, has_printer: bool, printer_id: int | None,
                           has_project: bool, project_id: int | None, has_created_by: bool,
-                          created_by_id: int | None) -> tuple[int, object]:
+                          created_by_id: int | None, scope: set[int] | None = None) -> tuple[int, object]:
     fmt = "csv" if format_ is None else format_
     if fmt not in ("csv", "xlsx"):
         return 400, {"detail": "Format must be 'csv' or 'xlsx'"}
     status, analysis = failure_analysis(days, None, None, printer_id if has_printer else None,
                                         project_id if has_project else None,
-                                        created_by_id if has_created_by else None)
+                                        created_by_id if has_created_by else None, scope)
     if status != 200:
         return status, analysis
     if fmt == "xlsx":
@@ -9408,7 +9714,8 @@ def archives_stats_export(format_: str | None, days: int, has_printer: bool, pri
 
 
 def archives_slim(date_from: str | None, date_to: str | None, has_created_by: bool,
-                  created_by_id: int | None, limit: int, offset: int) -> tuple[int, object]:
+                  created_by_id: int | None, limit: int, offset: int,
+                  scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if limit > 50000:
@@ -9436,6 +9743,9 @@ def archives_slim(date_from: str | None, date_to: str | None, has_created_by: bo
     if has_created_by:
         where.append("e.created_by_id = ?")
         args.append(created_by_id)
+    scope_clause = _printer_scope_where(scope, "e.printer_id", args)
+    if scope_clause:
+        where.append(scope_clause)
     sql = ("SELECT e.printer_id, e.print_name, a.print_time_seconds, e.started_at, e.completed_at, "
            "e.duration_seconds, e.filament_used_grams, e.filament_type, e.filament_color, e.status, e.cost, "
            "e.energy_kwh, e.energy_cost, e.wear_cost, e.created_at FROM print_log_entries e "
@@ -9477,11 +9787,14 @@ def archives_slim(date_from: str | None, date_to: str | None, has_created_by: bo
 
 
 def archives_prints(date_from: str, date_to: str, has_printer: bool, printer_id: int | None,
-                    limit: int, offset: int, owner_user_id: int | None) -> tuple[int, object]:
+                    limit: int, offset: int, owner_user_id: int | None,
+                    scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if limit < 1 or limit > 1000 or offset < 0:
         return 422, {"detail": "Invalid request"}
+    if has_printer and printer_id is not None and not _printer_scope_allows(scope, printer_id):
+        return 200, {"items": [], "total": 0, "deleted_archive_ids": []}
     try:
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_from) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_to):
             raise ValueError
@@ -9498,6 +9811,12 @@ def archives_prints(date_from: str, date_to: str, has_printer: bool, printer_id:
     if owner_user_id is not None and owner_user_id != 0:
         where += " AND a.created_by_id = ?"
         args.append(owner_user_id)
+    archive_clause = _archive_scope_sql(scope, args, by_runs=True, table="a.")
+    if archive_clause:
+        where += " AND " + archive_clause
+    run_clause = _printer_scope_where(scope, "e.printer_id", args)
+    if run_clause:
+        where += " AND " + run_clause
     if has_printer:
         where += " AND e.printer_id = ?"
         args.append(printer_id)
@@ -9523,15 +9842,17 @@ def _merge_digest(rel: str | None) -> str | None:
         return None
 
 
-def archive_merge_groups() -> list[dict]:
+def archive_merge_groups(scope: set[int] | None = None) -> list[dict]:
     con = db_connect()
     try:
         rows = con.execute(
-            "SELECT id, content_hash, created_by_id, project_id, print_name, filename, created_at, "
+            "SELECT id, printer_id, content_hash, created_by_id, project_id, print_name, filename, created_at, "
             "source_3mf_path, f3d_path, status, completed_at, photos, timelapse_path "
             "FROM print_archives WHERE deleted_at IS NULL AND content_hash IS NOT NULL ORDER BY id").fetchall()
         by_key: dict[tuple, list[sqlite3.Row]] = {}
         for r in rows:
+            if scope is not None and not _archive_whole_in_scope(con, int(r["id"]), r["printer_id"], scope):
+                continue
             by_key.setdefault((r["content_hash"], r["created_by_id"], r["project_id"]), []).append(r)
         groups: list[dict] = []
         for members in by_key.values():
@@ -9581,10 +9902,10 @@ def _merge_brief(member: dict, run_count: int) -> dict:
             "run_count": run_count}
 
 
-def archive_merge_preview() -> tuple[int, object]:
+def archive_merge_preview(scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
-    groups = archive_merge_groups()
+    groups = archive_merge_groups(scope)
     return 200, {"groups": [{
         "survivor": _merge_brief(g["members"][0], g["run_counts"][int(g["members"][0]["id"])]),
         "merged": [_merge_brief(m, g["run_counts"][int(m["id"])]) for m in g["members"][1:]],
@@ -9592,16 +9913,16 @@ def archive_merge_preview() -> tuple[int, object]:
     } for g in groups]}
 
 
-def archive_merge_count() -> tuple[int, object]:
+def archive_merge_count(scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
-    return 200, {"groups": len(archive_merge_groups())}
+    return 200, {"groups": len(archive_merge_groups(scope))}
 
 
-def archive_merge(survivor_ids: list[int]) -> tuple[int, object]:
+def archive_merge(survivor_ids: list[int], scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
-    groups = {int(g["members"][0]["id"]): g for g in archive_merge_groups()}
+    groups = {int(g["members"][0]["id"]): g for g in archive_merge_groups(scope)}
     merged_done: list[dict] = []
     skipped: list[dict] = []
     seen: set[int] = set()
@@ -9853,7 +10174,7 @@ def archive_confirm(token: str, verdict: str, is_post: bool, tap: bool, unattend
         con.close()
 
 
-def archives_runs(archive_id: int) -> tuple[int, object]:
+def archives_runs(archive_id: int, scope: set[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
@@ -9871,6 +10192,8 @@ def archives_runs(archive_id: int) -> tuple[int, object]:
             "AND status != 'running' ORDER BY started_at DESC, id DESC", (archive_id,)).fetchall()
     finally:
         con.close()
+    if scope is not None:
+        rows = [r for r in rows if _printer_scope_allows(scope, r["printer_id"])]
     items: list[dict] = []
     for r in rows:
         photos: list[str] | None = None
@@ -11286,15 +11609,21 @@ def _project_subtree(con: sqlite3.Connection, root_id: int):
 
 
 def _project_previews(con: sqlite3.Connection, project_id: int, actor: dict | None) -> list[dict]:
-    if actor is None or not actor.get("auth_enabled") or actor.get("archives_read_all"):
-        scope_sql, args = "", [project_id]
-    elif actor.get("archives_read_own") and int(actor.get("user_id") or 0) > 0:
-        scope_sql, args = " AND created_by_id = ?", [project_id, int(actor["user_id"])]
-    else:
-        return []
+    extra = ""
+    args: list[object] = [project_id]
+    if not (actor is None or not actor.get("auth_enabled") or actor.get("archives_read_all")):
+        if actor.get("archives_read_own") and int(actor.get("user_id") or 0) > 0:
+            extra += " AND created_by_id = ?"
+            args.append(int(actor["user_id"]))
+        else:
+            return []
+    scope = _printer_scope_for_caller(con, actor)
+    clause = _archive_scope_sql(scope, args, by_runs=False)
+    if clause:
+        extra += " AND " + clause
     rows = con.execute(
         "SELECT id, print_name, thumbnail_path, status, filament_type, filament_color FROM print_archives "
-        "WHERE project_id = ? AND deleted_at IS NULL" + scope_sql +
+        "WHERE project_id = ? AND deleted_at IS NULL" + extra +
         " ORDER BY created_at DESC, id DESC LIMIT 6", args).fetchall()
     return [{
         "id": int(r["id"]), "print_name": r["print_name"], "thumbnail_path": r["thumbnail_path"],
@@ -11691,6 +12020,10 @@ def _project_visible_archive_names(con: sqlite3.Connection, archive_ids: list[ob
     if mode == "own":
         sql += " AND created_by_id = ?"
         args.append(uid)
+    scope = _printer_scope_for_caller(con, caller)
+    clause = _archive_scope_sql(scope, args, by_runs=False)
+    if clause:
+        sql += " AND " + clause
     rows = con.execute(sql, args).fetchall()
     return {int(r["id"]): r["print_name"] for r in rows}
 
@@ -11714,6 +12047,10 @@ def _project_editable_ids(con: sqlite3.Connection, table: str, ids: list[int], c
     if mode == "own":
         sql += " AND created_by_id = ?"
         args.append(uid)
+    scope = _printer_scope_for_caller(con, caller)
+    clause = _archive_scope_sql(scope, args, by_runs=False)
+    if clause:
+        sql += " AND " + clause
     return [int(r["id"]) for r in con.execute(sql, args).fetchall()]
 
 
@@ -12148,10 +12485,18 @@ def projects_delete_cover(project_id: int) -> tuple[int, object]:
 
 def _project_full_actor(caller: dict | None) -> dict:
     if not caller or not caller.get("auth_enabled"):
-        return {"auth_enabled": False, "user_id": 0, "archives_mode": "all", "queue_mode": "all"}
+        return {"auth_enabled": False, "has_user": False, "via_api_key": False, "via_jwt": False,
+                "is_admin": False, "api_key_id": None, "username": "", "user_id": 0,
+                "archives_mode": "all", "queue_mode": "all"}
     ar_mode, uid = _project_row_scope(caller, "archives:read_all", "archives:read_own")
     q_mode, _ = _project_row_scope(caller, "queue:read_all", "queue:read_own")
-    return {"auth_enabled": True, "user_id": uid, "archives_mode": ar_mode, "queue_mode": q_mode}
+    return {"auth_enabled": True, "has_user": bool(caller.get("has_user")),
+            "via_api_key": bool(caller.get("via_api_key")),
+            "via_jwt": bool(caller.get("via_jwt")),
+            "is_admin": bool(caller.get("is_admin")),
+            "api_key_id": caller.get("api_key_id"),
+            "username": caller.get("username", ""),
+            "user_id": uid, "archives_mode": ar_mode, "queue_mode": q_mode}
 
 
 def projects_archives_list(project_id: int, limit: int, offset: int, actor: dict | None) -> tuple[int, object]:
@@ -12169,10 +12514,14 @@ def projects_archives_list(project_id: int, limit: int, offset: int, actor: dict
         if mode == "own":
             sql += " AND created_by_id = ?"
             args.append(int((actor or {}).get("user_id") or 0))
+        scope = _printer_scope_for_caller(con, actor)
+        clause = _archive_scope_sql(scope, args, by_runs=True)
+        if clause:
+            sql += " AND " + clause
         sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
         args.extend([limit, offset])
         rows = con.execute(sql, args).fetchall()
-        return 200, [_archive_to_json(r) for r in rows]
+        return 200, _archive_scoped_rows(con, rows, scope)
     finally:
         con.close()
 
@@ -12192,6 +12541,10 @@ def projects_queue_list(project_id: int, actor: dict | None) -> tuple[int, objec
         if mode == "own":
             sql += " AND created_by_id = ?"
             args.append(int((actor or {}).get("user_id") or 0))
+        scope = _printer_scope_for_caller(con, actor)
+        clause = _printer_scope_where(scope, "printer_id", args)
+        if clause:
+            sql += " AND " + clause
         sql += " ORDER BY position, id"
         ids = [int(r["id"]) for r in con.execute(sql, args).fetchall()]
     finally:
@@ -12284,6 +12637,10 @@ def projects_file_progress(project_id: int, actor: dict | None) -> tuple[int, ob
             if qmode == "own":
                 sql += " AND q.created_by_id = ?"
                 args.append(int((actor or {}).get("user_id") or 0))
+            scope = _printer_scope_for_caller(con, actor)
+            clause = _printer_scope_where(scope, "q.printer_id", args)
+            if clause:
+                sql += " AND " + clause
             sql += (" GROUP BY q.library_file_id, lf.file_hash, lf.filename, a.library_file_id, "
                     "a.content_hash, a.filename")
             for r in con.execute(sql, args).fetchall():
@@ -12345,6 +12702,7 @@ def projects_timeline(project_id: int, limit: int, actor: dict | None) -> tuple[
             "title": "Project created",
             "description": f"Project '{project['name']}' was created", "metadata": None}))
         amode = (actor or {}).get("archives_mode", "all")
+        scope = _printer_scope_for_caller(con, actor)
         if amode != "none":
             run_sql = (
                 "SELECT e.archive_id, e.print_name, e.status, e.completed_at, e.created_at, "
@@ -12356,6 +12714,12 @@ def projects_timeline(project_id: int, limit: int, actor: dict | None) -> tuple[
             if amode == "own":
                 run_sql += " AND a.created_by_id = ?"
                 run_args.append(int((actor or {}).get("user_id") or 0))
+            archive_clause = _archive_scope_sql(scope, run_args, by_runs=True, table="a.")
+            if archive_clause:
+                run_sql += " AND " + archive_clause
+            run_clause = _printer_scope_where(scope, "e.printer_id", run_args)
+            if run_clause:
+                run_sql += " AND " + run_clause
             run_sql += " ORDER BY COALESCE(e.completed_at, e.created_at) DESC, e.id DESC LIMIT ?"
             run_args.append(limit)
             for r in con.execute(run_sql, run_args).fetchall():
@@ -12382,6 +12746,9 @@ def projects_timeline(project_id: int, limit: int, actor: dict | None) -> tuple[
             if amode == "own":
                 legacy_sql += " AND a.created_by_id = ?"
                 legacy_args.append(int((actor or {}).get("user_id") or 0))
+            legacy_clause = _archive_scope_sql(scope, legacy_args, by_runs=False, table="a.")
+            if legacy_clause:
+                legacy_sql += " AND " + legacy_clause
             legacy_sql += " ORDER BY a.created_at DESC LIMIT ?"
             legacy_args.append(limit)
             for r in con.execute(legacy_sql, legacy_args).fetchall():
@@ -12406,6 +12773,9 @@ def projects_timeline(project_id: int, limit: int, actor: dict | None) -> tuple[
             if qmode == "own":
                 q_sql += " AND created_by_id = ?"
                 q_args.append(int((actor or {}).get("user_id") or 0))
+            q_clause = _printer_scope_where(scope, "printer_id", q_args)
+            if q_clause:
+                q_sql += " AND " + q_clause
             q_sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
             q_args.append(limit)
             for r in con.execute(q_sql, q_args).fetchall():
@@ -19525,15 +19895,50 @@ class Handler(BaseHTTPRequestHandler):
             uid = archive_user(caller)
             return uid is not None and row.get("created_by_id") == uid
 
-        def visible_archive(archive_id: int, caller: dict, read_all: bool):
-            status, body = archives_get(archive_id)
-            if status != 200:
-                self._result(status, body)
+        def caller_scope(caller: dict) -> set[int] | None:
+            con = db_connect()
+            try:
+                return _printer_scope_for_caller(con, caller)
+            finally:
+                con.close()
+
+        def archive_whole_allows(archive_id: int, scope: set[int] | None) -> bool:
+            if scope is None:
+                return True
+            con = db_connect()
+            try:
+                row = _archive_row(con, archive_id)
+                return row is not None and _archive_whole_in_scope(con, archive_id, row["printer_id"], scope)
+            finally:
+                con.close()
+
+        def visible_archive(archive_id: int, caller: dict, read_all: bool, require_whole: bool = False):
+            if not STATE.get("sd_mounted"):
+                self._result(503, {"detail": STORAGE_NOT_READY})
                 return None
-            if not read_all and not can_own(caller, body):
-                self._error(404, "Archive not found")
-                return None
-            return body
+            con = db_connect()
+            try:
+                row = _archive_row(con, archive_id)
+                if row is None:
+                    self._error(404, "Archive not found")
+                    return None
+                scope = _printer_scope_for_caller(con, caller)
+                if scope is not None and not _archive_allows_scope(con, archive_id, row["printer_id"], scope):
+                    self._error(404, "Archive not found")
+                    return None
+                if not read_all:
+                    uid = archive_user(caller)
+                    creator = int(row["created_by_id"]) if row["created_by_id"] is not None else None
+                    if uid is None or creator != uid:
+                        self._error(404, "Archive not found")
+                        return None
+                if require_whole and scope is not None and not _archive_whole_in_scope(
+                        con, archive_id, row["printer_id"], scope):
+                    self._error(403, _ARCHIVE_WHOLE_DETAIL)
+                    return None
+                return _archive_scoped_response(con, row, scope)
+            finally:
+                con.close()
 
         def parse_bool_param(name: str, default: bool) -> bool | None:
             raw = params.get(name)
@@ -19619,14 +20024,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
-                self._result(*archive_merge_count())
+                self._result(*archive_merge_count(caller_scope(res["caller"])))
                 return True
             if segs == ["merge-preview"]:
                 res = self._authorize(("archives:update_all", "archives:delete_all"))
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
-                self._result(*archive_merge_preview())
+                self._result(*archive_merge_preview(caller_scope(res["caller"])))
                 return True
             if segs == ["compare"]:
                 access = ownership("archives:read_all", "archives:read_own")
@@ -19648,7 +20053,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(400, "Maximum 5 archives can be compared at once")
                     return True
                 owner = None if read_all else (archive_user(caller) or -1)
-                self._result(*archives_compare(ids, owner))
+                self._result(*archives_compare(ids, owner, caller_scope(caller)))
                 return True
             if segs == ["export"]:
                 access = ownership("archives:read_all", "archives:read_own")
@@ -19673,7 +20078,8 @@ class Handler(BaseHTTPRequestHandler):
                     params.get("date_from") if "date_from" in params else None,
                     params.get("date_to") if "date_to" in params else None,
                     params.get("search") if "search" in params else None,
-                    None if read_all else (archive_user(caller) or -1))
+                    None if read_all else (archive_user(caller) or -1),
+                    caller_scope(caller))
                 if status != 200:
                     self._result(status, res)
                     return True
@@ -19687,7 +20093,7 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 caller, read_all = access
                 owner = None if read_all else (archive_user(caller) or -1)
-                self._result(*archives_last_per_printer(owner))
+                self._result(*archives_last_per_printer(owner, caller_scope(caller)))
                 return True
             if segs == ["search"]:
                 access = ownership("archives:read_all", "archives:read_own")
@@ -19713,7 +20119,7 @@ class Handler(BaseHTTPRequestHandler):
                 status_filter = params["status"] if "status" in params else None
                 owner = None if read_all else (archive_user(caller) or -1)
                 self._result(*archives_search(q, has_printer, printer_id, has_project, project_id, status_filter,
-                                              owner, limit, offset))
+                                              owner, limit, offset, caller_scope(caller)))
                 return True
             if segs == ["stats"]:
                 res = self._authorize(("stats:read",))
@@ -19738,7 +20144,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not perm["allowed"]:
                         self._error(403, "Permission stats:filter_by_user required")
                         return True
-                self._result(*archives_stats(params.get("date_from"), params.get("date_to"), has_cb, created_by_id))
+                self._result(*archives_stats(params.get("date_from"), params.get("date_to"), has_cb, created_by_id,
+                                             caller_scope(res["caller"])))
                 return True
             if segs == ["stats", "export"]:
                 res = self._authorize(("stats:read",))
@@ -19763,7 +20170,8 @@ class Handler(BaseHTTPRequestHandler):
                         return True
                 status, result = archives_stats_export(
                     params.get("format") if "format" in params else None, days,
-                    has_printer, printer_id, has_project, project_id, has_cb, created_by_id)
+                    has_printer, printer_id, has_project, project_id, has_cb, created_by_id,
+                    caller_scope(res["caller"]))
                 if status != 200:
                     self._result(status, result)
                     return True
@@ -19800,7 +20208,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not read_all:
                     created_by_id = archive_user(caller) or -1
                 status, body = failure_analysis(days, params.get("date_from"), params.get("date_to"),
-                                                printer_id, project_id, created_by_id)
+                                                printer_id, project_id, created_by_id, caller_scope(caller))
                 self._result(status, body)
                 return True
             if segs == ["slim"]:
@@ -19834,7 +20242,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     has_user, user_id = False, None
                 status, body = archives_slim(params.get("date_from"), params.get("date_to"), has_user, user_id,
-                                             limit, offset)
+                                             limit, offset, caller_scope(caller))
                 self._result(status, body)
                 return True
             if segs == ["prints"]:
@@ -19855,7 +20263,7 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 owner = None if read_all else (archive_user(caller) or -1)
                 self._result(*archives_prints(params["date_from"], params["date_to"], has_printer, printer_id,
-                                              limit, offset, owner))
+                                              limit, offset, owner, caller_scope(caller)))
                 return True
             if len(segs) == 4 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "runs" \
                     and segs[2].isdigit() and int(segs[2]) > 0 and segs[3] == "timelapse":
@@ -19866,7 +20274,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 if not auth_on:
-                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                    caller, read_all = {"auth_enabled": False, "has_user": False, "via_jwt": False, "via_api_key": False, "user_id": 0, "username": "", "is_admin": False, "api_key_id": None}, True
                 else:
                     token = params.get("token", "")
                     if token:
@@ -19883,9 +20291,9 @@ class Handler(BaseHTTPRequestHandler):
                             self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
                             return True
                         if _has_permission(user, "archives:read_all"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, True
                         elif _has_permission(user, "archives:read_own"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, False
                         else:
                             self._error(403, "Missing permission: archives:read_own or archives:read_all")
                             return True
@@ -19896,7 +20304,7 @@ class Handler(BaseHTTPRequestHandler):
                         caller, read_all = access
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
-                status, res = archive_run_timelapse(archive_id, run_id)
+                status, res = archive_run_timelapse(archive_id, run_id, caller_scope(caller))
                 if status != 200:
                     self._result(status, res)
                     return True
@@ -19914,7 +20322,7 @@ class Handler(BaseHTTPRequestHandler):
                 caller, read_all = access
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
-                self._result(*archives_runs(archive_id))
+                self._result(*archives_runs(archive_id, caller_scope(caller)))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "project-page":
                 archive_id = int(segs[0])
@@ -19934,7 +20342,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 if not auth_on:
-                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                    caller, read_all = {"auth_enabled": False, "has_user": False, "via_jwt": False, "via_api_key": False, "user_id": 0, "username": "", "is_admin": False, "api_key_id": None}, True
                 else:
                     token = params.get("token", "")
                     if token:
@@ -19951,9 +20359,9 @@ class Handler(BaseHTTPRequestHandler):
                             self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
                             return True
                         if _has_permission(user, "archives:read_all"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, True
                         elif _has_permission(user, "archives:read_own"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, False
                         else:
                             self._error(403, "Missing permission: archives:read_own or archives:read_all")
                             return True
@@ -19978,7 +20386,7 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 caller, read_all = access
                 owner = None if read_all else archive_user(caller)
-                self._result(*archive_tags_list(owner))
+                self._result(*archive_tags_list(owner, caller_scope(caller)))
                 return True
             if segs == ["purge", "preview"]:
                 res = self._authorize(("archives:purge",))
@@ -20097,7 +20505,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 if not auth_on:
-                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                    caller, read_all = {"auth_enabled": False, "has_user": False, "via_jwt": False, "via_api_key": False, "user_id": 0, "username": "", "is_admin": False, "api_key_id": None}, True
                 else:
                     token = params.get("token", "")
                     if token:
@@ -20114,9 +20522,9 @@ class Handler(BaseHTTPRequestHandler):
                             self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
                             return True
                         if _has_permission(user, "archives:read_all"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, True
                         elif _has_permission(user, "archives:read_own"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, False
                         else:
                             self._error(403, "Missing permission: archives:read_own or archives:read_all")
                             return True
@@ -20268,7 +20676,7 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 caller, read_all = access
                 owner = 0 if read_all else (int(caller.get("user_id") or 0) if caller.get("has_user") else 0)
-                self._result(*archive_no_3mf_warning(owner))
+                self._result(*archive_no_3mf_warning(owner, caller_scope(caller)))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "capabilities":
                 archive_id = int(segs[0])
@@ -20335,10 +20743,11 @@ class Handler(BaseHTTPRequestHandler):
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
                 owner = 0 if read_all else (int(caller.get("user_id") or 0) if caller.get("has_user") else 0)
+                scope = caller_scope(caller)
                 if segs[1] == "duplicates":
-                    self._result(*archive_duplicates(archive_id, owner))
+                    self._result(*archive_duplicates(archive_id, owner, scope))
                 else:
-                    self._result(*archive_similar(archive_id, owner, limit))
+                    self._result(*archive_similar(archive_id, owner, limit, scope))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "delete-impact":
                 archive_id = int(segs[0])
@@ -20400,7 +20809,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(422, "Invalid request")
                     return True
                 owner = None if read_all else archive_user(caller)
-                self._result(*archives_list(printer_id is not None, printer_id, owner, limit, offset))
+                self._result(*archives_list(printer_id is not None, printer_id, owner, limit, offset,
+                                            caller_scope(caller)))
                 return True
             if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
                 archive_id = int(segs[0])
@@ -20408,7 +20818,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                status, body = archives_get_with_alias(archive_id)
+                status, body = archives_get_with_alias(archive_id, caller_scope(caller))
                 if status != 200:
                     self._result(status, body)
                     return True
@@ -20451,7 +20861,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 if not auth_on:
-                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                    caller, read_all = {"auth_enabled": False, "has_user": False, "via_jwt": False, "via_api_key": False, "user_id": 0, "username": "", "is_admin": False, "api_key_id": None}, True
                 else:
                     token = params.get("token", "")
                     if token:
@@ -20468,9 +20878,9 @@ class Handler(BaseHTTPRequestHandler):
                             self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
                             return True
                         if _has_permission(user, "archives:read_all"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, True
                         elif _has_permission(user, "archives:read_own"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, False
                         else:
                             self._error(403, "Missing permission: archives:read_own or archives:read_all")
                             return True
@@ -20505,7 +20915,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 if not auth_on:
-                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                    caller, read_all = {"auth_enabled": False, "has_user": False, "via_jwt": False, "via_api_key": False, "user_id": 0, "username": "", "is_admin": False, "api_key_id": None}, True
                 else:
                     token = params.get("token", "")
                     if token:
@@ -20522,9 +20932,9 @@ class Handler(BaseHTTPRequestHandler):
                             self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
                             return True
                         if _has_permission(user, "archives:read_all"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, True
                         elif _has_permission(user, "archives:read_own"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, False
                         else:
                             self._error(403, "Missing permission: archives:read_own or archives:read_all")
                             return True
@@ -20553,7 +20963,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 if not auth_on:
-                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                    caller, read_all = {"auth_enabled": False, "has_user": False, "via_jwt": False, "via_api_key": False, "user_id": 0, "username": "", "is_admin": False, "api_key_id": None}, True
                 else:
                     token = params.get("token", "")
                     if token:
@@ -20570,9 +20980,9 @@ class Handler(BaseHTTPRequestHandler):
                             self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
                             return True
                         if _has_permission(user, "archives:read_all"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, True
                         elif _has_permission(user, "archives:read_own"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, False
                         else:
                             self._error(403, "Missing permission: archives:read_own or archives:read_all")
                             return True
@@ -20583,7 +20993,7 @@ class Handler(BaseHTTPRequestHandler):
                         caller, read_all = access
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
-                meta_status, meta = archive_timelapse_meta(archive_id)
+                meta_status, meta = archive_timelapse_meta(archive_id, caller_scope(caller))
                 if meta_status != 200:
                     self._result(meta_status, meta if isinstance(meta, dict) else {"detail": "Timelapse not found"})
                     return True
@@ -20605,7 +21015,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 if not auth_on:
-                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                    caller, read_all = {"auth_enabled": False, "has_user": False, "via_jwt": False, "via_api_key": False, "user_id": 0, "username": "", "is_admin": False, "api_key_id": None}, True
                 else:
                     token = params.get("token", "")
                     if token:
@@ -20622,9 +21032,9 @@ class Handler(BaseHTTPRequestHandler):
                             self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
                             return True
                         if _has_permission(user, "archives:read_all"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, True
                         elif _has_permission(user, "archives:read_own"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, False
                         else:
                             self._error(403, "Missing permission: archives:read_own or archives:read_all")
                             return True
@@ -20635,7 +21045,7 @@ class Handler(BaseHTTPRequestHandler):
                         caller, read_all = access
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
-                status, res = archive_get_photo(archive_id, unquote(segs[2]))
+                status, res = archive_get_photo(archive_id, unquote(segs[2]), caller_scope(caller))
                 if status != 200:
                     self._result(status, res)
                     return True
@@ -20649,7 +21059,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     con.close()
                 if not auth_on:
-                    caller, read_all = {"has_user": False, "via_jwt": False, "user_id": 0}, True
+                    caller, read_all = {"auth_enabled": False, "has_user": False, "via_jwt": False, "via_api_key": False, "user_id": 0, "username": "", "is_admin": False, "api_key_id": None}, True
                 else:
                     token = params.get("token", "")
                     if token:
@@ -20666,9 +21076,9 @@ class Handler(BaseHTTPRequestHandler):
                             self._error(401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token")
                             return True
                         if _has_permission(user, "archives:read_all"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, True
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, True
                         elif _has_permission(user, "archives:read_own"):
-                            caller, read_all = {"has_user": True, "via_jwt": True, "user_id": user["id"]}, False
+                            caller, read_all = {"auth_enabled": True, "has_user": True, "via_jwt": True, "via_api_key": False, "user_id": user["id"], "username": user["username"], "is_admin": bool(user.get("is_admin")), "api_key_id": None}, False
                         else:
                             self._error(403, "Missing permission: archives:read_own or archives:read_all")
                             return True
@@ -20711,7 +21121,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                if visible_archive(archive_id, caller, read_all) is None:
+                if visible_archive(archive_id, caller, read_all, require_whole=True) is None:
                     return True
                 payload = read_json_body()
                 if payload is None:
@@ -20731,7 +21141,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = read_json_body()
             if payload is None:
                 return True
-            res_status, updated = archives_update(archive_id, payload)
+            scope = caller_scope(caller)
+            if (set(payload) & (_ARCHIVE_UPDATE_FIELDS - _ARCHIVE_FILE_FIELDS)
+                    and not archive_whole_allows(archive_id, scope)):
+                self._error(403, _ARCHIVE_WHOLE_DETAIL)
+                return True
+            res_status, updated = archives_update(archive_id, payload, scope)
             self._result(res_status, updated)
             if res_status == 200 and isinstance(updated, dict):
                 ws_broadcast_archive_updated(updated.get("printer_id"))
@@ -20743,7 +21158,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                if visible_archive(archive_id, caller, read_all) is None:
+                if visible_archive(archive_id, caller, read_all, require_whole=True) is None:
                     return True
                 status, body = archive_timelapse_delete(archive_id)
                 self._result(status, body)
@@ -20758,7 +21173,7 @@ class Handler(BaseHTTPRequestHandler):
                 caller, read_all = access
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
-                self._result(*archive_delete_photo(archive_id, unquote(segs[2])))
+                self._result(*archive_delete_photo(archive_id, unquote(segs[2]), caller_scope(caller)))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "f3d":
                 archive_id = int(segs[0])
@@ -20766,7 +21181,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                if visible_archive(archive_id, caller, read_all) is None:
+                if visible_archive(archive_id, caller, read_all, require_whole=True) is None:
                     return True
                 con = db_connect()
                 try:
@@ -20791,7 +21206,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                if visible_archive(archive_id, caller, read_all) is None:
+                if visible_archive(archive_id, caller, read_all, require_whole=True) is None:
                     return True
                 con = db_connect()
                 try:
@@ -20816,7 +21231,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
-                self._result(*archive_tag_delete(unquote(segs[1])))
+                self._result(*archive_tag_delete(unquote(segs[1]), caller_scope(res["caller"])))
                 return True
             if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
                 self._error(404, "Not Found")
@@ -20830,14 +21245,27 @@ class Handler(BaseHTTPRequestHandler):
             if purge is None:
                 self._error(422, "Invalid request")
                 return True
-            if not read_all:
-                status, body = archives_get(archive_id)
-                if status != 200:
-                    self._result(status, body)
-                    return True
-                if not can_own(caller, body):
-                    self._error(403, "You can only delete your own archives")
-                    return True
+            scope = caller_scope(caller)
+            con = db_connect()
+            try:
+                row = _archive_row(con, archive_id)
+                creator = (int(row["created_by_id"])
+                           if row is not None and row["created_by_id"] is not None else None)
+                visible = (row is not None and
+                           (scope is None or _archive_allows_scope(con, archive_id, row["printer_id"], scope)))
+                whole_ok = (visible and (scope is None or
+                                         _archive_whole_in_scope(con, archive_id, row["printer_id"], scope)))
+            finally:
+                con.close()
+            if not visible:
+                self._error(404, "Archive not found")
+                return True
+            if not whole_ok:
+                self._error(403, _ARCHIVE_WHOLE_DETAIL)
+                return True
+            if not read_all and not can_own(caller, {"created_by_id": creator}):
+                self._error(403, "You can only delete your own archives")
+                return True
             found_ws, ws_pid = _ws_archive_printer(archive_id)
             res_status, deleted = archives_delete(archive_id, purge)
             self._result(res_status, deleted)
@@ -20851,7 +21279,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                if visible_archive(archive_id, caller, read_all) is None:
+                if visible_archive(archive_id, caller, read_all, require_whole=True) is None:
                     return True
                 # P4 archives always carry their uploaded print file (file_path is
                 # NOT NULL and no fallback/no-3MF archive path exists).
@@ -20870,7 +21298,7 @@ class Handler(BaseHTTPRequestHandler):
                         or any(isinstance(v, bool) or not isinstance(v, int) for v in raw_ids)):
                     self._error(422, "Invalid request")
                     return True
-                status, body = archive_merge(raw_ids)
+                status, body = archive_merge(raw_ids, caller_scope(res["caller"]))
                 self._result(status, body)
                 if status == 200:
                     for g in body["merged"]:
@@ -20881,14 +21309,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
-                self._result(*archives_recalculate_costs())
+                self._result(*archives_recalculate_costs(caller_scope(res["caller"])))
                 return True
             if segs == ["backfill-hashes"]:
                 res = self._authorize(("archives:update_all",))
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
-                self._result(*archives_backfill_hashes())
+                self._result(*archives_backfill_hashes(caller_scope(res["caller"])))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "media-download-token":
                 archive_id = int(segs[0])
@@ -20898,7 +21326,7 @@ class Handler(BaseHTTPRequestHandler):
                 caller, read_all = access
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
-                meta_status, meta = archive_timelapse_meta(archive_id)
+                meta_status, meta = archive_timelapse_meta(archive_id, caller_scope(caller))
                 if meta_status != 200:
                     self._result(meta_status, meta if isinstance(meta, dict) else {"detail": "Timelapse not found"})
                     return True
@@ -20912,13 +21340,21 @@ class Handler(BaseHTTPRequestHandler):
                 if not res["allowed"]:
                     gate_failure(res)
                     return True
+                scope = caller_scope(res["caller"])
                 con = db_connect()
                 try:
                     arow = _archive_row(con, archive_id)
+                    visible = (arow is not None and
+                               (scope is None or _archive_allows_scope(con, archive_id, arow["printer_id"], scope)))
+                    whole_ok = (visible and (scope is None or
+                                             _archive_whole_in_scope(con, archive_id, arow["printer_id"], scope)))
                 finally:
                     con.close()
-                if arow is None:
+                if not visible:
                     self._error(404, "Archive not found")
+                    return True
+                if not whole_ok:
+                    self._error(403, _ARCHIVE_WHOLE_DETAIL)
                     return True
                 try:
                     length = int(self.headers.get("Content-Length", "0") or "0")
@@ -21014,7 +21450,7 @@ class Handler(BaseHTTPRequestHandler):
                 if upload is None or upload[0] is None or upload[1] is None:
                     self._error(400, "Invalid request body")
                     return True
-                self._result(*archive_upload_photo(archive_id, upload[1], upload[0]))
+                self._result(*archive_upload_photo(archive_id, upload[1], upload[0], caller_scope(caller)))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "f3d":
                 archive_id = int(segs[0])
@@ -21022,7 +21458,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                if visible_archive(archive_id, caller, read_all) is None:
+                if visible_archive(archive_id, caller, read_all, require_whole=True) is None:
                     return True
                 try:
                     length = int(self.headers.get("Content-Length", "0") or "0")
@@ -21141,20 +21577,28 @@ class Handler(BaseHTTPRequestHandler):
                     want = safe.rsplit(".3mf", 1)[0]
                     if want.endswith("_source"):
                         want = want[:-7]
+                scope = caller_scope(res["caller"])
                 con = db_connect()
                 try:
                     match = None
                     for sql, args in (
-                        ("SELECT id, print_name, filename, file_path, source_3mf_path FROM print_archives "
-                         "WHERE deleted_at IS NULL AND print_name = ? ORDER BY created_at DESC LIMIT 1", (want,)),
-                        ("SELECT id, print_name, filename, file_path, source_3mf_path FROM print_archives "
-                         "WHERE deleted_at IS NULL AND filename LIKE ? || '%' ORDER BY created_at DESC LIMIT 1",
-                         (want,)),
-                        ("SELECT id, print_name, filename, file_path, source_3mf_path FROM print_archives "
-                         "WHERE deleted_at IS NULL AND print_name LIKE '%' || ? || '%' "
-                         "ORDER BY created_at DESC LIMIT 1", (want,)),
+                        ("SELECT id, printer_id, print_name, filename, file_path, source_3mf_path "
+                         "FROM print_archives WHERE deleted_at IS NULL AND print_name = ? "
+                         "ORDER BY created_at DESC", (want,)),
+                        ("SELECT id, printer_id, print_name, filename, file_path, source_3mf_path "
+                         "FROM print_archives WHERE deleted_at IS NULL AND filename LIKE ? || '%' "
+                         "ORDER BY created_at DESC", (want,)),
+                        ("SELECT id, printer_id, print_name, filename, file_path, source_3mf_path "
+                         "FROM print_archives WHERE deleted_at IS NULL AND print_name LIKE '%' || ? || '%' "
+                         "ORDER BY created_at DESC", (want,)),
                     ):
-                        match = con.execute(sql, args).fetchone()
+                        for cand in con.execute(sql, args).fetchall():
+                            if (scope is not None
+                                    and not _archive_whole_in_scope(con, int(cand["id"]),
+                                                                    cand["printer_id"], scope)):
+                                continue
+                            match = cand
+                            break
                         if match is not None:
                             break
                     if match is None:
@@ -21186,7 +21630,7 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
-                if visible_archive(archive_id, caller, read_all) is None:
+                if visible_archive(archive_id, caller, read_all, require_whole=True) is None:
                     return True
                 try:
                     length = int(self.headers.get("Content-Length", "0") or "0")
@@ -21273,6 +21717,9 @@ class Handler(BaseHTTPRequestHandler):
                 if prefer is None:
                     self._error(422, "Invalid request")
                     return True
+                if printer_id is not None and not _printer_scope_allows(caller_scope(caller), printer_id):
+                    self._error(404, "Printer not found")
+                    return True
                 try:
                     length = int(self.headers.get("Content-Length", "0") or "0")
                 except ValueError:
@@ -21344,6 +21791,9 @@ class Handler(BaseHTTPRequestHandler):
                 if prefer is None:
                     self._error(422, "Invalid request")
                     return True
+                if printer_id is not None and not _printer_scope_allows(caller_scope(caller), printer_id):
+                    self._error(404, "Printer not found")
+                    return True
                 try:
                     length = int(self.headers.get("Content-Length", "0") or "0")
                 except ValueError:
@@ -21386,7 +21836,7 @@ class Handler(BaseHTTPRequestHandler):
                 caller, read_all = access
                 if visible_archive(archive_id, caller, read_all) is None:
                     return True
-                res_status, fav = archives_favorite(archive_id)
+                res_status, fav = archives_favorite(archive_id, caller_scope(caller))
                 self._result(res_status, fav)
                 if res_status == 200 and isinstance(fav, dict):
                     ws_broadcast_archive_updated(fav.get("printer_id"))
@@ -21416,7 +21866,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(new_name, str) or not new_name.strip():
                     self._error(400, "new_name is required")
                     return True
-                self._result(*archive_tag_rename(unquote(segs[1]), new_name.strip()))
+                self._result(*archive_tag_rename(unquote(segs[1]), new_name.strip(),
+                                                 caller_scope(res["caller"])))
                 return True
             self._error(404, "Not Found")
             return True
@@ -23445,6 +23896,12 @@ class Handler(BaseHTTPRequestHandler):
             mode, uid = _project_row_scope(caller, "archives:read_all", "archives:read_own")
             return {
                 "auth_enabled": bool(caller.get("auth_enabled")),
+                "has_user": bool(caller.get("has_user")),
+                "via_api_key": bool(caller.get("via_api_key")),
+                "via_jwt": bool(caller.get("via_jwt")),
+                "is_admin": bool(caller.get("is_admin")),
+                "api_key_id": caller.get("api_key_id"),
+                "username": caller.get("username", ""),
                 "user_id": uid,
                 "archives_read_all": mode == "all",
                 "archives_read_own": mode in ("all", "own"),

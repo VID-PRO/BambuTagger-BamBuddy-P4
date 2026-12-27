@@ -449,7 +449,19 @@ not in the public `/api/v1/settings` subset.
   history, todo, item routes, create/update/bulk/duplicate, batches, reorder/resume; model
   target/variant jobs are refused to restricted API keys) and WebSocket event delivery
   (per-printer events filtered by the token principal's scope, re-resolved per broadcast).
-  Remaining route families (archives, projects) are follow-up slices.
+  Archives are scoped too: lists/search/tags/duplicates/no-3MF-warning/export use
+  by-run visibility (archive printer NULL/in scope or a run on an in-scope printer),
+  detail/media routes answer `404 Archive not found` out of scope, scoped views show
+  the caller's latest in-scope run and hide out-of-scope finish photos/timelapse,
+  whole-archive changes (delete/PATCH non-file fields/project page/source/timelapse/
+  print-file/F3D) answer `403 This archive was also printed on printers outside your
+  access, so only someone who can see all of them can change or remove it`, and
+  stats/slim/prints/analysis/export/merge/recalculate-costs/backfill-hashes/upload and
+  upload-source enforce printer scope. Projects scope archive previews (strict archive
+  printer), archive/queue lists and timeline (by-run archive visibility, run/queue
+  printer scope), file-progress queue counts, BOM archive links and batch add/remove
+  links; project stats remain unscoped as upstream. All printer-scoped route families
+  are now enforced.
 - **Filament rules policies (#3522) are enforced**: `UserResponse.filament_policies` (JWT
   `/auth/me`, `/users` list/get/create/update, and API-key `/auth/me` using its owner) reports
   `null` when the user is admin or in no `restrict_filaments` group, else one

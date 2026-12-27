@@ -433,7 +433,566 @@ struct PrinterScopeFilter {
   bool allows_id(int64_t printer_id) const {
     return unrestricted || std::binary_search(ids.begin(), ids.end(), printer_id);
   }
+
+  std::string in_list() const {
+    std::string in = "(";
+    for (size_t i = 0; i < ids.size(); i++) {
+      if (i > 0) in += ",";
+      in += std::to_string(ids[i]);
+    }
+    in += ")";
+    return in;
+  }
+
+  std::string where_clause(const std::string &column, bool strict = false) const {
+    if (unrestricted) return "";
+    if (ids.empty()) return strict ? "1 = 0" : (column + " IS NULL");
+    const std::string in = column + " IN " + in_list();
+    if (strict) return in;
+    return "(" + column + " IS NULL OR " + in + ")";
+  }
+
+  // WHERE predicate for archive scope. by_runs includes archives with an
+  // in-scope print log run; table is a table prefix like "a.".
+  std::string archive_where_clause(const std::string &table, bool by_runs) const {
+    if (!by_runs) return where_clause(table + "printer_id", false);
+    if (unrestricted) return "";
+    if (ids.empty()) return "(" + table + "printer_id IS NULL)";
+    const std::string in = in_list();
+    const std::string archive_id = table.empty() ? "print_archives.id" : table + "id";
+    return "(" + table + "printer_id IS NULL OR " + table + "printer_id IN " + in +
+           " OR EXISTS (SELECT 1 FROM print_log_entries pl WHERE pl.archive_id = " + archive_id +
+           " AND pl.printer_id IS NOT NULL AND pl.printer_id IN " + in + "))";
+  }
+
+  // WHERE predicate for archives every print of which is in scope.
+  std::string archive_whole_where_clause(const std::string &table) const {
+    if (unrestricted) return "";
+    const std::string allowed = where_clause(table + "printer_id", false);
+    const std::string archive_id = table.empty() ? "print_archives.id" : table + "id";
+    std::string forbidden = "SELECT 1 FROM print_log_entries pl WHERE pl.archive_id = " + archive_id +
+                            " AND pl.printer_id IS NOT NULL";
+    if (!ids.empty()) forbidden += " AND pl.printer_id NOT IN " + in_list();
+    return "(" + allowed + " AND NOT EXISTS (" + forbidden + "))";
+  }
+
+  // Printed_in_scope: archive printer NULL/own, or any run on an in-scope printer.
+  bool archive_allows_locked(sqlite3 *db, int64_t archive_id, bool has_printer, int64_t printer_id) const {
+    if (unrestricted) return true;
+    if (!has_printer) return true;
+    if (std::binary_search(ids.begin(), ids.end(), printer_id)) return true;
+    if (ids.empty() || db == nullptr) return false;
+    sqlite3_stmt *st = nullptr;
+    const std::string sql = "SELECT 1 FROM print_log_entries WHERE archive_id = ?1 AND printer_id IS NOT NULL "
+                            "AND printer_id IN " + in_list() + " LIMIT 1;";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, archive_id);
+    const bool found = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    return found;
+  }
+
+  // Whole archive: archive printer allowed (NULL allowed) and every run's
+  // printer allowed (NULL allowed).
+  bool whole_in_scope_locked(sqlite3 *db, int64_t archive_id, bool has_printer, int64_t printer_id) const {
+    if (unrestricted) return true;
+    if (!allows_nullable(has_printer, printer_id)) return false;
+    if (db == nullptr) return false;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT printer_id FROM print_log_entries WHERE archive_id = ?1;", -1, &st, nullptr) !=
+        SQLITE_OK) {
+      return false;
+    }
+    sqlite3_bind_int64(st, 1, archive_id);
+    bool ok = true;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const bool r_has = sqlite3_column_type(st, 0) != SQLITE_NULL;
+      const int64_t r_pid = sqlite3_column_int64(st, 0);
+      if (!allows_nullable(r_has, r_pid)) {
+        ok = false;
+        break;
+      }
+    }
+    sqlite3_finalize(st);
+    return ok;
+  }
 };
+
+// ---- scoped archive views (#1727) ------------------------------------------
+
+struct ScopedRun {
+  int64_t id = 0;
+  bool has_printer = false;
+  int64_t printer_id = 0;
+  bool has_status = false;
+  std::string status;
+  bool has_started_at = false;
+  std::string started_at;
+  bool has_completed_at = false;
+  std::string completed_at;
+  bool has_created_at = false;
+  std::string created_at;
+  bool has_plate_id = false;
+  int64_t plate_id = 0;
+  bool has_failure_reason = false;
+  std::string failure_reason;
+  bool has_user_verdict = false;
+  std::string user_verdict;
+  bool has_user_verdict_source = false;
+  std::string user_verdict_source;
+  bool has_user_verdict_at = false;
+  std::string user_verdict_at;
+  bool has_confirm_requested = false;
+  bool confirm_requested = false;
+  bool has_photos = false;
+  std::string photos_raw;
+  bool has_timelapse_path = false;
+  std::string timelapse_path;
+  bool has_timelapse_baseline = false;
+  std::string timelapse_baseline;
+  bool has_energy_kwh = false;
+  double energy_kwh = 0.0;
+  bool has_energy_cost = false;
+  double energy_cost = 0.0;
+  bool has_wear_cost = false;
+  double wear_cost = 0.0;
+};
+
+std::string scoped_photo_str(const cJSON *it) {
+  if (it == nullptr || cJSON_IsNull(it)) return "None";
+  if (cJSON_IsString(it)) return it->valuestring != nullptr ? std::string(it->valuestring) : std::string();
+  if (cJSON_IsBool(it)) return cJSON_IsTrue(it) ? "True" : "False";
+  if (cJSON_IsNumber(it)) {
+    char buf[64];
+    const double d = it->valuedouble;
+    if (std::isfinite(d) && std::floor(d) == d && std::fabs(d) < 1e15) {
+      std::snprintf(buf, sizeof(buf), "%.0f", d);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%.15g", d);
+    }
+    return std::string(buf);
+  }
+  char *printed = cJSON_PrintUnformatted(it);
+  if (printed == nullptr) return std::string();
+  std::string out(printed);
+  cJSON_free(printed);
+  return out;
+}
+
+bool scoped_photos_from_text(const std::string &raw, std::vector<std::string> *out) {
+  out->clear();
+  cJSON *arr = cJSON_ParseWithLength(raw.data(), static_cast<int>(raw.size()));
+  if (arr == nullptr) return false;
+  if (!cJSON_IsArray(arr)) {
+    cJSON_Delete(arr);
+    return false;
+  }
+  const cJSON *it = nullptr;
+  cJSON_ArrayForEach(it, arr) out->push_back(scoped_photo_str(it));
+  cJSON_Delete(arr);
+  return true;
+}
+
+void load_scoped_runs_locked(sqlite3 *db, const std::vector<int64_t> &ids,
+                             std::map<int64_t, std::vector<ScopedRun>> *out) {
+  out->clear();
+  if (ids.empty() || db == nullptr) return;
+  std::string sql =
+      "SELECT id, archive_id, printer_id, status, started_at, completed_at, created_at, plate_id, failure_reason, "
+      "user_verdict, user_verdict_source, user_verdict_at, confirm_requested, photos, timelapse_path, "
+      "timelapse_baseline, energy_kwh, energy_cost, wear_cost FROM print_log_entries WHERE archive_id IN (";
+  for (size_t i = 0; i < ids.size(); i++) sql += i == 0 ? "?" : ",?";
+  sql += ") ORDER BY id;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return;
+  int idx = 1;
+  for (const int64_t id : ids) sqlite3_bind_int64(st, idx++, id);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    ScopedRun r;
+    r.id = sqlite3_column_int64(st, 0);
+    const int64_t archive_id = sqlite3_column_int64(st, 1);
+    r.has_printer = col_has(st, 2);
+    r.printer_id = sqlite3_column_int64(st, 2);
+    r.has_status = col_has(st, 3);
+    r.status = col_text(st, 3);
+    r.has_started_at = col_has(st, 4);
+    r.started_at = col_text(st, 4);
+    r.has_completed_at = col_has(st, 5);
+    r.completed_at = col_text(st, 5);
+    r.has_created_at = col_has(st, 6);
+    r.created_at = col_text(st, 6);
+    r.has_plate_id = col_has(st, 7);
+    r.plate_id = sqlite3_column_int64(st, 7);
+    r.has_failure_reason = col_has(st, 8);
+    r.failure_reason = col_text(st, 8);
+    r.has_user_verdict = col_has(st, 9);
+    r.user_verdict = col_text(st, 9);
+    r.has_user_verdict_source = col_has(st, 10);
+    r.user_verdict_source = col_text(st, 10);
+    r.has_user_verdict_at = col_has(st, 11);
+    r.user_verdict_at = col_text(st, 11);
+    r.has_confirm_requested = col_has(st, 12);
+    r.confirm_requested = sqlite3_column_int(st, 12) != 0;
+    r.has_photos = col_has(st, 13);
+    r.photos_raw = col_text(st, 13);
+    r.has_timelapse_path = col_has(st, 14);
+    r.timelapse_path = col_text(st, 14);
+    r.has_timelapse_baseline = col_has(st, 15);
+    r.timelapse_baseline = col_text(st, 15);
+    r.has_energy_kwh = col_has(st, 16);
+    r.energy_kwh = sqlite3_column_double(st, 16);
+    r.has_energy_cost = col_has(st, 17);
+    r.energy_cost = sqlite3_column_double(st, 17);
+    r.has_wear_cost = col_has(st, 18);
+    r.wear_cost = sqlite3_column_double(st, 18);
+    (*out)[archive_id].push_back(std::move(r));
+  }
+  sqlite3_finalize(st);
+}
+
+bool scoped_run_is_newer(const ScopedRun &a, const ScopedRun &b) {
+  if (a.has_started_at != b.has_started_at) return a.has_started_at;
+  const std::string a_when =
+      !a.started_at.empty() ? a.started_at : (!a.created_at.empty() ? a.created_at : std::string());
+  const std::string b_when =
+      !b.started_at.empty() ? b.started_at : (!b.created_at.empty() ? b.created_at : std::string());
+  if (a_when != b_when) return a_when > b_when;
+  return a.id > b.id;
+}
+
+struct ScopedArchiveView {
+  const ScopedRun *run = nullptr;
+  const ScopedRun *shown = nullptr;
+  std::set<std::string> hidden_photos;
+  bool has_hidden_timelapse = false;
+  std::string hidden_timelapse;
+};
+
+bool compute_scoped_archive_view(const cJSON *data, const std::vector<ScopedRun> &runs,
+                                 const PrinterScopeFilter &scope, ScopedArchiveView *view) {
+  *view = ScopedArchiveView{};
+  bool archive_has_printer = false;
+  int64_t archive_printer = 0;
+  const cJSON *pj = cJSON_GetObjectItemCaseSensitive(data, "printer_id");
+  if (pj != nullptr && cJSON_IsNumber(pj)) {
+    archive_has_printer = true;
+    archive_printer = static_cast<int64_t>(pj->valuedouble);
+  }
+  const bool archive_inside = scope.allows_nullable(archive_has_printer, archive_printer);
+  std::vector<const ScopedRun *> inside, outside;
+  for (const auto &r : runs) {
+    if (scope.allows_nullable(r.has_printer, r.printer_id)) inside.push_back(&r);
+    else outside.push_back(&r);
+  }
+  if (archive_inside && outside.empty()) return false;
+
+  std::set<std::string> shown_photos;
+  for (const ScopedRun *r : inside) {
+    if (!r->has_photos) continue;
+    std::vector<std::string> list;
+    if (!scoped_photos_from_text(r->photos_raw, &list)) continue;
+    for (const auto &p : list) shown_photos.insert(p);
+  }
+  for (const ScopedRun *r : outside) {
+    if (!r->has_photos) continue;
+    std::vector<std::string> list;
+    if (!scoped_photos_from_text(r->photos_raw, &list)) continue;
+    for (const auto &p : list) {
+      if (shown_photos.count(p) == 0) view->hidden_photos.insert(p);
+    }
+  }
+  if (!archive_inside) {
+    std::set<std::string> on_runs;
+    for (const auto &r : runs) {
+      if (!r.has_photos) continue;
+      std::vector<std::string> list;
+      if (!scoped_photos_from_text(r.photos_raw, &list)) continue;
+      for (const auto &p : list) on_runs.insert(p);
+    }
+    std::vector<std::string> archive_photos;
+    const cJSON *photos_j = cJSON_GetObjectItemCaseSensitive(data, "photos");
+    if (photos_j != nullptr && cJSON_IsArray(photos_j)) {
+      const cJSON *it = nullptr;
+      cJSON_ArrayForEach(it, photos_j) archive_photos.push_back(scoped_photo_str(it));
+    }
+    for (const auto &p : archive_photos) {
+      if (on_runs.count(p) == 0 && p.rfind("finish_", 0) == 0) view->hidden_photos.insert(p);
+    }
+  }
+
+  const cJSON *tj = cJSON_GetObjectItemCaseSensitive(data, "timelapse_path");
+  const bool has_archive_timelapse =
+      tj != nullptr && cJSON_IsString(tj) && tj->valuestring != nullptr && tj->valuestring[0] != '\0';
+  if (has_archive_timelapse) {
+    const std::string archive_timelapse = tj->valuestring;
+    bool any_holder = false, any_holder_allowed = false;
+    for (const auto &r : runs) {
+      if (r.has_timelapse_path && r.timelapse_path == archive_timelapse) {
+        any_holder = true;
+        if (scope.allows_nullable(r.has_printer, r.printer_id)) any_holder_allowed = true;
+      }
+    }
+    if (any_holder) {
+      if (!any_holder_allowed) {
+        view->has_hidden_timelapse = true;
+        view->hidden_timelapse = archive_timelapse;
+      }
+    } else if (!archive_inside) {
+      view->has_hidden_timelapse = true;
+      view->hidden_timelapse = archive_timelapse;
+    }
+  }
+
+  std::vector<const ScopedRun *> all;
+  all.reserve(runs.size());
+  for (const auto &r : runs) all.push_back(&r);
+  auto latest = [](const std::vector<const ScopedRun *> &of) -> const ScopedRun * {
+    const ScopedRun *best = nullptr;
+    for (const ScopedRun *r : of) {
+      if (best == nullptr || scoped_run_is_newer(*r, *best)) best = r;
+    }
+    return best;
+  };
+  const ScopedRun *newest = all.empty() ? nullptr : latest(all);
+  const ScopedRun *run = nullptr;
+  const ScopedRun *shown = nullptr;
+  const bool newest_allowed =
+      newest == nullptr || scope.allows_nullable(newest->has_printer, newest->printer_id);
+  if (!archive_inside || (newest != nullptr && !newest_allowed)) {
+    std::vector<const ScopedRun *> theirs;
+    for (const auto &r : runs) {
+      if (r.has_printer && scope.allows_id(r.printer_id)) theirs.push_back(&r);
+    }
+    if (!theirs.empty()) {
+      run = latest(theirs);
+      shown = run;
+    }
+  } else if (newest != nullptr) {
+    shown = newest;
+  }
+  view->run = run;
+  view->shown = shown;
+  return true;
+}
+
+void archive_json_replace(cJSON *o, const char *key, cJSON *item) {
+  cJSON_DeleteItemFromObjectCaseSensitive(o, key);
+  if (item != nullptr) cJSON_AddItemToObject(o, key, item);
+  else cJSON_AddNullToObject(o, key);
+}
+void archive_json_set_null(cJSON *o, const char *key) { archive_json_replace(o, key, nullptr); }
+void archive_json_set_number(cJSON *o, const char *key, double v) {
+  archive_json_replace(o, key, cJSON_CreateNumber(v));
+}
+void archive_json_set_bool(cJSON *o, const char *key, bool v) {
+  archive_json_replace(o, key, cJSON_CreateBool(v ? 1 : 0));
+}
+void archive_json_set_string(cJSON *o, const char *key, const std::string &v) {
+  archive_json_replace(o, key, cJSON_CreateString(v.c_str()));
+}
+void archive_json_set_string_array(cJSON *o, const char *key, const std::vector<std::string> &values) {
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) {
+    archive_json_set_null(o, key);
+    return;
+  }
+  for (const auto &v : values) {
+    cJSON *it = cJSON_CreateString(v.c_str());
+    if (it != nullptr) cJSON_AddItemToArray(arr, it);
+  }
+  archive_json_replace(o, key, arr);
+}
+
+void apply_scoped_archive_view(cJSON *data, const ScopedArchiveView &view) {
+  if (view.run != nullptr) {
+    const ScopedRun &r = *view.run;
+    archive_json_set_number(data, "run_id", static_cast<double>(r.id));
+    if (r.has_printer) archive_json_set_number(data, "printer_id", static_cast<double>(r.printer_id));
+    if (r.has_status) archive_json_set_string(data, "status", r.status); else archive_json_set_null(data, "status");
+    if (r.has_started_at) archive_json_set_string(data, "started_at", to_iso_datetime(r.started_at));
+    else archive_json_set_null(data, "started_at");
+    if (r.has_completed_at) archive_json_set_string(data, "completed_at", to_iso_datetime(r.completed_at));
+    else archive_json_set_null(data, "completed_at");
+    if (r.has_plate_id) archive_json_set_number(data, "plate_id", static_cast<double>(r.plate_id));
+    if (r.has_failure_reason) archive_json_set_string(data, "failure_reason", r.failure_reason);
+    else archive_json_set_null(data, "failure_reason");
+    if (r.has_user_verdict) archive_json_set_string(data, "user_verdict", r.user_verdict);
+    else archive_json_set_null(data, "user_verdict");
+    if (r.has_user_verdict_source) archive_json_set_string(data, "user_verdict_source", r.user_verdict_source);
+    else archive_json_set_null(data, "user_verdict_source");
+    if (r.has_user_verdict_at) archive_json_set_string(data, "user_verdict_at", to_iso_datetime(r.user_verdict_at));
+    else archive_json_set_null(data, "user_verdict_at");
+    if (r.has_confirm_requested) archive_json_set_bool(data, "confirm_requested", r.confirm_requested);
+    const bool owns_media = r.has_photos || r.has_timelapse_path || r.has_timelapse_baseline;
+    if (owns_media) {
+      if (r.has_timelapse_path) archive_json_set_string(data, "timelapse_path", r.timelapse_path);
+      else archive_json_set_null(data, "timelapse_path");
+    }
+    if (r.has_photos) {
+      std::vector<std::string> photos;
+      const bool valid = scoped_photos_from_text(r.photos_raw, &photos);
+      if (valid && !photos.empty()) archive_json_set_string_array(data, "photos", photos);
+      else archive_json_set_null(data, "photos");
+    }
+  }
+  archive_json_set_null(data, "actual_time_seconds");
+  archive_json_set_null(data, "time_estimate_seconds");
+  archive_json_set_null(data, "time_accuracy");
+  if (view.shown != nullptr && view.shown->has_energy_kwh) {
+    archive_json_set_number(data, "energy_kwh", view.shown->energy_kwh);
+  } else {
+    archive_json_set_null(data, "energy_kwh");
+  }
+  if (view.shown != nullptr && view.shown->has_energy_cost) {
+    archive_json_set_number(data, "energy_cost", view.shown->energy_cost);
+  } else {
+    archive_json_set_null(data, "energy_cost");
+  }
+  if (view.shown != nullptr && view.shown->has_wear_cost) {
+    archive_json_set_number(data, "wear_cost", view.shown->wear_cost);
+  } else {
+    archive_json_set_null(data, "wear_cost");
+  }
+  if (view.has_hidden_timelapse) {
+    const cJSON *tj = cJSON_GetObjectItemCaseSensitive(data, "timelapse_path");
+    if (tj != nullptr && cJSON_IsString(tj) && tj->valuestring != nullptr &&
+        view.hidden_timelapse == tj->valuestring) {
+      archive_json_set_null(data, "timelapse_path");
+    }
+    int timelapse_count = 0;
+    const cJSON *tc = cJSON_GetObjectItemCaseSensitive(data, "timelapse_count");
+    if (tc != nullptr && cJSON_IsNumber(tc)) timelapse_count = static_cast<int>(tc->valuedouble);
+    archive_json_set_number(data, "timelapse_count", static_cast<double>(timelapse_count > 0 ? timelapse_count - 1 : 0));
+  }
+  const cJSON *photos = cJSON_GetObjectItemCaseSensitive(data, "photos");
+  if (photos != nullptr && cJSON_IsArray(photos) && cJSON_GetArraySize(photos) > 0) {
+    std::vector<std::string> kept;
+    const cJSON *it = nullptr;
+    cJSON_ArrayForEach(it, photos) {
+      const std::string p = scoped_photo_str(it);
+      if (view.hidden_photos.count(p) == 0) kept.push_back(p);
+    }
+    if (!kept.empty()) archive_json_set_string_array(data, "photos", kept);
+    else archive_json_set_null(data, "photos");
+  }
+}
+
+cJSON *archive_json_with_runs_locked(const ArchiveRow &a, const std::vector<ScopedRun> &runs,
+                                     const PrinterScopeFilter &scope) {
+  cJSON *o = archive_to_json(a);
+  if (o == nullptr) return nullptr;
+  if (scope.unrestricted) return o;
+  ScopedArchiveView view;
+  if (compute_scoped_archive_view(o, runs, scope, &view)) apply_scoped_archive_view(o, view);
+  return o;
+}
+
+cJSON *scoped_archive_json_locked(sqlite3 *db, const ArchiveRow &a, const PrinterScopeFilter &scope) {
+  if (scope.unrestricted) return archive_to_json(a);
+  std::map<int64_t, std::vector<ScopedRun>> runs_map;
+  load_scoped_runs_locked(db, {a.id}, &runs_map);
+  static const std::vector<ScopedRun> kEmptyRuns;
+  const auto it = runs_map.find(a.id);
+  const std::vector<ScopedRun> &runs = it != runs_map.end() ? it->second : kEmptyRuns;
+  return archive_json_with_runs_locked(a, runs, scope);
+}
+
+cJSON *scoped_archive_rows_json_locked(sqlite3 *db, const std::vector<ArchiveRow> &rows,
+                                       const PrinterScopeFilter &scope) {
+  cJSON *arr = cJSON_CreateArray();
+  if (arr == nullptr) return nullptr;
+  if (scope.unrestricted) {
+    for (const auto &a : rows) {
+      cJSON *o = archive_to_json(a);
+      if (o != nullptr) cJSON_AddItemToArray(arr, o);
+    }
+    return arr;
+  }
+  std::vector<int64_t> ids;
+  ids.reserve(rows.size());
+  for (const auto &a : rows) ids.push_back(a.id);
+  std::map<int64_t, std::vector<ScopedRun>> runs_map;
+  load_scoped_runs_locked(db, ids, &runs_map);
+  static const std::vector<ScopedRun> kEmptyRuns;
+  for (const auto &a : rows) {
+    const auto it = runs_map.find(a.id);
+    const std::vector<ScopedRun> &runs = it != runs_map.end() ? it->second : kEmptyRuns;
+    cJSON *o = archive_json_with_runs_locked(a, runs, scope);
+    if (o != nullptr) cJSON_AddItemToArray(arr, o);
+  }
+  return arr;
+}
+
+struct ScopedMediaInfo {
+  std::set<std::string> hidden_photos;
+  bool has_hidden_timelapse = false;
+  std::string hidden_timelapse;
+};
+
+// Whether the archive's video (or photo) belongs to an out-of-scope print.
+bool archive_media_info_locked(sqlite3 *db, const ArchiveRow &a, const PrinterScopeFilter &scope,
+                               ScopedMediaInfo *info) {
+  *info = ScopedMediaInfo{};
+  if (scope.unrestricted) return false;
+  cJSON *data = archive_to_json(a);
+  if (data == nullptr) return false;
+  std::map<int64_t, std::vector<ScopedRun>> runs_map;
+  load_scoped_runs_locked(db, {a.id}, &runs_map);
+  bool has = false;
+  ScopedArchiveView view;
+  {
+    static const std::vector<ScopedRun> kEmptyRuns;
+    const auto it = runs_map.find(a.id);
+    const std::vector<ScopedRun> &runs = it != runs_map.end() ? it->second : kEmptyRuns;
+    has = compute_scoped_archive_view(data, runs, scope, &view);
+    if (has) {
+      info->hidden_photos = view.hidden_photos;
+      info->has_hidden_timelapse = view.has_hidden_timelapse;
+      info->hidden_timelapse = view.hidden_timelapse;
+    }
+  }
+  cJSON_Delete(data);
+  return has;
+}
+
+bool archive_photo_hidden_locked(sqlite3 *db, const ArchiveRow &a, const PrinterScopeFilter &scope,
+                                 const std::string &photo) {
+  ScopedMediaInfo info;
+  if (!archive_media_info_locked(db, a, scope, &info)) return false;
+  return info.hidden_photos.count(photo) != 0;
+}
+
+bool archive_timelapse_hidden_locked(sqlite3 *db, const ArchiveRow &a, const PrinterScopeFilter &scope) {
+  ScopedMediaInfo info;
+  if (!archive_media_info_locked(db, a, scope, &info)) return false;
+  return info.has_hidden_timelapse && !a.timelapse_path.empty() && info.hidden_timelapse == a.timelapse_path;
+}
+
+std::vector<std::string> archive_visible_photos_locked(sqlite3 *db, const ArchiveRow &a,
+                                                       const PrinterScopeFilter &scope) {
+  std::vector<std::string> photos;
+  scoped_photos_from_text(a.photos, &photos);
+  if (scope.unrestricted || photos.empty()) return photos;
+  ScopedMediaInfo info;
+  if (!archive_media_info_locked(db, a, scope, &info)) return photos;
+  std::vector<std::string> out;
+  for (const auto &p : photos) {
+    if (info.hidden_photos.count(p) == 0) out.push_back(p);
+  }
+  return out;
+}
+
+cJSON *archive_return_scoped_json_locked(sqlite3 *db, int64_t archive_id, const PrinterScopeFilter &scope,
+                                         int *status) {
+  ArchiveRow a;
+  if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+  if (!scope.archive_allows_locked(db, archive_id, a.has_printer, a.printer_id)) {
+    return status_error(404, "Archive not found", status);
+  }
+  cJSON *o = scoped_archive_json_locked(db, a, scope);
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
 
 }  // namespace
 
@@ -510,28 +1069,32 @@ esp_err_t bam_archives_init(const char *data_dir) {
 }
 
 cJSON *bam_archives_list_json(bool has_printer_filter, int64_t printer_id, int64_t owner_user_id, int limit,
-                              int offset, int *status) {
+                              int offset, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (limit < 1 || limit > 500 || offset < 0) return status_error(422, "Invalid request", status);
   const bool owner_filter = owner_user_id > 0;
-  cJSON *arr = cJSON_CreateArray();
-  if (arr == nullptr) return nullptr;
+  cJSON *arr = nullptr;
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
     std::string sql = std::string("SELECT ") + kArchiveCols + " FROM print_archives WHERE deleted_at IS NULL ";
     int idx = 1;
     const int printer_param = has_printer_filter ? idx++ : 0;
     if (has_printer_filter) sql += "AND printer_id = ?" + std::to_string(printer_param) + " ";
     const int owner_param = owner_filter ? idx++ : 0;
     if (owner_filter) sql += "AND created_by_id = ?" + std::to_string(owner_param) + " ";
+    const std::string scope_clause = scope.archive_where_clause("", true);
+    if (!scope_clause.empty()) sql += "AND " + scope_clause + " ";
     const int limit_param = idx++;
     const int offset_param = idx++;
     sql += "ORDER BY created_at DESC, id DESC LIMIT ?" + std::to_string(limit_param) + " OFFSET ?" +
            std::to_string(offset_param) + ";";
     sqlite3_stmt *st = nullptr;
+    std::vector<ArchiveRow> rows;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
       if (has_printer_filter) sqlite3_bind_int64(st, printer_param, printer_id);
       if (owner_filter) sqlite3_bind_int64(st, owner_param, owner_user_id);
@@ -540,11 +1103,13 @@ cJSON *bam_archives_list_json(bool has_printer_filter, int64_t printer_id, int64
       while (sqlite3_step(st) == SQLITE_ROW) {
         ArchiveRow a;
         load_archive_row(st, a);
-        cJSON_AddItemToArray(arr, archive_to_json(a));
+        rows.push_back(std::move(a));
       }
       sqlite3_finalize(st);
     }
+    arr = scoped_archive_rows_json_locked(db, rows, scope);
   }
+  if (arr == nullptr) return nullptr;
   if (status != nullptr) *status = 200;
   return arr;
 }
@@ -562,19 +1127,105 @@ cJSON *bam_archives_get_json(int64_t archive_id, int *status) {
   return o;
 }
 
+cJSON *bam_archives_get_scoped_json(int64_t archive_id, const bam_auth_caller_t *caller, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
+  return archive_return_scoped_json_locked(db, archive_id, scope, status);
+}
+
+cJSON *bam_archives_get_with_alias_scoped_json(int64_t archive_id, const bam_auth_caller_t *caller, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
+  ArchiveRow a;
+  if (load_archive_by_id_locked(archive_id, a)) {
+    if (!scope.archive_allows_locked(db, archive_id, a.has_printer, a.printer_id)) {
+      return status_error(404, "Archive not found", status);
+    }
+    cJSON *o = scoped_archive_json_locked(db, a, scope);
+    if (o != nullptr && status != nullptr) *status = 200;
+    return o;
+  }
+  bool active = false;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM print_archives WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", -1, &st,
+                           nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, archive_id);
+      active = sqlite3_step(st) == SQLITE_ROW;
+      sqlite3_finalize(st);
+    }
+  }
+  if (active) return status_error(404, "Archive not found", status);
+  int64_t target = 0;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT archive_id FROM archive_aliases WHERE merged_archive_id = ?1 LIMIT 1;", -1, &st,
+                           nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(st, 1, archive_id);
+      if (sqlite3_step(st) == SQLITE_ROW) target = sqlite3_column_int64(st, 0);
+      sqlite3_finalize(st);
+    }
+  }
+  if (target <= 0) return status_error(404, "Archive not found", status);
+  return archive_return_scoped_json_locked(db, target, scope, status);
+}
+
+bool bam_archives_whole_scope_allows(int64_t archive_id, const bam_auth_caller_t *caller) {
+  if (!s_initialized) return false;
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return false;
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
+  if (scope.unrestricted) return true;
+  ArchiveRow a;
+  if (!load_archive_by_id_locked(archive_id, a)) return false;
+  return scope.whole_in_scope_locked(db, archive_id, a.has_printer, a.printer_id);
+}
+
+bool bam_archives_caller_printer_allowed(const bam_auth_caller_t *caller, bool has_printer, int64_t printer_id) {
+  if (!s_initialized) return true;
+  bam_auth_caller_t empty = {};
+  const bam_auth_caller_t *effective = caller != nullptr ? caller : &empty;
+  if (!effective->auth_enabled) return true;
+  DbLock lock;
+  if (bam_storage_db() == nullptr) return true;
+  PrinterScopeFilter scope;
+  scope.load_locked(effective);
+  if (scope.unrestricted) return true;
+  if (!has_printer) return true;
+  return scope.allows_id(printer_id);
+}
+
 cJSON *bam_archives_search_json(const char *q, bool has_printer_filter, int64_t printer_id, bool has_project_filter,
                                 int64_t project_id, const char *status_filter, int64_t owner_user_id, int limit,
-                                int offset, int *status) {
+                                int offset, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   const bool owner_filter = owner_user_id != 0;
   const std::string pattern = std::string("%") + (q != nullptr ? q : "") + "%";
-  cJSON *arr = cJSON_CreateArray();
-  if (arr == nullptr) return nullptr;
+  cJSON *arr = nullptr;
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
+    if (has_printer_filter && !scope.allows_id(printer_id)) {
+      arr = cJSON_CreateArray();
+      if (arr != nullptr && status != nullptr) *status = 200;
+      return arr;
+    }
     std::string sql = std::string("SELECT ") + kArchiveCols + " FROM print_archives WHERE deleted_at IS NULL AND ("
                       "LOWER(COALESCE(print_name, '')) LIKE LOWER(?1) OR "
                       "LOWER(COALESCE(filename, '')) LIKE LOWER(?1) OR "
@@ -591,11 +1242,14 @@ cJSON *bam_archives_search_json(const char *q, bool has_printer_filter, int64_t 
     if (status_filter != nullptr) sql += "AND status = ?" + std::to_string(status_param) + " ";
     const int owner_param = owner_filter ? ++idx : 0;
     if (owner_filter) sql += "AND created_by_id = ?" + std::to_string(owner_param) + " ";
+    const std::string scope_clause = scope.archive_where_clause("", true);
+    if (!scope_clause.empty()) sql += "AND " + scope_clause + " ";
     const int limit_param = ++idx;
     const int offset_param = ++idx;
     sql += "ORDER BY created_at DESC, id DESC LIMIT ?" + std::to_string(limit_param) + " OFFSET ?" +
            std::to_string(offset_param) + ";";
     sqlite3_stmt *st = nullptr;
+    std::vector<ArchiveRow> rows;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
       sqlite3_bind_text(st, 1, pattern.c_str(), static_cast<int>(pattern.size()), SQLITE_TRANSIENT);
       if (has_printer_filter) sqlite3_bind_int64(st, printer_param, printer_id);
@@ -607,11 +1261,13 @@ cJSON *bam_archives_search_json(const char *q, bool has_printer_filter, int64_t 
       while (sqlite3_step(st) == SQLITE_ROW) {
         ArchiveRow a;
         load_archive_row(st, a);
-        cJSON_AddItemToArray(arr, archive_to_json(a));
+        rows.push_back(std::move(a));
       }
       sqlite3_finalize(st);
     }
+    arr = scoped_archive_rows_json_locked(db, rows, scope);
   }
+  if (arr == nullptr) return nullptr;
   if (status != nullptr) *status = 200;
   return arr;
 }
@@ -639,7 +1295,7 @@ cJSON *bam_archives_rebuild_search_index_json(int *status) {
   return o;
 }
 
-cJSON *bam_archives_backfill_hashes_json(int *status) {
+cJSON *bam_archives_backfill_hashes_json(const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   cJSON *errors = cJSON_CreateArray();
@@ -652,9 +1308,14 @@ cJSON *bam_archives_backfill_hashes_json(int *status) {
       cJSON_Delete(errors);
       return status_error(503, kStorageNotReadyDetail, status);
     }
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
+    std::string where = "content_hash IS NULL";
+    const std::string scope_clause = scope.archive_where_clause("", true);
+    if (!scope_clause.empty()) where += " AND " + scope_clause;
+    const std::string sql = "SELECT id, file_path FROM print_archives WHERE " + where + " ORDER BY id;";
     sqlite3_stmt *st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT id, file_path FROM print_archives WHERE content_hash IS NULL ORDER BY id;", -1,
-                           &st, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
       cJSON_Delete(errors);
       return status_error(500, "Failed to backfill content hashes", status);
     }
@@ -936,8 +1597,8 @@ const ExportFieldDef *export_find_field(const std::string &name) {
 cJSON *bam_archives_export_csv_json(const char *format, const char *fields_csv, bool has_printer, int64_t printer_id,
                                     bool has_project, int64_t project_id, const char *status_filter,
                                     const char *date_from, const char *date_to, const char *search,
-                                    int64_t owner_user_id, std::string *csv_out, std::string *filename_out,
-                                    int *status) {
+                                    int64_t owner_user_id, const bam_auth_caller_t *caller, std::string *csv_out,
+                                    std::string *filename_out, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   const std::string fmt = format != nullptr ? format : "csv";
@@ -1054,6 +1715,10 @@ cJSON *bam_archives_export_csv_json(const char *format, const char *fields_csv, 
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
+    const std::string scope_clause = scope.archive_where_clause("a.", true);
+    if (!scope_clause.empty()) sql += " AND " + scope_clause;
     for (const auto &f : fields) {
       if (!out.empty()) out += ",";
       out += export_csv_cell(f->label);
@@ -1327,15 +1992,18 @@ bool compare_is_numeric_field(const std::string &f) {
 
 }  // namespace
 
-cJSON *bam_archives_compare_json(const int64_t *ids, size_t count, int64_t owner_user_id, int *status) {
+cJSON *bam_archives_compare_json(const int64_t *ids, size_t count, int64_t owner_user_id,
+                                 const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (ids == nullptr || count == 0) return status_error(400, "At least 2 archives required for comparison", status);
   std::vector<CompareArchive> rows;
+  PrinterScopeFilter scope;
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    scope.load_locked(caller);
     std::string sql =
         "SELECT id, print_name, filename, status, printer_id, filament_type, created_by_id, deleted_at, "
         "layer_height, nozzle_diameter, bed_temperature, nozzle_temperature, filament_used_grams, "
@@ -1417,6 +2085,20 @@ cJSON *bam_archives_compare_json(const int64_t *ids, size_t count, int64_t owner
         if (a.id == ids[i]) found = true;
       }
       if (!found) return status_error(404, "Archive not found", status);
+    }
+  }
+  if (!scope.unrestricted) {
+    for (size_t i = 0; i < count; i++) {
+      const CompareArchive *found = nullptr;
+      for (const auto &a : rows) {
+        if (a.id == ids[i]) {
+          found = &a;
+          break;
+        }
+      }
+      if (found == nullptr || !scope.allows_nullable(found->has_printer, found->printer_id)) {
+        return status_error(404, "Archive not found", status);
+      }
     }
   }
   // Match Python len(archives) != len(archive_ids) (duplicates count).
@@ -1604,7 +2286,8 @@ std::string run_iso_text(const std::string &raw) {
   return s;
 }
 
-cJSON *runs_json_from_rows(int64_t archive_id, sqlite3 *db, const ArchiveRow &archive, int *status) {
+cJSON *runs_json_from_rows(int64_t archive_id, sqlite3 *db, const ArchiveRow &archive,
+                           const PrinterScopeFilter &scope, int *status) {
   std::set<std::string> archive_photos;
   {
     cJSON *arr = archive.has_photos && !archive.photos.empty()
@@ -1618,15 +2301,17 @@ cJSON *runs_json_from_rows(int64_t archive_id, sqlite3 *db, const ArchiveRow &ar
     }
     if (arr != nullptr) cJSON_Delete(arr);
   }
-  const char *sql =
+  std::string sql =
       "SELECT id, archive_id, queue_item_id, print_name, plate_id, printer_name, printer_id, status, started_at, "
       "completed_at, duration_seconds, filament_type, filament_color, filament_used_grams, cost, energy_kwh, "
       "energy_cost, wear_cost, failure_reason, user_verdict, user_verdict_source, confirm_requested, "
       "duration_unmeasured, quantity, notes, photos, timelapse_path, thumbnail_path, created_by_id, "
-      "created_by_username, created_at FROM print_log_entries WHERE archive_id = ?1 AND status != 'running' "
-      "ORDER BY started_at DESC, id DESC;";
+      "created_by_username, created_at FROM print_log_entries WHERE archive_id = ?1 AND status != 'running'";
+  const std::string run_scope = scope.where_clause("printer_id", false);
+  if (!run_scope.empty()) sql += " AND " + run_scope;
+  sql += " ORDER BY started_at DESC, id DESC;";
   sqlite3_stmt *st = nullptr;
-  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
     return status_error(500, "Failed to load archive runs", status);
   }
   sqlite3_bind_int64(st, 1, archive_id);
@@ -1752,15 +2437,17 @@ cJSON *runs_json_from_rows(int64_t archive_id, sqlite3 *db, const ArchiveRow &ar
 
 }  // namespace
 
-cJSON *bam_archives_runs_json(int64_t archive_id, int *status) {
+cJSON *bam_archives_runs_json(int64_t archive_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   ArchiveRow archive;
   if (!load_archive_by_id_locked(archive_id, archive)) return status_error(404, "Archive not found", status);
-  return runs_json_from_rows(archive_id, db, archive, status);
+  return runs_json_from_rows(archive_id, db, archive, scope, status);
 }
 
 namespace {
@@ -2073,7 +2760,8 @@ bool prints_day_bounds(const char *date_raw, bool is_end, std::string *out) {
 }  // namespace
 
 bool bam_archives_run_timelapse(int64_t archive_id, int64_t run_id, std::string *bytes, std::string *content_type,
-                                std::string *download_filename, int64_t *mtime_out, int *status) {
+                                std::string *download_filename, int64_t *mtime_out, const bam_auth_caller_t *caller,
+                                int *status) {
   if (status != nullptr) *status = 404;
   if (!s_initialized) {
     if (status != nullptr) *status = 503;
@@ -2103,18 +2791,24 @@ bool bam_archives_run_timelapse(int64_t archive_id, int64_t run_id, std::string 
       if (status != nullptr) *status = 503;
       return false;
     }
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
     sqlite3_stmt *st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT archive_id, timelapse_path FROM print_log_entries WHERE id = ?1 AND "
-                               "status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT archive_id, timelapse_path, printer_id FROM print_log_entries WHERE id = ?1 "
+                               "AND status != 'running';", -1, &st, nullptr) != SQLITE_OK) {
       return false;
     }
     sqlite3_bind_int64(st, 1, run_id);
     if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_type(st, 0) != SQLITE_NULL &&
         sqlite3_column_int64(st, 0) == archive_id) {
-      found_run = true;
-      if (sqlite3_column_type(st, 1) != SQLITE_NULL) {
-        const unsigned char *t = sqlite3_column_text(st, 1);
-        rel.assign(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 1)));
+      const bool run_has_printer = sqlite3_column_type(st, 2) != SQLITE_NULL;
+      const int64_t run_printer = sqlite3_column_int64(st, 2);
+      if (scope.allows_nullable(run_has_printer, run_printer)) {
+        found_run = true;
+        if (sqlite3_column_type(st, 1) != SQLITE_NULL) {
+          const unsigned char *t = sqlite3_column_text(st, 1);
+          rel.assign(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 1)));
+        }
       }
     }
     sqlite3_finalize(st);
@@ -2149,10 +2843,26 @@ bool bam_archives_run_timelapse(int64_t archive_id, int64_t run_id, std::string 
 }
 
 cJSON *bam_archives_prints_json(const char *date_from, const char *date_to, bool has_printer, int64_t printer_id,
-                                int limit, int offset, int64_t owner_user_id, int *status) {
+                                int limit, int offset, int64_t owner_user_id, const bam_auth_caller_t *caller,
+                                int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (limit < 1 || limit > 1000 || offset < 0) return status_error(422, "Invalid request", status);
+  PrinterScopeFilter scope;
+  {
+    DbLock lock;
+    if (bam_storage_db() == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    scope.load_locked(caller);
+  }
+  if (has_printer && !scope.allows_id(printer_id)) {
+    cJSON *empty = cJSON_CreateObject();
+    if (empty == nullptr) return nullptr;
+    cJSON_AddItemToObject(empty, "items", cJSON_CreateArray());
+    cJSON_AddNumberToObject(empty, "total", 0);
+    cJSON_AddItemToObject(empty, "deleted_archive_ids", cJSON_CreateArray());
+    if (status != nullptr) *status = 200;
+    return empty;
+  }
   std::string from_sql, to_sql;
   if (!prints_day_bounds(date_from, false, &from_sql) || !prints_day_bounds(date_to, true, &to_sql)) {
     return status_error(422, "Invalid request", status);
@@ -2179,6 +2889,10 @@ cJSON *bam_archives_prints_json(const char *date_from, const char *date_to, bool
       where += " AND a.created_by_id = ?";
       binds.push_back({true, owner_user_id, ""});
     }
+    const std::string archive_clause = scope.archive_where_clause("a.", true);
+    if (!archive_clause.empty()) where += " AND " + archive_clause;
+    const std::string run_clause = scope.where_clause("e.printer_id", false);
+    if (!run_clause.empty()) where += " AND " + run_clause;
     if (has_printer) {
       where += " AND e.printer_id = ?";
       binds.push_back({true, printer_id, ""});
@@ -2226,7 +2940,8 @@ cJSON *bam_archives_prints_json(const char *date_from, const char *date_to, bool
 }
 
 cJSON *bam_archives_slim_json(const char *date_from, const char *date_to, bool has_created_by,
-                              int64_t created_by_id, int limit, int offset, int *status) {
+                              int64_t created_by_id, int limit, int offset, const bam_auth_caller_t *caller,
+                              int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (limit > 50000) return status_error(422, "Invalid request", status);
@@ -2271,6 +2986,10 @@ cJSON *bam_archives_slim_json(const char *date_from, const char *date_to, bool h
       where += " AND e.created_by_id = ?";
       binds.push_back({true, created_by_id, ""});
     }
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
+    const std::string run_scope = scope.where_clause("e.printer_id", false);
+    if (!run_scope.empty()) where += " AND " + run_scope;
     const std::string sql =
         "SELECT e.printer_id, e.print_name, a.print_time_seconds, e.started_at, e.completed_at, "
         "e.duration_seconds, e.filament_used_grams, e.filament_type, e.filament_color, e.status, e.cost, "
@@ -2364,9 +3083,15 @@ cJSON *bam_archives_slim_json(const char *date_from, const char *date_to, bool h
 cJSON *bam_archives_failure_analysis_json(bool has_days, int64_t days, const char *date_from, const char *date_to,
                                           bool has_printer, int64_t printer_id, bool has_project,
                                           int64_t project_id, bool has_created_by, int64_t created_by_id,
-                                          int *status) {
+                                          const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  {
+    DbLock lock;
+    if (bam_storage_db() == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    scope.load_locked(caller);
+  }
   struct Bind {
     bool is_int;
     int64_t i;
@@ -2429,6 +3154,8 @@ cJSON *bam_archives_failure_analysis_json(bool has_days, int64_t days, const cha
       non_binds.push_back({true, created_by_id, ""});
     }
   }
+  const std::string scope_clause = scope.where_clause("printer_id", false);
+  if (!scope_clause.empty()) non_where += " AND " + scope_clause;
   std::string base_where = non_where;
   std::vector<Bind> base_binds = non_binds;
   int64_t effective_days = 30;
@@ -2671,14 +3398,14 @@ cJSON *bam_archives_failure_analysis_json(bool has_days, int64_t days, const cha
 
 cJSON *bam_archives_stats_export_csv_json(const char *format, int64_t days, bool has_printer, int64_t printer_id,
                                           bool has_project, int64_t project_id, bool has_created_by,
-                                          int64_t created_by_id, std::string *csv_out, std::string *filename_out,
-                                          int *status) {
+                                          int64_t created_by_id, const bam_auth_caller_t *caller,
+                                          std::string *csv_out, std::string *filename_out, int *status) {
   if (status != nullptr) *status = 500;
   const std::string fmt = format != nullptr ? format : "csv";
   if (fmt != "csv" && fmt != "xlsx") return status_error(400, "Format must be 'csv' or 'xlsx'", status);
   int analysis_status = 500;
   cJSON *analysis = bam_archives_failure_analysis_json(true, days, nullptr, nullptr, has_printer, printer_id,
-                                                       has_project, project_id, has_created_by, created_by_id,
+                                                       has_project, project_id, has_created_by, created_by_id, caller,
                                                        &analysis_status);
   if (analysis_status != 200) {
     if (status != nullptr) *status = analysis_status;
@@ -2754,7 +3481,8 @@ cJSON *bam_archives_stats_export_csv_json(const char *format, int64_t days, bool
 }
 
 cJSON *bam_archives_stats_json(bool has_from, const char *date_from, bool has_to, const char *date_to,
-                               bool has_created_by, int64_t created_by_id, int *status) {
+                               bool has_created_by, int64_t created_by_id, const bam_auth_caller_t *caller,
+                               int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   struct Bind {
@@ -2796,6 +3524,10 @@ cJSON *bam_archives_stats_json(bool has_from, const char *date_from, bool has_to
       cJSON_Delete(root);
       return status_error(503, kStorageNotReadyDetail, status);
     }
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
+    const std::string scope_clause = scope.where_clause("printer_id", false);
+    if (!scope_clause.empty()) where += " AND " + scope_clause;
     auto bind_all = [&binds](sqlite3_stmt *st, int start) {
       for (size_t i = 0; i < binds.size(); i++) {
         const int idx = static_cast<int>(i) + start;
@@ -2934,7 +3666,7 @@ cJSON *bam_archives_stats_json(bool has_from, const char *date_from, bool has_to
     std::vector<std::pair<std::string, std::vector<double>>> per_printer_acc;
     {
       std::string ewhere = where;
-      for (const char *tok : {"created_at", "created_by_id"}) {
+      for (const char *tok : {"created_at", "created_by_id", "printer_id"}) {
         size_t p = 0;
         const std::string from = tok;
         const std::string to = std::string("e.") + tok;
@@ -3043,12 +3775,14 @@ cJSON *bam_archives_stats_json(bool has_from, const char *date_from, bool has_to
   return root;
 }
 
-cJSON *bam_archives_recalculate_costs_json(int *status) {
+cJSON *bam_archives_recalculate_costs_json(const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   double default_rate = 25.0;
   {
     std::string raw;
@@ -3080,6 +3814,8 @@ cJSON *bam_archives_recalculate_costs_json(int *status) {
   }
   struct ArchiveCostRow {
     int64_t id;
+    bool has_printer;
+    int64_t printer_id;
     bool has_grams;
     double grams;
     bool has_type;
@@ -3090,22 +3826,24 @@ cJSON *bam_archives_recalculate_costs_json(int *status) {
   std::vector<ArchiveCostRow> rows;
   {
     sqlite3_stmt *st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT id, filament_used_grams, filament_type, cost FROM print_archives;", -1, &st,
-                           nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT id, printer_id, filament_used_grams, filament_type, cost FROM print_archives;",
+                           -1, &st, nullptr) != SQLITE_OK) {
       return status_error(500, "Failed to recalculate costs", status);
     }
     while (sqlite3_step(st) == SQLITE_ROW) {
       ArchiveCostRow r;
       r.id = sqlite3_column_int64(st, 0);
-      r.has_grams = sqlite3_column_type(st, 1) != SQLITE_NULL;
-      r.grams = sqlite3_column_double(st, 1);
-      r.has_type = sqlite3_column_type(st, 2) != SQLITE_NULL;
+      r.has_printer = sqlite3_column_type(st, 1) != SQLITE_NULL;
+      r.printer_id = sqlite3_column_int64(st, 1);
+      r.has_grams = sqlite3_column_type(st, 2) != SQLITE_NULL;
+      r.grams = sqlite3_column_double(st, 2);
+      r.has_type = sqlite3_column_type(st, 3) != SQLITE_NULL;
       if (r.has_type) {
-        const unsigned char *t = sqlite3_column_text(st, 2);
-        r.type.assign(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 2)));
+        const unsigned char *t = sqlite3_column_text(st, 3);
+        r.type.assign(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 3)));
       }
-      r.has_cost = sqlite3_column_type(st, 3) != SQLITE_NULL;
-      r.cost = sqlite3_column_double(st, 3);
+      r.has_cost = sqlite3_column_type(st, 4) != SQLITE_NULL;
+      r.cost = sqlite3_column_double(st, 4);
       rows.push_back(std::move(r));
     }
     sqlite3_finalize(st);
@@ -3113,6 +3851,7 @@ cJSON *bam_archives_recalculate_costs_json(int *status) {
   int updated = 0;
   int preserved = 0;
   for (const auto &a : rows) {
+    if (!scope.whole_in_scope_locked(db, a.id, a.has_printer, a.printer_id)) continue;
     if (spoolman_owns && a.has_cost) {
       preserved++;
       continue;
@@ -3188,8 +3927,8 @@ struct MergeMember {
   bool has_print_name = false;
   std::string print_name, filename, created_at;
   std::string source_path, f3d_path, status, completed_at, photos, timelapse_path;
-  bool has_created_by = false, has_project = false;
-  int64_t created_by_id = 0, project_id = 0;
+  bool has_created_by = false, has_project = false, has_printer = false;
+  int64_t created_by_id = 0, project_id = 0, printer_id = 0;
   std::string hash;
 };
 
@@ -3245,13 +3984,15 @@ bool merge_archive_busy(sqlite3 *db, const MergeMember &m) {
   return false;
 }
 
-std::vector<MergeGroup> merge_load_groups_locked(sqlite3 *db) {
+std::vector<MergeGroup> merge_load_groups_locked(sqlite3 *db, const bam_auth_caller_t *caller) {
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   std::vector<MergeMember> rows;
   {
     sqlite3_stmt *st = nullptr;
     const char *sql =
         "SELECT id, print_name, filename, created_at, content_hash, created_by_id, project_id, source_3mf_path, "
-        "f3d_path, status, completed_at, photos, timelapse_path FROM print_archives "
+        "f3d_path, status, completed_at, photos, timelapse_path, printer_id FROM print_archives "
         "WHERE deleted_at IS NULL AND content_hash IS NOT NULL ORDER BY id;";
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
       auto text = [st](int i, bool *p) -> std::string {
@@ -3282,6 +4023,8 @@ std::vector<MergeGroup> merge_load_groups_locked(sqlite3 *db) {
         m.completed_at = text(10, &p);
         m.photos = text(11, &p);
         m.timelapse_path = text(12, &p);
+        m.has_printer = sqlite3_column_type(st, 13) != SQLITE_NULL;
+        m.printer_id = sqlite3_column_int64(st, 13);
         rows.push_back(std::move(m));
       }
       sqlite3_finalize(st);
@@ -3290,6 +4033,7 @@ std::vector<MergeGroup> merge_load_groups_locked(sqlite3 *db) {
   std::map<std::string, std::vector<MergeMember>> by_key;
   std::vector<std::string> key_order;
   for (const auto &m : rows) {
+    if (!scope.whole_in_scope_locked(db, m.id, m.has_printer, m.printer_id)) continue;
     const std::string key = m.hash + "|" + (m.has_created_by ? std::to_string(m.created_by_id) : "N") + "|" +
                             (m.has_project ? std::to_string(m.project_id) : "N");
     if (by_key.find(key) == by_key.end()) key_order.push_back(key);
@@ -3351,7 +4095,7 @@ cJSON *merge_brief_json(const MergeMember &m, int64_t run_count) {
 
 }  // namespace
 
-cJSON *bam_archives_merge_count_json(int *status) {
+cJSON *bam_archives_merge_count_json(const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   int groups = 0;
@@ -3359,7 +4103,7 @@ cJSON *bam_archives_merge_count_json(int *status) {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
-    groups = static_cast<int>(merge_load_groups_locked(db).size());
+    groups = static_cast<int>(merge_load_groups_locked(db, caller).size());
   }
   cJSON *o = cJSON_CreateObject();
   if (o == nullptr) return nullptr;
@@ -3368,7 +4112,7 @@ cJSON *bam_archives_merge_count_json(int *status) {
   return o;
 }
 
-cJSON *bam_archives_merge_preview_json(int *status) {
+cJSON *bam_archives_merge_preview_json(const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   std::vector<MergeGroup> groups;
@@ -3376,7 +4120,7 @@ cJSON *bam_archives_merge_preview_json(int *status) {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
-    groups = merge_load_groups_locked(db);
+    groups = merge_load_groups_locked(db, caller);
   }
   cJSON *root = cJSON_CreateObject();
   cJSON *arr = cJSON_CreateArray();
@@ -3397,7 +4141,7 @@ cJSON *bam_archives_merge_preview_json(int *status) {
   return root;
 }
 
-cJSON *bam_archives_merge_json(const cJSON *body, int *status) {
+cJSON *bam_archives_merge_json(const cJSON *body, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
@@ -3425,7 +4169,7 @@ cJSON *bam_archives_merge_json(const cJSON *body, int *status) {
       cJSON_Delete(skipped_out);
       return status_error(503, kStorageNotReadyDetail, status);
     }
-    std::vector<MergeGroup> groups = merge_load_groups_locked(db);
+    std::vector<MergeGroup> groups = merge_load_groups_locked(db, caller);
     std::set<int64_t> seen;
     for (int64_t sid : survivor_ids) {
       if (!seen.insert(sid).second) continue;
@@ -4065,34 +4809,47 @@ bool load_archive_file_bytes_locked(int64_t archive_id, std::string *rel_path, s
 
 }  // namespace
 
-cJSON *bam_archives_last_per_printer_json(int64_t owner_user_id, int *status) {
+cJSON *bam_archives_last_per_printer_json(int64_t owner_user_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   const bool owner_filter = owner_user_id != 0;
-  cJSON *arr = cJSON_CreateArray();
-  if (arr == nullptr) return nullptr;
+  cJSON *arr = nullptr;
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
+    if (!scope.unrestricted && scope.ids.empty()) {
+      arr = cJSON_CreateArray();
+      if (arr != nullptr && status != nullptr) *status = 200;
+      return arr;
+    }
     std::string sql = std::string("SELECT ") + kArchiveCols +
                       " FROM print_archives a WHERE a.deleted_at IS NULL AND a.printer_id IS NOT NULL ";
     if (owner_filter) sql += "AND a.created_by_id = ?1 ";
+    const std::string a_scope = scope.where_clause("a.printer_id", true);
+    if (!a_scope.empty()) sql += "AND " + a_scope + " ";
     sql += "AND a.id = (SELECT b.id FROM print_archives b WHERE b.deleted_at IS NULL "
            "AND b.printer_id = a.printer_id ";
     if (owner_filter) sql += "AND b.created_by_id = ?1 ";
+    const std::string b_scope = scope.where_clause("b.printer_id", true);
+    if (!b_scope.empty()) sql += "AND " + b_scope + " ";
     sql += "ORDER BY COALESCE(b.started_at, b.created_at) DESC, b.id DESC LIMIT 1) ORDER BY a.printer_id ASC;";
     sqlite3_stmt *st = nullptr;
+    std::vector<ArchiveRow> rows;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
       if (owner_filter) sqlite3_bind_int64(st, 1, owner_user_id);
       while (sqlite3_step(st) == SQLITE_ROW) {
         ArchiveRow a;
         load_archive_row(st, a);
-        cJSON_AddItemToArray(arr, archive_to_json(a));
+        rows.push_back(std::move(a));
       }
       sqlite3_finalize(st);
     }
+    arr = scoped_archive_rows_json_locked(db, rows, scope);
   }
+  if (arr == nullptr) return nullptr;
   if (status != nullptr) *status = 200;
   return arr;
 }
@@ -4283,16 +5040,6 @@ std::string photo_extension_lower(const std::string &filename) {
   return to_lower_ascii(base.substr(dot));
 }
 
-bool photo_load_list_locked(int64_t archive_id, std::vector<std::string> *list) {
-  DbLock lock;
-  sqlite3 *db = bam_storage_db();
-  if (db == nullptr) return false;
-  ArchiveRow a;
-  if (!load_archive_by_id_locked(archive_id, a)) return false;
-  *list = photo_list_from_json(a.photos);
-  return true;
-}
-
 }  // namespace
 
 namespace {
@@ -4376,24 +5123,29 @@ cJSON *bam_archives_upload_timelapse_json(int64_t archive_id, const uint8_t *dat
 }
 
 bool bam_archives_timelapse_available(int64_t archive_id, std::string *stored_filename, int64_t *mtime_out,
-                                      int *status) {
+                                      const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 404;
   if (!s_initialized) {
     if (status != nullptr) *status = 503;
     return false;
   }
   std::string rel;
+  bool hidden = false;
   {
     DbLock lock;
-    if (bam_storage_db() == nullptr) {
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
       if (status != nullptr) *status = 503;
       return false;
     }
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
     ArchiveRow a;
     if (!load_archive_by_id_locked(archive_id, a)) return false;
     rel = a.timelapse_path;
+    if (!rel.empty() && archive_timelapse_hidden_locked(db, a, scope)) hidden = true;
   }
-  if (rel.empty()) return false;
+  if (hidden || rel.empty()) return false;
   struct stat st = {};
   if (stat(full_path(rel).c_str(), &st) != 0) {
     if (status != nullptr) *status = 410;
@@ -4409,25 +5161,31 @@ bool bam_archives_timelapse_available(int64_t archive_id, std::string *stored_fi
 }
 
 bool bam_archives_get_timelapse(int64_t archive_id, std::string *bytes, std::string *content_type,
-                                std::string *download_filename, int64_t *mtime_out, int *status) {
+                                std::string *download_filename, int64_t *mtime_out,
+                                const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 404;
   if (!s_initialized) {
     if (status != nullptr) *status = 503;
     return false;
   }
   std::string rel, print_name;
+  bool hidden = false;
   {
     DbLock lock;
-    if (bam_storage_db() == nullptr) {
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
       if (status != nullptr) *status = 503;
       return false;
     }
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
     ArchiveRow a;
     if (!load_archive_by_id_locked(archive_id, a)) return false;
     rel = a.timelapse_path;
     print_name = a.print_name;
+    if (!rel.empty() && archive_timelapse_hidden_locked(db, a, scope)) hidden = true;
   }
-  if (rel.empty()) return false;
+  if (hidden || rel.empty()) return false;
   const std::string full = full_path(rel);
   struct stat st = {};
   if (stat(full.c_str(), &st) != 0) {
@@ -4478,7 +5236,7 @@ cJSON *bam_archives_delete_timelapse_json(int64_t archive_id, int *status) {
 }
 
 cJSON *bam_archives_upload_photo_json(int64_t archive_id, const uint8_t *data, size_t len, const char *filename,
-                                      int *status) {
+                                      const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   const std::string ext = photo_extension_lower(filename != nullptr ? filename : "");
@@ -4503,10 +5261,13 @@ cJSON *bam_archives_upload_photo_json(int64_t archive_id, const uint8_t *data, s
   cJSON *o = cJSON_CreateObject();
   if (o == nullptr) return nullptr;
   bool row_found = false;
+  std::vector<std::string> visible;
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
     ArchiveRow a;
     if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
     row_found = true;
@@ -4516,9 +5277,15 @@ cJSON *bam_archives_upload_photo_json(int64_t archive_id, const uint8_t *data, s
       cJSON_Delete(o);
       return status_error(500, "Failed to save photo", status);
     }
+    ArchiveRow updated;
+    if (load_archive_by_id_locked(archive_id, updated)) {
+      visible = archive_visible_photos_locked(db, updated, scope);
+    } else {
+      visible = list;
+    }
     cJSON_AddStringToObject(o, "status", "uploaded");
     cJSON_AddStringToObject(o, "filename", stored_name.c_str());
-    cJSON_AddItemToObject(o, "photos", photo_list_json_or_null(list));
+    cJSON_AddItemToObject(o, "photos", photo_list_json_or_null(visible));
   }
   if (!row_found) {
     cJSON_Delete(o);
@@ -4528,19 +5295,36 @@ cJSON *bam_archives_upload_photo_json(int64_t archive_id, const uint8_t *data, s
   return o;
 }
 
-bool bam_archives_get_photo(int64_t archive_id, const std::string &filename, std::string *bytes,
-                            std::string *content_type, int *status) {
+bool bam_archives_get_photo(int64_t archive_id, const std::string &filename, const bam_auth_caller_t *caller,
+                            std::string *bytes, std::string *content_type, int *status) {
   if (status != nullptr) *status = 404;
   if (!s_initialized) {
     if (status != nullptr) *status = 503;
     return false;
   }
   std::vector<std::string> list;
-  if (!photo_load_list_locked(archive_id, &list)) {
-    if (status != nullptr) *status = 503;
-    return false;
+  bool hidden = false;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
+      if (status != nullptr) *status = 503;
+      return false;
+    }
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
+    ArchiveRow a;
+    if (!load_archive_by_id_locked(archive_id, a)) {
+      if (status != nullptr) *status = 503;
+      return false;
+    }
+    list = photo_list_from_json(a.photos);
+    if (std::find(list.begin(), list.end(), filename) != list.end() &&
+        archive_photo_hidden_locked(db, a, scope, filename)) {
+      hidden = true;
+    }
   }
-  if (std::find(list.begin(), list.end(), filename) == list.end()) return false;
+  if (hidden || std::find(list.begin(), list.end(), filename) == list.end()) return false;
   std::string raw;
   if (!read_file(full_path(photo_dir_for(archive_id) + "/" + filename), &raw)) return false;
   *bytes = std::move(raw);
@@ -4552,29 +5336,41 @@ bool bam_archives_get_photo(int64_t archive_id, const std::string &filename, std
   return true;
 }
 
-cJSON *bam_archives_delete_photo_json(int64_t archive_id, const std::string &filename, int *status) {
+cJSON *bam_archives_delete_photo_json(int64_t archive_id, const std::string &filename,
+                                      const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   std::vector<std::string> list;
+  std::vector<std::string> visible;
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
     ArchiveRow a;
     if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
     list = photo_list_from_json(a.photos);
     const auto it = std::find(list.begin(), list.end(), filename);
-    if (it == list.end()) return status_error(404, "Photo not found", status);
+    if (it == list.end() || archive_photo_hidden_locked(db, a, scope, filename)) {
+      return status_error(404, "Photo not found", status);
+    }
     list.erase(it);
     unlink(full_path(photo_dir_for(archive_id) + "/" + filename).c_str());
     if (!photo_update_list_locked(db, archive_id, list)) {
       return status_error(500, "Failed to delete photo", status);
     }
+    ArchiveRow updated;
+    if (load_archive_by_id_locked(archive_id, updated)) {
+      visible = archive_visible_photos_locked(db, updated, scope);
+    } else {
+      visible = list;
+    }
   }
   cJSON *o = cJSON_CreateObject();
   if (o == nullptr) return nullptr;
   cJSON_AddStringToObject(o, "status", "deleted");
-  cJSON_AddItemToObject(o, "photos", photo_list_json_or_null(list));
+  cJSON_AddItemToObject(o, "photos", photo_list_json_or_null(visible));
   if (status != nullptr) *status = 200;
   return o;
 }
@@ -4660,14 +5456,19 @@ cJSON *bam_archives_create_from_3mf_json(const uint8_t *data, size_t len, const 
   return bam_archives_get_json(new_id, status);
 }
 
-cJSON *bam_archives_update_json(int64_t archive_id, const cJSON *body, int *status) {
+cJSON *bam_archives_update_json(int64_t archive_id, const cJSON *body, const bam_auth_caller_t *caller,
+                                int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
   ArchiveRow a;
+  ArchiveRow orig;
+  PrinterScopeFilter scope;
   {
     DbLock lock;
     if (!load_archive_by_id_locked(archive_id, a)) return status_error(404, "Archive not found", status);
+    orig = a;
+    scope.load_locked(caller);
   }
   std::string print_name, tags, notes, failure_reason, external_url, status_s, verdict, verdict_source;
   bool pn_p = false, pn_null = false, tags_p = false, tags_null = false, notes_p = false, notes_null = false;
@@ -4734,6 +5535,9 @@ cJSON *bam_archives_update_json(int64_t archive_id, const cJSON *body, int *stat
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (a.has_printer && printer_p && !printer_null) {
+      if ((!orig.has_printer || a.printer_id != orig.printer_id) && !scope.allows_id(a.printer_id)) {
+        return status_error(404, "Printer not found", status);
+      }
       sqlite3_stmt *chk = nullptr;
       bool exists = false;
       if (sqlite3_prepare_v2(db, "SELECT 1 FROM printers WHERE id = ?1 LIMIT 1;", -1, &chk, nullptr) == SQLITE_OK) {
@@ -4769,10 +5573,10 @@ cJSON *bam_archives_update_json(int64_t archive_id, const cJSON *body, int *stat
     sqlite3_finalize(st);
     if (!ok) return status_error(500, "Failed to update archive", status);
   }
-  return bam_archives_get_json(archive_id, status);
+  return bam_archives_get_scoped_json(archive_id, caller, status);
 }
 
-cJSON *bam_archives_favorite_json(int64_t archive_id, int *status) {
+cJSON *bam_archives_favorite_json(int64_t archive_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   {
@@ -4784,7 +5588,7 @@ cJSON *bam_archives_favorite_json(int64_t archive_id, int *status) {
       return status_error(500, "Failed to update archive", status);
     }
   }
-  return bam_archives_get_json(archive_id, status);
+  return bam_archives_get_scoped_json(archive_id, caller, status);
 }
 
 cJSON *bam_archives_delete_json(int64_t archive_id, bool purge_stats, int *status) {
@@ -4855,7 +5659,7 @@ cJSON *bam_archives_delete_json(int64_t archive_id, bool purge_stats, int *statu
 
 // ---- tags + archive purge ---------------------------------------------------
 
-cJSON *bam_archives_tags_list_json(int64_t owner_filter, int *status) {
+cJSON *bam_archives_tags_list_json(int64_t owner_filter, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (owner_filter < 0) {
@@ -4866,8 +5670,12 @@ cJSON *bam_archives_tags_list_json(int64_t owner_filter, int *status) {
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   std::string sql = "SELECT tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL";
   if (owner_filter > 0) sql += " AND created_by_id = " + std::to_string(owner_filter);
+  const std::string scope_clause = scope.archive_where_clause("", true);
+  if (!scope_clause.empty()) sql += " AND " + scope_clause;
   sql += " ORDER BY id;";
   std::vector<std::string> names;
   std::vector<int64_t> counts;
@@ -4908,7 +5716,8 @@ cJSON *bam_archives_tags_list_json(int64_t owner_filter, int *status) {
   return arr;
 }
 
-cJSON *bam_archives_tags_rename_json(const char *old_tag, const char *new_name, int *status) {
+cJSON *bam_archives_tags_rename_json(const char *old_tag, const char *new_name, const bam_auth_caller_t *caller,
+                                     int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   const std::string old_s = old_tag != nullptr ? old_tag : "";
@@ -4917,13 +5726,18 @@ cJSON *bam_archives_tags_rename_json(const char *old_tag, const char *new_name, 
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   int64_t affected = 0;
   if (old_s != new_s) {
     std::vector<std::pair<int64_t, std::string>> updates;
+    std::string sel_sql =
+        "SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL";
+    const std::string scope_clause = scope.archive_where_clause("", true);
+    if (!scope_clause.empty()) sel_sql += " AND " + scope_clause;
+    sel_sql += " ORDER BY id;";
     sqlite3_stmt *sel = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL "
-                               "ORDER BY id;",
-                           -1, &sel, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, sel_sql.c_str(), -1, &sel, nullptr) == SQLITE_OK) {
       while (sqlite3_step(sel) == SQLITE_ROW) {
         const int64_t id = sqlite3_column_int64(sel, 0);
         const std::vector<std::string> tokens = split_archive_tags(col_text(sel, 1));
@@ -4988,19 +5802,23 @@ cJSON *bam_archives_tags_rename_json(const char *old_tag, const char *new_name, 
   return o;
 }
 
-cJSON *bam_archives_tags_delete_json(const char *tag_name, int *status) {
+cJSON *bam_archives_tags_delete_json(const char *tag_name, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   const std::string tag_s = tag_name != nullptr ? tag_name : "";
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   std::vector<std::pair<int64_t, std::string>> updates;
   std::vector<int64_t> cleared;
+  std::string sel_sql = "SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL";
+  const std::string scope_clause = scope.archive_where_clause("", true);
+  if (!scope_clause.empty()) sel_sql += " AND " + scope_clause;
+  sel_sql += " ORDER BY id;";
   sqlite3_stmt *sel = nullptr;
-  if (sqlite3_prepare_v2(db, "SELECT id, tags FROM print_archives WHERE tags IS NOT NULL AND deleted_at IS NULL "
-                             "ORDER BY id;",
-                         -1, &sel, nullptr) == SQLITE_OK) {
+  if (sqlite3_prepare_v2(db, sel_sql.c_str(), -1, &sel, nullptr) == SQLITE_OK) {
     while (sqlite3_step(sel) == SQLITE_ROW) {
       const int64_t id = sqlite3_column_int64(sel, 0);
       const std::vector<std::string> tokens = split_archive_tags(col_text(sel, 1));
@@ -5736,12 +6554,15 @@ void dup_add_id(cJSON *arr, int64_t id, const std::string &print_name, bool has_
 }
 }  // namespace
 
-cJSON *bam_archives_duplicates_json(int64_t archive_id, int64_t owner_user_id, int *status) {
+cJSON *bam_archives_duplicates_json(int64_t archive_id, int64_t owner_user_id, const bam_auth_caller_t *caller,
+                                    int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, "Archive storage not ready", status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   std::string ref_hash, ref_name;
   {
     sqlite3_stmt *st = nullptr;
@@ -5761,10 +6582,12 @@ cJSON *bam_archives_duplicates_json(int64_t archive_id, int64_t owner_user_id, i
   cJSON *arr = cJSON_CreateArray();
   std::set<int64_t> seen;
   const std::string owner_sql = owner_user_id > 0 ? " AND created_by_id = ?" : "";
+  const std::string scope_sql = scope.where_clause("printer_id", false);
+  const std::string scope_and = scope_sql.empty() ? "" : " AND " + scope_sql;
   auto run_group = [&](const std::string &where, const std::vector<std::pair<int, std::string>> &binds,
                        const char *match_type) {
     const std::string sql = "SELECT id, print_name, created_at FROM print_archives WHERE " + where +
-                            " AND id != ? AND deleted_at IS NULL" + owner_sql +
+                            " AND id != ? AND deleted_at IS NULL" + owner_sql + scope_and +
                             " ORDER BY created_at DESC LIMIT 10;";
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return;
@@ -5798,12 +6621,15 @@ cJSON *bam_archives_duplicates_json(int64_t archive_id, int64_t owner_user_id, i
   return o;
 }
 
-cJSON *bam_archives_similar_json(int64_t archive_id, int64_t owner_user_id, int64_t limit, int *status) {
+cJSON *bam_archives_similar_json(int64_t archive_id, int64_t owner_user_id, int64_t limit,
+                                 const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, "Archive storage not ready", status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   std::string ref_hash, ref_name, ref_filament;
   {
     sqlite3_stmt *st = nullptr;
@@ -5824,12 +6650,14 @@ cJSON *bam_archives_similar_json(int64_t archive_id, int64_t owner_user_id, int6
   cJSON *arr = cJSON_CreateArray();
   std::set<int64_t> seen;
   const std::string owner_sql = owner_user_id > 0 ? " AND created_by_id = ?" : "";
+  const std::string scope_sql = scope.where_clause("printer_id", false);
+  const std::string scope_and = scope_sql.empty() ? "" : " AND " + scope_sql;
   auto run_group = [&](const std::string &col, const std::string &val, const std::string &op, int score,
                        const std::string &reason) {
     const int64_t remaining = limit >= 0 ? limit - cJSON_GetArraySize(arr) : -1;
     if (limit >= 0 && remaining <= 0) return;
     const std::string sql = "SELECT id, print_name, filename, status, created_at FROM print_archives WHERE " + col +
-                            op + "? AND id != ? AND deleted_at IS NULL" + owner_sql +
+                            op + "? AND id != ? AND deleted_at IS NULL" + owner_sql + scope_and +
                             " ORDER BY created_at DESC LIMIT ?;";
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return;
@@ -5875,16 +6703,20 @@ cJSON *bam_archives_similar_json(int64_t archive_id, int64_t owner_user_id, int6
   return arr;
 }
 
-cJSON *bam_archives_no_3mf_warning_json(int64_t owner_user_id, int *status) {
+cJSON *bam_archives_no_3mf_warning_json(int64_t owner_user_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, "Archive storage not ready", status);
   DbLock lock;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  PrinterScopeFilter scope;
+  scope.load_locked(caller);
   std::string sql =
       "SELECT extra_data FROM print_archives WHERE created_at >= datetime('now', '-30 days') "
       "AND deleted_at IS NULL AND extra_data IS NOT NULL";
   if (owner_user_id > 0) sql += " AND created_by_id = ?1";
+  const std::string scope_clause = scope.archive_where_clause("", true);
+  if (!scope_clause.empty()) sql += " AND " + scope_clause;
   sql += ";";
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
@@ -6081,7 +6913,8 @@ cJSON *bam_archives_delete_source_json(int64_t archive_id, int *status) {
 }
 
 cJSON *bam_archives_upload_source_by_name_json(const uint8_t *data, size_t len, const char *filename,
-                                               const char *print_name, int *status) {
+                                               const char *print_name, const bam_auth_caller_t *caller,
+                                               int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, "Archive storage not ready", status);
   const std::string safe = source_basename(filename != nullptr ? filename : "");
@@ -6100,29 +6933,34 @@ cJSON *bam_archives_upload_source_by_name_json(const uint8_t *data, size_t len, 
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, "Archive storage not ready", status);
-    auto try_match = [&](const char *sql, bool prefix_after, bool surround) {
+    PrinterScopeFilter scope;
+    scope.load_locked(caller);
+    auto try_match = [&](const char *sql) {
       if (found_id != 0) return;
       sqlite3_stmt *st = nullptr;
       if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return;
       sqlite3_bind_text(st, 1, want.c_str(), -1, SQLITE_TRANSIENT);
-      if (prefix_after) sqlite3_bind_text(st, 2, want.c_str(), -1, SQLITE_TRANSIENT);
-      if (surround) sqlite3_bind_text(st, 2, want.c_str(), -1, SQLITE_TRANSIENT);
-      if (sqlite3_step(st) == SQLITE_ROW) {
-        found_id = sqlite3_column_int64(st, 0);
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const int64_t cand_id = sqlite3_column_int64(st, 0);
         const unsigned char *pn = sqlite3_column_text(st, 1);
         const unsigned char *fn = sqlite3_column_text(st, 2);
+        const bool has_printer = sqlite3_column_type(st, 3) != SQLITE_NULL;
+        const int64_t printer_id = sqlite3_column_int64(st, 3);
+        if (!scope.whole_in_scope_locked(db, cand_id, has_printer, printer_id)) continue;
+        found_id = cand_id;
         const std::string pns = pn != nullptr ? reinterpret_cast<const char *>(pn) : "";
         const std::string fns = fn != nullptr ? reinterpret_cast<const char *>(fn) : "";
         archive_name = !pns.empty() ? pns : fns;
+        break;
       }
       sqlite3_finalize(st);
     };
-    try_match("SELECT id, print_name, filename FROM print_archives WHERE deleted_at IS NULL AND print_name = ?1 "
-              "ORDER BY created_at DESC LIMIT 1;", false, false);
-    try_match("SELECT id, print_name, filename FROM print_archives WHERE deleted_at IS NULL AND "
-              "filename LIKE ?1 || '%' ORDER BY created_at DESC LIMIT 1;", true, false);
-    try_match("SELECT id, print_name, filename FROM print_archives WHERE deleted_at IS NULL AND "
-              "print_name LIKE '%' || ?1 || '%' ORDER BY created_at DESC LIMIT 1;", false, true);
+    try_match("SELECT id, print_name, filename, printer_id FROM print_archives WHERE deleted_at IS NULL AND "
+              "print_name = ?1 ORDER BY created_at DESC;");
+    try_match("SELECT id, print_name, filename, printer_id FROM print_archives WHERE deleted_at IS NULL AND "
+              "filename LIKE ?1 || '%' ORDER BY created_at DESC;");
+    try_match("SELECT id, print_name, filename, printer_id FROM print_archives WHERE deleted_at IS NULL AND "
+              "print_name LIKE '%' || ?1 || '%' ORDER BY created_at DESC;");
   }
   if (found_id == 0) {
     const std::string detail = "No archive found matching '" + want + "'";

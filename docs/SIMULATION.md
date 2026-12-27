@@ -322,6 +322,12 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   cloning + candidate-file read gates, library-read ownership
 - `tests/test_simulator_printer_scope_library.py` - library folder archive-link visibility
   (incl. run-visible archives) and add-to-queue printer/model scope
+- `tests/test_simulator_printer_scope_projects.py` - project scope: archive previews, project
+  archives/queue lists, scoped archive view, file-progress queue counts, timeline, BOM and
+  add/remove links with restricted JWT users and API keys
+- `tests/test_simulator_printer_scope_archives.py` - archive scope: by-run visibility, scoped
+  views, last-per-printer/search/compare/export/tags/no-3MF-warning, stats/slim/prints/
+  analysis/merge/recalc/backfill/duplicates, whole-archive 403s, media hiding and upload scope
 - `tests/test_simulator_filament_scope.py` - filament scope policies in user/API-key
   responses and `POST /api/v1/queue` requirement checks (block/allow, material families,
   filament ids, overrides, allow-mode)

@@ -53,6 +53,24 @@ owner sees all); a user with the `*_all` permission sees all rows, otherwise
 stay out); no permission sees none. Archive links ignore soft-deleted archives
 for read/BOM visibility; editable-row lookup does not filter deleted rows.
 
+Printer scope (#1727) is enforced on the project routes:
+
+- List archive previews use strict archive `printer_id` scope (NULL allowed, no run
+  fallback); quick stats and rollup numbers stay unscoped.
+- Project archive lists use by-run archive visibility (archive printer NULL/in scope or a
+  run on an in-scope printer) and return scoped archive views (caller's latest in-scope
+  run, hidden photos/timelapse, run energy/wear). Project queue lists use non-strict queue
+  `printer_id` scope (NULL allowed); file-progress queue counts use the same, while run
+  counts stay unscoped.
+- Timeline runs require by-run archive visibility and non-strict run printer scope; legacy
+  archives and queue items use their strict/non-strict printer scope respectively.
+- BOM archive links (`archive_id`/`archive_name`) and create/update validation use strict
+  archive printer scope; hidden links read as null and linking one answers
+  `400 Archive not found`.
+- Batch add/remove archives and add-queue only touch non-strict in-scope printer rows
+  (`print_archives.printer_id` / `print_queue.printer_id` NULL or in scope) the caller
+  owns or can update; out-of-scope ids are skipped like missing ones.
+
 ## Response shapes
 
 `ProjectResponse` fields: `id, name, description, color, status, target_count,
@@ -79,4 +97,4 @@ upload attachment routes are not part of this slice).
 ## Deferred
 
 Project attachment lists and archive/queue `project_name` enrichment remain
-follow-up slices. Printer-scope filtering follows the printer scope work.
+follow-up slices.

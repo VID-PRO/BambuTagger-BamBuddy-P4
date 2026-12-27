@@ -561,6 +561,12 @@ batches implemented; library-file sources since the library slice)
 - [x] Printer scope for library folder archive links + add-to-queue (#1727): hidden
   out-of-scope links/404s, run-visible archives, add-to-queue printer/model scope; simulator +
   `tests/test_simulator_printer_scope_library.py`
+- [x] Printer scope for projects (#1727): scoped archive previews/archive and queue lists/
+  timeline/file-progress queue counts, BOM archive links and batch add/remove links; simulator
+  + `tests/test_simulator_printer_scope_projects.py`
+- [x] Printer scope for archives (#1727): by-run visibility, scoped views, hidden media,
+  whole-archive 403s, stats/prints/merge/recalc/backfill/upload scope; simulator +
+  `tests/test_simulator_printer_scope_archives.py`
 - [x] Filament scope policies (#3522): group allow/block rules in `/auth/me` and user/API-key
   responses (`filament_policies`), `POST /queue` 3MF requirement judging with overrides (403
   naming blocked filaments); simulator + `tests/test_simulator_filament_scope.py`
@@ -636,7 +642,7 @@ batches implemented; library-file sources since the library slice)
   runtime cross-model variant resolution (+ toasts), library variant-group queue matching,
   external folders/sweeper/non-3MF files, remaining media/print routes, filament-requirements
   slicer preview/geometry/additive-nozzle extras, printer/filament scope enforcement including
-  WS event filtering
+  archives/projects and WS event filtering
 - [ ] Further `/api/v1/*` routes/models and API conformance harness against upstream fixtures
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface
 

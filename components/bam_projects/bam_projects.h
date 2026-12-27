@@ -16,8 +16,14 @@ extern "C" {
 
 typedef struct {
   bool auth_enabled;
+  bool via_api_key;
+  bool via_jwt;
   bool has_user;
+  bool is_admin;
+  bool has_api_key;
   int64_t user_id;
+  int64_t api_key_id;
+  char username[100];
   bool archives_read_all;
   bool archives_read_own;
   bool archives_update_all;
