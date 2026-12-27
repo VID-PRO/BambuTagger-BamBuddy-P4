@@ -1716,14 +1716,16 @@ def api_keys_create(caller: dict, payload: object) -> tuple[int, object]:
     has_owner = bool(caller and caller.get("has_user") and caller.get("user_id"))
     if flags["can_access_cloud"] and not has_owner:
         return 400, {"detail": "can_access_cloud requires authentication to be enabled (per-user cloud tokens)"}
-    if printer_ids:
-        return 400, {"detail": "Invalid printers: " + ", ".join(str(p) for p in printer_ids)}
 
     full_key = "bb_" + secrets.token_urlsafe(32)
     key_prefix = full_key[:8] + "..."
     key_hash = password_hash_create(full_key)
     con = db_connect()
     try:
+        if printer_ids is not None:
+            missing = _missing_printer_ids(con, printer_ids)
+            if missing:
+                return 400, {"detail": "Invalid printers: " + ", ".join(str(p) for p in missing)}
         columns = ["name", "key_hash", "key_prefix", "user_id", *API_KEY_FLAGS, "printer_ids", "enabled", "created_at", "expires_at"]
         values = [name, key_hash, key_prefix, caller["user_id"] if has_owner else None, *[flags[f] for f in API_KEY_FLAGS],
                   json.dumps(printer_ids) if printer_ids is not None else None, 1, _now_sqlite(), expires_at]
@@ -1786,9 +1788,10 @@ def api_keys_update(key_id: int, payload: object) -> tuple[int, object]:
             raw_ids = payload["printer_ids"]
             if not isinstance(raw_ids, list) or not all(_is_int(v) for v in raw_ids):
                 return 422, {"detail": "Invalid request"}
-            if raw_ids:
-                return 400, {"detail": "Invalid printers: " + ", ".join(str(p) for p in raw_ids)}
-            key["printer_ids"] = "[]"
+            missing = _missing_printer_ids(con, raw_ids)
+            if missing:
+                return 400, {"detail": "Invalid printers: " + ", ".join(str(p) for p in missing)}
+            key["printer_ids"] = json.dumps(list(raw_ids))
         if payload.get("expires_at") is not None:
             expires_at = _parse_dt_input(payload["expires_at"])
             if expires_at is None:
@@ -2251,6 +2254,21 @@ def _replace_group_locations(con: sqlite3.Connection, group_id: int, locations: 
         con.execute("INSERT OR IGNORE INTO group_locations (group_id, location) VALUES (?, ?)", (group_id, loc))
 
 
+def _missing_printer_ids(con: sqlite3.Connection, raw_ids: list[int]) -> list[int]:
+    wanted = sorted({int(v) for v in raw_ids})
+    if not wanted:
+        return []
+    marks = ",".join("?" * len(wanted))
+    found = {int(r[0]) for r in con.execute(f"SELECT id FROM printers WHERE id IN ({marks})", wanted).fetchall()}
+    return [pid for pid in wanted if pid not in found]
+
+
+def _replace_group_printers(con: sqlite3.Connection, group_id: int, printer_ids: list[int]) -> None:
+    con.execute("DELETE FROM group_printers WHERE group_id = ?", (group_id,))
+    for pid in sorted({int(v) for v in printer_ids}):
+        con.execute("INSERT OR IGNORE INTO group_printers (group_id, printer_id) VALUES (?, ?)", (group_id, pid))
+
+
 def groups_permissions() -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -2333,15 +2351,16 @@ def groups_create(payload: object) -> tuple[int, object]:
         return 400, {"detail": "Administrators always see every printer"}
     if restrict_filaments and name == "Administrators":
         return 400, {"detail": "Administrators can always use every filament"}
-    printer_ids = list(printer_ids_raw) if printer_ids_raw is not None else []
-    if printer_ids:
-        return 400, {"detail": "Invalid printers: " + ", ".join(str(p) for p in printer_ids)}
+    printer_ids = sorted({int(v) for v in printer_ids_raw}) if printer_ids_raw is not None else []
     clean_locs = _clean_locations(locations_raw) if locations_raw is not None else []
     if clean_locs is None:
         return 400, {"detail": "Location names are at most 100 characters"}
 
     con = db_connect()
     try:
+        missing = _missing_printer_ids(con, printer_ids)
+        if missing:
+            return 400, {"detail": "Invalid printers: " + ", ".join(str(p) for p in missing)}
         if con.execute("SELECT 1 FROM groups WHERE name = ? LIMIT 1", (name,)).fetchone():
             return 400, {"detail": "Group name already exists"}
         cur = con.execute(
@@ -2351,6 +2370,8 @@ def groups_create(payload: object) -> tuple[int, object]:
              1 if restrict_filaments else 0, mode, json.dumps(rules, separators=(",", ":"))),
         )
         new_id = int(cur.lastrowid)
+        if printer_ids:
+            _replace_group_printers(con, new_id, printer_ids)
         if clean_locs:
             _replace_group_locations(con, new_id, clean_locs)
         con.commit()
@@ -2413,12 +2434,12 @@ def groups_update(group_id: int, payload: object) -> tuple[int, object]:
             if want and name == "Administrators" and not group["restrict_filaments"]:
                 return 400, {"detail": "Administrators can always use every filament"}
             restrict_filaments = want
+        printer_ids_update = None
         if payload.get("printer_ids") is not None:
             raw_ids = payload["printer_ids"]
             if not isinstance(raw_ids, list) or not all(_is_int(v) for v in raw_ids):
                 return 422, {"detail": "Invalid request"}
-            if raw_ids:
-                return 400, {"detail": "Invalid printers: " + ", ".join(str(p) for p in raw_ids)}
+            printer_ids_update = sorted({int(v) for v in raw_ids})
         locations_update = None
         if payload.get("locations") is not None:
             raw_locs = payload["locations"]
@@ -2440,12 +2461,18 @@ def groups_update(group_id: int, payload: object) -> tuple[int, object]:
                 return 422, {"detail": "Invalid request"}
             rules = cleaned_rules
 
+        if printer_ids_update is not None:
+            missing = _missing_printer_ids(con, printer_ids_update)
+            if missing:
+                return 400, {"detail": "Invalid printers: " + ", ".join(str(p) for p in missing)}
         con.execute(
             "UPDATE groups SET name = ?, description = ?, permissions = ?, restrict_printers = ?, restrict_filaments = ?, "
             "filament_rule_mode = ?, filament_rules = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             (name, description, json.dumps(permissions, separators=(",", ":")), 1 if restrict_printers else 0,
              1 if restrict_filaments else 0, mode, json.dumps(rules, separators=(",", ":")), group_id),
         )
+        if printer_ids_update is not None:
+            _replace_group_printers(con, group_id, printer_ids_update)
         if locations_update is not None:
             _replace_group_locations(con, group_id, locations_update)
         con.commit()
@@ -2542,7 +2569,7 @@ def authorize(authorization: str | None, x_api_key: str | None, permissions: tup
               require_any: bool = False, require_admin: bool = False) -> dict:
     caller = {
         "auth_enabled": False, "via_api_key": False, "via_jwt": False, "has_user": False,
-        "user_id": 0, "username": "", "is_admin": False,
+        "user_id": 0, "username": "", "is_admin": False, "api_key_id": None,
     }
     if not STATE.get("sd_mounted"):
         return _auth_failure(503, STORAGE_NOT_READY)
@@ -2589,6 +2616,7 @@ def authorize(authorization: str | None, x_api_key: str | None, permissions: tup
         if via_key:
             assert key is not None
             caller["via_api_key"] = True
+            caller["api_key_id"] = int(key["id"])
             if owner is not None:
                 caller.update(has_user=True, user_id=owner["id"], username=owner["username"], is_admin=False)
             else:
@@ -3775,6 +3803,112 @@ _PRINTER_COLUMNS = (
 )
 
 
+def _printer_scope_intersect(a: set[int] | None, b: set[int] | None) -> set[int] | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a & b
+
+
+def _user_printer_scope(con: sqlite3.Connection, user: dict) -> set[int] | None:
+    """None = unrestricted; otherwise the printer ids a restricted user reaches."""
+    if user.get("is_admin"):
+        return None
+    restricted = [int(r[0]) for r in con.execute(
+        "SELECT g.id FROM groups g JOIN user_groups ug ON ug.group_id = g.id "
+        "WHERE ug.user_id = ? AND g.restrict_printers = 1", (int(user["id"]),)).fetchall()]
+    if not restricted:
+        return None
+    marks = ",".join("?" * len(restricted))
+    allowed = {int(r[0]) for r in con.execute(
+        f"SELECT DISTINCT printer_id FROM group_printers WHERE group_id IN ({marks})", restricted).fetchall()}
+    locations = [r[0] for r in con.execute(
+        f"SELECT DISTINCT location FROM group_locations WHERE group_id IN ({marks})", restricted).fetchall()]
+    if locations:
+        lmarks = ",".join("?" * len(locations))
+        allowed |= {int(r[0]) for r in con.execute(
+            f"SELECT id FROM printers WHERE location IN ({lmarks})", locations).fetchall()}
+    return allowed
+
+
+def _printer_scope_for_caller(con: sqlite3.Connection, caller: dict | None) -> set[int] | None:
+    """PrinterScope (#1727): None = unrestricted, otherwise the allowed printer ids."""
+    if not caller or not caller.get("auth_enabled"):
+        return None
+    if caller.get("via_api_key"):
+        key_id = caller.get("api_key_id")
+        if key_id is None:
+            return set()
+        row = con.execute("SELECT id, user_id, printer_ids FROM api_keys WHERE id = ?", (int(key_id),)).fetchone()
+        if row is None:
+            return set()
+        own: set[int] | None = None
+        if row["printer_ids"] is not None:
+            try:
+                parsed = json.loads(row["printer_ids"])
+            except (TypeError, json.JSONDecodeError):
+                parsed = []
+            own = {int(v) for v in parsed if _is_int(v)} if isinstance(parsed, list) else set()
+        owner_scope: set[int] | None = None
+        if row["user_id"] is not None:
+            owner = _load_user_by_id(con, int(row["user_id"]))
+            if owner is None or not owner["is_active"]:
+                owner_scope = set()
+            else:
+                owner_scope = _user_printer_scope(con, owner)
+        return _printer_scope_intersect(own, owner_scope)
+    if caller.get("via_jwt"):
+        if caller.get("is_admin"):
+            return None
+        uid = int(caller.get("user_id") or 0)
+        if uid <= 0:
+            return set()
+        user = _load_user_by_id(con, uid)
+        if user is None or not user["is_active"]:
+            return set()
+        return _user_printer_scope(con, user)
+    return set()
+
+
+def _printer_scope_allows(scope: set[int] | None, printer_id: int | None) -> bool:
+    if printer_id is None or scope is None:
+        return True
+    return int(printer_id) in scope
+
+
+def _caller_sees_printer_secrets(caller: dict | None) -> bool:
+    if not caller or not caller.get("auth_enabled"):
+        return True
+    if caller.get("via_api_key"):
+        return False
+    if caller.get("is_admin"):
+        return True
+    uid = int(caller.get("user_id") or 0)
+    if uid <= 0 or not STATE.get("sd_mounted"):
+        return False
+    con = db_connect()
+    try:
+        user = _load_user_by_id(con, uid)
+        return bool(user and user["is_active"] and _has_permission(user, "printers:update"))
+    finally:
+        con.close()
+
+
+def _drop_printers_from_api_keys(con: sqlite3.Connection, printer_id: int) -> None:
+    rows = con.execute("SELECT id, printer_ids FROM api_keys WHERE printer_ids IS NOT NULL").fetchall()
+    for row in rows:
+        try:
+            parsed = json.loads(row["printer_ids"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(parsed, list):
+            continue
+        kept = [int(v) for v in parsed if _is_int(v) and int(v) != printer_id]
+        if len(kept) != len(parsed):
+            con.execute("UPDATE api_keys SET printer_ids = ? WHERE id = ?", (json.dumps(kept), row["id"]))
+
+
 def _load_printer(con: sqlite3.Connection, printer_id: int) -> dict | None:
     row = con.execute(f"SELECT {_PRINTER_COLUMNS} FROM printers WHERE id = ?", (printer_id,)).fetchone()
     return None if row is None else dict(row)
@@ -3805,24 +3939,27 @@ def _printer_response(p: dict, include_secret: bool) -> dict:
     return out
 
 
-def printers_list(include_secrets: bool) -> tuple[int, object]:
+def printers_list(include_secrets: bool, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         rows = con.execute(f"SELECT {_PRINTER_COLUMNS} FROM printers ORDER BY name, id").fetchall()
-        return 200, [_printer_response(dict(r), include_secrets) for r in rows]
+        return 200, [_printer_response(dict(r), include_secrets) for r in rows
+                     if _printer_scope_allows(scope, int(r["id"]))]
     finally:
         con.close()
 
 
-def printers_get(printer_id: int, include_secrets: bool) -> tuple[int, object]:
+def printers_get(printer_id: int, include_secrets: bool, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         printer = _load_printer(con, printer_id)
-        if printer is None:
+        if printer is None or not _printer_scope_allows(scope, printer_id):
             return 404, {"detail": "Printer not found"}
         return 200, _printer_response(printer, include_secrets)
     finally:
@@ -3877,13 +4014,14 @@ def printers_create(payload: object) -> tuple[int, object]:
         return exc.status, {"detail": exc.detail}
 
 
-def printers_update(printer_id: int, payload: object) -> tuple[int, object]:
+def printers_update(printer_id: int, payload: object, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, caller)
         row = _load_printer(con, printer_id)
-        if row is None:
+        if row is None or not _printer_scope_allows(scope, printer_id):
             return 404, {"detail": "Printer not found"}
         try:
             if not isinstance(payload, dict):
@@ -3927,6 +4065,13 @@ def printers_update(printer_id: int, payload: object) -> tuple[int, object]:
                 updates["plates_remaining"] = remaining
             if capacity is not None and remaining is not None and remaining > capacity:
                 raise _ValidationError(400, "plates_remaining cannot exceed plate_capacity")
+            if "location" in updates and updates["location"] != row["location"]:
+                names = [n for n in (row["location"], updates["location"]) if n]
+                grantees = _location_grantees(con, names)
+                if grantees and _setting_bool(con, "auth_enabled", False) and not (
+                        caller and caller.get("has_user") and caller.get("is_admin")):
+                    return 403, {"detail": "Moving this printer to another location changes which groups can "
+                                           "access it. Only an admin can do that."}
             if updates:
                 assignments = ", ".join(f"{k} = ?" for k in updates)
                 con.execute(
@@ -3944,15 +4089,17 @@ def printers_update(printer_id: int, payload: object) -> tuple[int, object]:
         con.close()
 
 
-def printers_delete(printer_id: int) -> tuple[int, object]:
+def printers_delete(printer_id: int, caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
-        if _load_printer(con, printer_id) is None:
+        scope = _printer_scope_for_caller(con, caller)
+        if _load_printer(con, printer_id) is None or not _printer_scope_allows(scope, printer_id):
             return 404, {"detail": "Printer not found"}
         con.execute("DELETE FROM group_printers WHERE printer_id = ?", (printer_id,))
         con.execute("DELETE FROM spool_assignment WHERE printer_id = ?", (printer_id,))
+        _drop_printers_from_api_keys(con, printer_id)
         con.execute("DELETE FROM printers WHERE id = ?", (printer_id,))
         con.commit()
         return 200, {"message": "Printer deleted successfully"}
@@ -4808,12 +4955,27 @@ def _style_field(payload: dict, key: str, pattern: re.Pattern[str]) -> tuple[boo
     return True, value
 
 
-def _printer_location_counts(con: sqlite3.Connection) -> dict[str, int]:
+def _printer_location_counts(con: sqlite3.Connection, scope: set[int] | None = None) -> dict[str, int]:
     rows = con.execute(
-        "SELECT location, count(*) FROM printers WHERE location IS NOT NULL AND trim(location) <> '' "
-        "GROUP BY location"
+        "SELECT id, location FROM printers WHERE location IS NOT NULL AND trim(location) <> ''"
     ).fetchall()
-    return {r[0]: int(r[1]) for r in rows}
+    counts: dict[str, int] = {}
+    for r in rows:
+        if scope is not None and int(r["id"]) not in scope:
+            continue
+        counts[r["location"]] = counts.get(r["location"], 0) + 1
+    return counts
+
+
+def _printer_location_all_in_scope(con: sqlite3.Connection, scope: set[int] | None, names) -> bool:
+    if scope is None or not names:
+        return True
+    name_list = [n for n in names if n]
+    if not name_list:
+        return True
+    marks = ",".join("?" * len(name_list))
+    rows = con.execute(f"SELECT id FROM printers WHERE location IN ({marks})", name_list).fetchall()
+    return all(int(r[0]) in scope for r in rows)
 
 
 def _printer_location_name_taken(con: sqlite3.Connection, name: str, ignore: str | None = None) -> bool:
@@ -4864,13 +5026,16 @@ def _check_location_access_change(con: sqlite3.Connection, caller: dict, grantee
     return 403, {"detail": detail}
 
 
-def printer_locations_list() -> tuple[int, object]:
+def printer_locations_list(caller: dict | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     con = db_connect()
     try:
-        counts = _printer_location_counts(con)
+        scope = _printer_scope_for_caller(con, caller)
+        counts = _printer_location_counts(con, scope)
         rows = con.execute("SELECT * FROM printer_locations ORDER BY id").fetchall()
+        if scope is not None:
+            rows = [r for r in rows if r["name"] in counts]
         out: dict[str, dict] = {
             r["name"]: {"id": int(r["id"]), "name": r["name"], "icon": r["icon"], "color": r["color"],
                         "printer_count": counts.get(r["name"], 0)}
@@ -4930,10 +5095,16 @@ def printer_locations_update(caller: dict, payload: object) -> tuple[int, object
         color_p, color = _style_field(payload, "color", _HEX_COLOR_RE)
         con = db_connect()
         try:
+            scope = _printer_scope_for_caller(con, caller)
             row = con.execute("SELECT * FROM printer_locations WHERE name = ?", (name,)).fetchone()
             counts = _printer_location_counts(con)
             if row is None and name not in counts:
                 return 404, {"detail": "Location not found"}
+            if scope is not None and name not in _printer_location_counts(con, scope):
+                return 404, {"detail": "Location not found"}
+            if not _printer_location_all_in_scope(con, scope, {name}):
+                return 403, {"detail": "This location also holds printers you can't access, so only someone who "
+                                       "can see them all may change it."}
             final_name = name
             if new_name is not None and new_name != name:
                 if _printer_location_name_taken(con, new_name, ignore=name):
@@ -4997,14 +5168,21 @@ def printer_locations_delete(caller: dict, payload: object) -> tuple[int, object
                 names.append(name)
         con = db_connect()
         try:
-            err = _check_location_access_change(con, caller, _location_grantees(con, names))
+            scope = _printer_scope_for_caller(con, caller)
+            selected = set(names)
+            if scope is not None:
+                selected &= set(_printer_location_counts(con, scope).keys())
+            if not _printer_location_all_in_scope(con, scope, selected):
+                return 403, {"detail": "This location also holds printers you can't access, so only someone who "
+                                       "can see them all may change it."}
+            err = _check_location_access_change(con, caller, _location_grantees(con, selected))
             if err is not None:
                 return err
             counts = _printer_location_counts(con)
             rows = {r["name"] for r in con.execute("SELECT name FROM printer_locations").fetchall()}
-            deleted = sum(1 for name in names if name in rows or name in counts)
+            deleted = sum(1 for name in selected if name in rows or name in counts)
             ungrouped = 0
-            for name in names:
+            for name in selected:
                 cur = con.execute(
                     "UPDATE printers SET location = NULL, updated_at = CURRENT_TIMESTAMP WHERE location = ?",
                     (name,),
@@ -5041,11 +5219,12 @@ def printer_locations_assign(caller: dict, payload: object) -> tuple[int, object
         try:
             if location is not None and _printer_location_conflicts(con, location):
                 return 409, {"detail": _DUPLICATE_LOCATION}
+            scope = _printer_scope_for_caller(con, caller)
             rows: dict[int, sqlite3.Row] = {}
             missing: list[int] = []
             for pid in ids:
                 row = _load_printer(con, pid)
-                if row is None:
+                if row is None or not _printer_scope_allows(scope, pid):
                     missing.append(pid)
                 else:
                     rows[pid] = row
@@ -18304,7 +18483,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _sees_printer_secrets(caller: dict) -> bool:
-        return (not caller.get("auth_enabled")) or bool(caller.get("is_admin")) or bool(caller.get("via_jwt"))
+        return _caller_sees_printer_secrets(caller)
 
     def _domain_request(self, path: str, method: str, query: str = "") -> bool:
         printer_prefixes = ("/api/v1/printers", "/api/v1/inventory/locations", "/api/v1/inventory/spools",
@@ -18326,7 +18505,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not res["allowed"]:
                         self._send_gate_failure(res)
                         return True
-                    self._result(*printers_list(self._sees_printer_secrets(res["caller"])))
+                    self._result(*printers_list(self._sees_printer_secrets(res["caller"]), res["caller"]))
                     return True
                 if method == "POST":
                     res = self._authorize(("printers:create",))
@@ -18365,16 +18544,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_gate_failure(res)
                 return True
             if method == "GET":
-                self._result(*printers_get(printer_id, self._sees_printer_secrets(res["caller"])))
+                self._result(*printers_get(printer_id, self._sees_printer_secrets(res["caller"]), res["caller"]))
                 return True
             if method == "PATCH":
                 payload, err = self._read_json()
                 if err:
                     self._error(400, err)
                     return True
-                self._result(*printers_update(printer_id, payload))
+                self._result(*printers_update(printer_id, payload, res["caller"]))
                 return True
-            self._result(*printers_delete(printer_id))
+            self._result(*printers_delete(printer_id, res["caller"]))
             return True
 
         if path == "/api/v1/inventory/locations" or path.startswith("/api/v1/inventory/locations/"):
@@ -18502,7 +18681,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_gate_failure(res)
                 return True
             if method == "GET":
-                self._result(*printer_locations_list())
+                self._result(*printer_locations_list(res["caller"]))
                 return True
             payload, err = self._read_json()
             if err:

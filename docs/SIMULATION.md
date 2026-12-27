@@ -320,6 +320,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
   per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
   cloning + candidate-file read gates, library-read ownership
+- `tests/test_simulator_printer_scope.py` - printer scopes: group/API-key printer id
+  validation + persistence, restricted group union (picks + locations), API-key ∩ owner
+  intersection, `/printers` and `/printer-locations` scope enforcement, location access-change
+  admin guard, secret visibility, printer-delete cleanup
 - `tests/test_simulator_library_external_folders.py` - external folder create validation
   (allowlist env monkeypatch, reserved roots, duplicate, auth), scan add/remove, metadata/
   thumbnails, hidden filtering, empty subfolder cleanup, queue reference release

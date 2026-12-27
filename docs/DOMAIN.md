@@ -24,13 +24,13 @@ Upstream references (pinned revision in `upstream.lock.json`):
 
 | Method | Path | Auth gate (auth enabled) | Notes |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/printers` (and `/`) | `printers:read` | Sorted by `name`; `access_code` omitted for API-key callers |
+| `GET` | `/api/v1/printers` (and `/`) | `printers:read` | Sorted by `name`, filtered to the caller's printer scope (#1727; restricted callers see only in-scope printers); `access_code` only for auth-off/admin/JWT with `printers:update`, never API keys |
 | `POST` | `/api/v1/printers` | `printers:create` | `200` + `PrinterResponse` (upstream status code) |
 | `GET` | `/api/v1/printers/usb-cameras` | `printers:read` | Static P4 stub: always `200 {"cameras": []}` (no V4L2 on the board) |
 | `GET` | `/api/v1/printers/developer-mode-warnings` | `printers:read` | Static P4 stub: always `200 []` (no connected live printer state to warn about) |
-| `GET` | `/api/v1/printers/{id}` | `printers:read` | `404 Printer not found` |
-| `PATCH` | `/api/v1/printers/{id}` | `printers:update` | Partial update; `null` = unchanged (except `location`: null/blank clears) |
-| `DELETE` | `/api/v1/printers/{id}` | `printers:delete` | `200 {"message": "Printer deleted successfully"}`; removes assignments and `group_printers` rows |
+| `GET` | `/api/v1/printers/{id}` | `printers:read` | `404 Printer not found` (also out of the caller's printer scope) |
+| `PATCH` | `/api/v1/printers/{id}` | `printers:update` | Partial update; `null` = unchanged (except `location`: null/blank clears); out-of-scope id -> `404`; moving to/from a location granted to a group is admin-only (`403 Moving this printer to another location changes which groups can access it. Only an admin can do that.`) |
+| `DELETE` | `/api/v1/printers/{id}` | `printers:delete` | `200 {"message": "Printer deleted successfully"}`; out-of-scope id -> `404`; removes assignments, `group_printers` rows and the printer id from API-key `printer_ids` lists (last id -> `[]`) |
 | `GET` | `/api/v1/inventory/locations` (and `/`) | `inventory:read` | Case-insensitive name order, with `spool_count` |
 | `POST` | `/api/v1/inventory/locations` | `inventory:update` | `201`, duplicate (case-insensitive) → `409` |
 | `PATCH` | `/api/v1/inventory/locations/{id}` | `inventory:update` | Rename cascades to `spool.storage_location` |
@@ -54,11 +54,11 @@ Upstream references (pinned revision in `upstream.lock.json`):
 | `GET` | `/api/v1/inventory/assignments` (and `/`) | `inventory:view_assignments` | Optional `?printer_id=` filter; ordered by `id` |
 | `POST` | `/api/v1/inventory/assignments` | `inventory:update` | Assign a spool to an AMS slot (`SpoolAssignmentResponse`) |
 | `DELETE` | `/api/v1/inventory/assignments/{printer_id}/{ams_id}/{tray_id}` | `inventory:update` | `200 {"status": "deleted"}` / `404 Assignment not found` |
-| `GET` | `/api/v1/printer-locations` (and `/`) | `printers:read` | Union of rows and `printers.location`, natural sort, `printer_count` |
+| `GET` | `/api/v1/printer-locations` (and `/`) | `printers:read` | Union of rows and `printers.location`, natural sort, `printer_count`; restricted callers see only locations holding in-scope printers, counted over in-scope printers |
 | `POST` | `/api/v1/printer-locations` | `printers:update` | `201` + `PrinterLocationResponse`; duplicate → `409` |
-| `PATCH` | `/api/v1/printer-locations` | `printers:update` | Rename and/or restyle by `name`, optional `new_name`; `404 Location not found` |
-| `POST` | `/api/v1/printer-locations/delete` | `printers:update` | `{"deleted": n, "printers_ungrouped": m}` |
-| `POST` | `/api/v1/printer-locations/assign` | `printers:update` | Move printers into/out of a location (`{"moved": n}`) |
+| `PATCH` | `/api/v1/printer-locations` | `printers:update` | Rename and/or restyle by `name`, optional `new_name`; `404 Location not found` (incl. no in-scope printer for restricted callers); location holding out-of-scope printers -> `403 This location also holds printers you can't access, so only someone who can see them all may change it.` |
+| `POST` | `/api/v1/printer-locations/delete` | `printers:update` | `{"deleted": n, "printers_ungrouped": m}`; restricted callers silently drop names without in-scope printers; mixed location -> `403` (same message); deleting a granted location stays admin-only |
+| `POST` | `/api/v1/printer-locations/assign` | `printers:update` | Move printers into/out of a location (`{"moved": n}`); out-of-scope or unknown ids -> `404 Printer not found: <sorted ids>`; granted source/target locations stay admin-only |
 
 Error format is the usual `{"detail": "..."}`; validation failures answer `422 Invalid request`
 (or a field-specific message); unknown ids `404`; database unavailable `503`.
@@ -91,8 +91,16 @@ is not in the upstream API-key map (`filaments:create/update/delete`, `printers:
   (upstream `normalize_location_name`); other nullable fields treat `null` as unchanged.
 - **Connection test skipped:** upstream `POST /printers` first verifies an MQTT connection to
   the printer (`printer_manager.test_connection`); Phase 2 has no MQTT/FTPS client yet, so
-  creation stores the printer without a connectivity check. `access_code` is returned to JWT
-  callers (upstream narrows it to Admin/Operator); API-key callers never receive it.
+  creation stores the printer without a connectivity check. `access_code` is returned only
+  when auth is off, to admin JWTs, or to JWT users holding `printers:update` (upstream
+  Admin/Operator/`_caller_can_view_printer_secrets`); API-key callers and read-only JWT users
+  never receive it.
+- **Printer scopes (#1727):** auth-off, admins and users in no `restrict_printers` group see
+  all printers; a restricted user sees the union of their restricted groups' `group_printers`
+  picks and printers whose location is granted in `group_locations`; an API key is limited to
+  its own `printer_ids` list (null = all, `[]` = none) intersected with its owner's scope.
+  Out-of-scope printer ids answer `404 Printer not found`; `/printer-locations` only lists and
+  edits locations made of in-scope printers (see the endpoints table).
 - `DELETE` removes the row, its `spool_assignment` rows and its `group_printers` scope rows.
 
 ### Inventory locations
@@ -277,11 +285,11 @@ Styled printer-location groups (#2962): the location name itself stays the free-
 
 - Printer communication: MQTT status/telemetry, FTPS file/print jobs, `/printers/{id}/status`,
   connect/disconnect, discovery, diagnostics, camera, WLED, plate detection, maintenance.
-- **Printer scopes / location-based access are stored but not enforced:** `group_printers`,
-  `group_locations` (and API-key `printer_ids`) are persisted, and only the admin check for
-  grant-changing printer-location writes is implemented; restricted callers still see and may
-  manage all printers/locations otherwise. `printer_ids` lists on groups still fail with
-  `400 Invalid printers: ...` (empty validation helper).
+- **Printer-scope filtering follows in later slices** for archives, queue, library, projects,
+  print log, inventory, maintenance and WebSocket event delivery; the core (groups/API-key
+  validation + persistence, `/printers`, `/printer-locations`, secret visibility, delete
+  cleanup) is enforced. Filament rules scopes (`restrict_filaments`, `filament_rules`,
+  `/auth/me` `filament_policies`) are stored but not enforced yet.
 - Inventory color catalog/suppliers/SKU settings, filament presets, K-profiles, usage history,
   spool export/import, bulk operations.
 - Queue scheduler/dispatch (queue item CRUD exists, see [QUEUE.md](QUEUE.md); location renames

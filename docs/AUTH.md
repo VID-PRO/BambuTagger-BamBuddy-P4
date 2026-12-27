@@ -116,8 +116,10 @@ Protected routes so far:
   `username: "api-key:<prefix>"`, `auth_source: "local"`.
 - `POST /api/v1/api-keys` and `PATCH .../api-keys/{id}` reject `can_access_cloud=true` when the
   key has no owner (`400`, upstream message).
-- **Printer scope:** Phase 1 has no printer table yet, so a non-empty `printer_ids` list is
-  rejected with `400 Invalid printers: <ids>` (an empty list or `null` is accepted).
+- **Printer scope:** `printer_ids` (`null` = all printers, `[]` = none, list = only those
+  printers) is validated against the `printers` table: unknown ids -> `400 Invalid printers:
+  <sorted missing ids>`; `null`/`[]` need no validation. Stored as the compact JSON array and
+  intersected with the key owner's printer scope on every request (#1727).
 
 ### Users (`/api/v1/users`)
 
@@ -156,8 +158,10 @@ Protected routes so far:
   `DELETE /api/v1/groups/{id}/users/{user_id}` (204).
 - Group payloads mirror `GroupCreate/GroupUpdate/GroupResponse`: `name`, `description`,
   `permissions` (validated against all upstream permissions → `400 Invalid permissions: ...`),
-  `restrict_printers`, `printer_ids` (non-empty refused: no printers yet), `locations` (trimmed,
-  unique, ≤100 chars), `restrict_filaments`, `filament_rule_mode` (`allow`/`block`),
+  `restrict_printers`, `printer_ids` (validated against `printers`: unknown ids ->
+  `400 Invalid printers: <sorted missing ids>`, stored in `group_printers` sorted/deduped;
+  omitted/`null` keeps the existing list, `[]` clears it), `locations` (trimmed, unique,
+  ≤100 chars), `restrict_filaments`, `filament_rule_mode` (`allow`/`block`),
   `filament_rules` (`{match: material|filament_id, value}` trimmed/deduped, ≤64 chars).
 - System groups (Administrators, Operators, Viewers) cannot be renamed, deleted or have their
   permissions changed; Administrators cannot be restricted (`400 Administrators always see
@@ -429,10 +433,18 @@ not in the public `/api/v1/settings` subset.
   ownership/permission gates; library trash/purge settings live in `settings` and
   `library:purge` is admin-only without an API-key scope mapping; variant groups reuse the
   library ownership gates for own-scoped group changes and read_own member masking).
-- **Printer/filament scopes are stored, not enforced**: group `restrict_printers`,
-  `printer_ids`, `locations`, `restrict_filaments`, `filament_rules` round-trip through the
-  API, but there is no printer table yet (non-empty `printer_ids` is rejected as invalid) and
-  `/auth/me` always reports `filament_policies: null`.
+- **Printer scope core (#1727) is enforced** on `/printers` (list/read/update/delete) and
+  `/printer-locations` (list/rename/delete/assign), plus printer secret visibility
+  (`access_code` only for auth-off, admins, or JWT callers holding `printers:update`; never
+  API keys), grant-changing write admin checks, and printer-delete cleanup of API-key ids.
+  Scope = auth-off/admin/all non-restricted groups: all printers; restricted groups: union of
+  their picked printers (`group_printers`) and printers in granted locations
+  (`group_locations`); API keys: own `printer_ids` ∩ owner scope (ownerless key: own list).
+  Out-of-scope printer ids are `404 Printer not found`; a limited caller cannot rename/delete a
+  location holding out-of-scope printers (`403`), and assign drops out-of-scope ids as missing
+  `404`. Remaining route families (archives/queue/library/projects/print_log/inventory/
+  maintenance, WebSocket event filtering) and filament rules policies (`/auth/me`
+  `filament_policies` stays `null`) are follow-up slices.
 - `expires_at` inputs accept SQLite/ISO-8601 UTC datetimes (optionally with fractional
   seconds/`Z`/`+00:00`); non-UTC offsets are not converted. `PATCH` cannot clear an expiry
   (same as upstream's `if data.expires_at is not None`).

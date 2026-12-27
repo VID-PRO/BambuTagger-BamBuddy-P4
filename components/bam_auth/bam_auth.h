@@ -114,6 +114,8 @@ typedef struct {
   int64_t user_id;
   char username[100];
   bool is_admin;
+  bool has_api_key;
+  int64_t api_key_id;
 } bam_auth_caller_t;
 
 // Returns true when the request may proceed. On false, *status/*www_auth/detail
@@ -157,4 +159,18 @@ cJSON *bam_groups_remove_user_json(int64_t group_id, int64_t user_id, int *statu
 
 #ifdef __cplusplus
 }
+#endif
+
+#ifdef __cplusplus
+#include <vector>
+// Printer scope (#1727). `unrestricted` is true when the caller reaches every
+// printer; otherwise `ids` holds the sorted allowed printer ids (empty = none).
+// The `_locked` variant expects the bam_storage mutex to be held already.
+bool bam_auth_printer_scope_ids_locked(const bam_auth_caller_t *caller, bool *unrestricted,
+                                       std::vector<int64_t> *ids);
+bool bam_auth_printer_scope_ids(const bam_auth_caller_t *caller, bool *unrestricted,
+                                std::vector<int64_t> *ids);
+bool bam_auth_caller_has_permission(const bam_auth_caller_t *caller, const char *permission);
+// Removes deleted printer ids from every API key's printer_ids allowlist.
+void bam_auth_drop_printers_from_api_keys(const int64_t *printer_ids, size_t count);
 #endif

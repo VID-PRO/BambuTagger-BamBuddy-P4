@@ -928,7 +928,8 @@ bool printer_id_from_request(httpd_req_t *req, int64_t *id, esp_err_t *send_err)
 }
 
 bool caller_sees_printer_secrets(const bam_auth_caller_t &caller) {
-  return !caller.auth_enabled || caller.is_admin || caller.via_jwt;
+  if (!caller.auth_enabled) return true;
+  return bam_auth_caller_has_permission(&caller, "printers:update");
 }
 
 esp_err_t printers_list_handler(httpd_req_t *req) {
@@ -937,7 +938,7 @@ esp_err_t printers_list_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_printers_list_json(caller_sees_printer_secrets(caller), &status);
+  cJSON *resp = bam_printers_list_json(&caller, caller_sees_printer_secrets(caller), &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -974,7 +975,7 @@ esp_err_t printers_get_handler(httpd_req_t *req) {
   bam_auth_caller_t caller = {};
   if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_printers_get_json(id, caller_sees_printer_secrets(caller), &status);
+  cJSON *resp = bam_printers_get_json(id, &caller, caller_sees_printer_secrets(caller), &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -983,11 +984,12 @@ esp_err_t printers_patch_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!printer_id_from_request(req, &id, &send_err)) return send_err;
   static const char *const perms[] = {"printers:update"};
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  bam_auth_caller_t caller = {};
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_printers_update_json(id, doc, &status);
+  cJSON *resp = bam_printers_update_json(id, &caller, doc, &status);
   cJSON_Delete(doc);
   return send_api_result(req, resp, status, false);
 }
@@ -997,9 +999,10 @@ esp_err_t printers_delete_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!printer_id_from_request(req, &id, &send_err)) return send_err;
   static const char *const perms[] = {"printers:delete"};
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  bam_auth_caller_t caller = {};
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_printers_delete_json(id, &status);
+  cJSON *resp = bam_printers_delete_json(id, &caller, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -1322,10 +1325,11 @@ esp_err_t assignments_delete_handler(httpd_req_t *req) {
 
 esp_err_t printer_locations_list_handler(httpd_req_t *req) {
   static const char *const perms[] = {"printers:read"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_printer_locations_list_json(&status);
+  cJSON *resp = bam_printer_locations_list_json(&caller, &status);
   return send_api_result(req, resp, status, false);
 }
 

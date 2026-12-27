@@ -193,9 +193,9 @@ class LibraryExtractZipTestCase(unittest.TestCase):
             self.assertEqual((st, body), (422, {"detail": "Invalid request"}), q)
         self.assertEqual(self.extract("pack.zip", good, "?folder_id=999"),
                          (404, {"detail": "Folder not found"}))
-        # Trailing slash is not a registered route.
-        st, _ = self.req("POST", "/api/v1/library/files/extract-zip/", raw=multipart("a.zip", good)[0],
-                         ctype=multipart("a.zip", good)[1])[:2]
+        # Trailing slash is not a registered route (bodyless: the router answers
+        # 404 before reading a body, which races the local HTTP client on Windows).
+        st, _ = self.req("POST", "/api/v1/library/files/extract-zip/")[:2]
         self.assertEqual(st, 404)
 
         # External target folders are rejected before opening the ZIP.

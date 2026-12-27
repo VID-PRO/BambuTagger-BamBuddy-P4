@@ -1219,10 +1219,78 @@ bool read_style_field(const cJSON *body, const char *key, bool *present, std::st
   return true;
 }
 
-std::map<std::string, int64_t> printer_location_counts_locked() {
+struct ResolvedPrinterScope {
+  bool restricted = false;
+  std::vector<int64_t> ids;  // sorted when restricted
+};
+
+ResolvedPrinterScope resolve_printer_scope_locked(const bam_auth_caller_t *caller) {
+  ResolvedPrinterScope out;
+  bool unrestricted = false;
+  std::vector<int64_t> ids;
+  if (!bam_auth_printer_scope_ids_locked(caller, &unrestricted, &ids)) {
+    out.restricted = true;  // fail closed
+    return out;
+  }
+  if (unrestricted) return out;
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  out.restricted = true;
+  out.ids = std::move(ids);
+  return out;
+}
+
+bool scope_allows_id(const ResolvedPrinterScope &scope, int64_t printer_id) {
+  if (!scope.restricted) return true;
+  return std::binary_search(scope.ids.begin(), scope.ids.end(), printer_id);
+}
+
+constexpr const char *kLocationScopeDetail =
+    "This location also holds printers you can't access, so only someone who can see them all may change it.";
+
+cJSON *ensure_location_all_in_scope_locked(const ResolvedPrinterScope &scope,
+                                           const std::vector<std::string> &names, int *status) {
+  if (!scope.restricted || names.empty()) return nullptr;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return nullptr;
+  sqlite3_stmt *st = nullptr;
+  const char *sql = "SELECT id FROM printers WHERE location = ?1;";
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return nullptr;
+  bool blocked = false;
+  for (const auto &name : names) {
+    if (name.empty()) continue;
+    sqlite3_reset(st);
+    sqlite3_clear_bindings(st);
+    sqlite3_bind_text(st, 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      if (!scope_allows_id(scope, sqlite3_column_int64(st, 0))) {
+        blocked = true;
+        break;
+      }
+    }
+    if (blocked) break;
+  }
+  sqlite3_finalize(st);
+  if (!blocked) return nullptr;
+  return status_error(403, kLocationScopeDetail, status);
+}
+
+std::map<std::string, int64_t> printer_location_counts_locked(const ResolvedPrinterScope *scope = nullptr) {
   std::map<std::string, int64_t> counts;
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return counts;
+  if (scope != nullptr && scope->restricted) {
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "SELECT id, location FROM printers WHERE location IS NOT NULL AND trim(location) <> '';";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return counts;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      if (!scope_allows_id(*scope, sqlite3_column_int64(st, 0))) continue;
+      counts[col_text(st, 1)]++;
+    }
+    sqlite3_finalize(st);
+    return counts;
+  }
   sqlite3_stmt *st = nullptr;
   const char *sql =
       "SELECT location, count(*) FROM printers WHERE location IS NOT NULL AND trim(location) <> '' "
@@ -1600,7 +1668,7 @@ esp_err_t bam_domain_init(void) {
 
 // ---- Printers --------------------------------------------------------------
 
-cJSON *bam_printers_list_json(bool include_secrets, int *status) {
+cJSON *bam_printers_list_json(const bam_auth_caller_t *caller, bool include_secrets, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   std::vector<int64_t> ids;
@@ -1608,9 +1676,13 @@ cJSON *bam_printers_list_json(bool include_secrets, int *status) {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, "SELECT id FROM printers ORDER BY name, id;", -1, &st, nullptr) == SQLITE_OK) {
-      while (sqlite3_step(st) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(st, 0));
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const int64_t id = sqlite3_column_int64(st, 0);
+        if (scope_allows_id(scope, id)) ids.push_back(id);
+      }
       sqlite3_finalize(st);
     }
   }
@@ -1629,13 +1701,17 @@ cJSON *bam_printers_list_json(bool include_secrets, int *status) {
   return arr;
 }
 
-cJSON *bam_printers_get_json(int64_t printer_id, bool include_secrets, int *status) {
+cJSON *bam_printers_get_json(int64_t printer_id, const bam_auth_caller_t *caller, bool include_secrets,
+                             int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   PrinterRow row;
   {
     DbLock lock;
-    if (!load_printer_by_id_locked(printer_id, row)) return status_error(404, "Printer not found", status);
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
+    if (!scope_allows_id(scope, printer_id) || !load_printer_by_id_locked(printer_id, row)) {
+      return status_error(404, "Printer not found", status);
+    }
   }
   cJSON *obj = printer_to_json(row, include_secrets);
   if (obj != nullptr && status != nullptr) *status = 200;
@@ -1717,18 +1793,26 @@ cJSON *bam_printers_create_json(const cJSON *body, int *status) {
     if (!write_printer_locked(p, true, &new_id)) return status_error(500, "Failed to create printer", status);
   }
   ESP_LOGI(kDomainTag, "Created printer id=%lld name=%s", static_cast<long long>(new_id), p.name.c_str());
-  return bam_printers_get_json(new_id, true, status);
+  return bam_printers_get_json(new_id, nullptr, true, status);
 }
 
-cJSON *bam_printers_update_json(int64_t printer_id, const cJSON *body, int *status) {
+cJSON *bam_printers_update_json(int64_t printer_id, const bam_auth_caller_t *caller, const cJSON *body,
+                                int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
 
   PrinterRow p;
+  bool had_location_before = false;
+  std::string location_before;
   {
     DbLock lock;
-    if (!load_printer_by_id_locked(printer_id, p)) return status_error(404, "Printer not found", status);
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
+    if (!scope_allows_id(scope, printer_id) || !load_printer_by_id_locked(printer_id, p)) {
+      return status_error(404, "Printer not found", status);
+    }
+    had_location_before = p.has_location;
+    location_before = p.location;
   }
   std::string name, ip, access, model, location, ext_url, ext_type, ext_snap;
   bool name_p = false, ip_p = false, access_p = false, model_p = false, location_p = false, location_null = false;
@@ -1830,27 +1914,51 @@ cJSON *bam_printers_update_json(int64_t printer_id, const cJSON *body, int *stat
   if (p.has_plate_capacity && p.has_plates_remaining && p.plates_remaining > p.plate_capacity) {
     return status_error(400, "plates_remaining cannot exceed plate_capacity", status);
   }
+  std::vector<std::string> move_check_names;
+  bool location_changed = false;
+  if (location_p || location_null) {
+    const std::string before = had_location_before ? location_before : "";
+    const std::string after = p.has_location ? p.location : "";
+    if (after != before) {
+      location_changed = true;
+      if (had_location_before && !location_before.empty()) move_check_names.push_back(location_before);
+      if (p.has_location && !p.location.empty()) move_check_names.push_back(p.location);
+    }
+  }
 
   {
     DbLock lock;
+    if (location_changed) {
+      const auto grantees = location_grantees_locked(move_check_names);
+      if (!grantees.empty() && is_auth_enabled_locked() &&
+          !(caller != nullptr && caller->has_user && caller->is_admin)) {
+        return status_error(403,
+                            "Moving this printer to another location changes which groups can access it. "
+                            "Only an admin can do that.",
+                            status);
+      }
+    }
     if (!write_printer_locked(p, false, nullptr)) return status_error(500, "Failed to update printer", status);
   }
   if (capacity_p || remaining_p) {
     emit_printer_plates_changed(printer_id, p.has_plates_remaining, p.plates_remaining, p.has_plate_capacity,
                                 p.plate_capacity);
   }
-  return bam_printers_get_json(printer_id, true, status);
+  return bam_printers_get_json(printer_id, nullptr, true, status);
 }
 
-cJSON *bam_printers_delete_json(int64_t printer_id, int *status) {
+cJSON *bam_printers_delete_json(int64_t printer_id, const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
     PrinterRow row;
-    if (!load_printer_by_id_locked(printer_id, row)) return status_error(404, "Printer not found", status);
+    if (!scope_allows_id(scope, printer_id) || !load_printer_by_id_locked(printer_id, row)) {
+      return status_error(404, "Printer not found", status);
+    }
     sqlite3_stmt *st = nullptr;
     const char *del_group = "DELETE FROM group_printers WHERE printer_id = ?1;";
     if (sqlite3_prepare_v2(db, del_group, -1, &st, nullptr) == SQLITE_OK) {
@@ -1867,6 +1975,7 @@ cJSON *bam_printers_delete_json(int64_t printer_id, int *status) {
     sqlite3_finalize(st);
     if (!ok) return status_error(500, "Failed to delete printer", status);
   }
+  bam_auth_drop_printers_from_api_keys(&printer_id, 1);
   ESP_LOGI(kDomainTag, "Deleted printer id=%lld", static_cast<long long>(printer_id));
   cJSON *obj = cJSON_CreateObject();
   if (obj != nullptr) cJSON_AddStringToObject(obj, "message", "Printer deleted successfully");
@@ -2893,7 +3002,7 @@ cJSON *bam_assignments_delete_json(int64_t printer_id, int64_t ams_id, int64_t t
 
 // ---- /api/v1/printer-locations (Phase 2b) ----------------------------------
 
-cJSON *bam_printer_locations_list_json(int *status) {
+cJSON *bam_printer_locations_list_json(const bam_auth_caller_t *caller, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   std::vector<PrinterLocationEntry> entries;
@@ -2901,9 +3010,11 @@ cJSON *bam_printer_locations_list_json(int *status) {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
-    const auto counts = printer_location_counts_locked();
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
+    const auto counts = printer_location_counts_locked(&scope);
     std::set<std::string> seen;
     for (const auto &row : load_printer_locations_locked()) {
+      if (scope.restricted && counts.find(row.name) == counts.end()) continue;
       PrinterLocationEntry e;
       e.has_id = true;
       e.id = row.id;
@@ -3029,10 +3140,17 @@ cJSON *bam_printer_locations_update_json(const bam_auth_caller_t *caller, const 
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
     PrinterLocationRow row;
     const bool has_row = load_printer_location_by_name_locked(name, row);
     if (!has_row && printer_location_counts_locked().count(name) == 0) {
       return status_error(404, "Location not found", status);
+    }
+    if (scope.restricted && printer_location_counts_locked(&scope).count(name) == 0) {
+      return status_error(404, "Location not found", status);
+    }
+    if (cJSON *scope_err = ensure_location_all_in_scope_locked(scope, std::vector<std::string>{name}, status)) {
+      return scope_err;
     }
     std::string final_name = name;
     if (has_new_name && new_name != name) {
@@ -3187,14 +3305,24 @@ cJSON *bam_printer_locations_delete_json(const bam_auth_caller_t *caller, const 
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
-    cJSON *access_err = check_location_access_change_locked(location_grantees_locked(names), caller, status);
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
+    std::vector<std::string> selected = names;
+    if (scope.restricted) {
+      const auto scoped_counts = printer_location_counts_locked(&scope);
+      selected.clear();
+      for (const auto &n : names) {
+        if (scoped_counts.count(n) != 0) selected.push_back(n);
+      }
+    }
+    if (cJSON *scope_err = ensure_location_all_in_scope_locked(scope, selected, status)) return scope_err;
+    cJSON *access_err = check_location_access_change_locked(location_grantees_locked(selected), caller, status);
     if (access_err != nullptr) return access_err;
     const auto counts = printer_location_counts_locked();
     std::set<std::string> row_names;
     for (const auto &row : load_printer_locations_locked()) row_names.insert(row.name);
     if (!exec_ok("BEGIN IMMEDIATE;")) return status_error(500, "Failed to delete location", status);
     bool ok = true;
-    for (const auto &name : names) {
+    for (const auto &name : selected) {
       if (row_names.count(name) != 0 || counts.count(name) != 0) deleted++;
       sqlite3_stmt *st = nullptr;
       if (!ok || sqlite3_prepare_v2(db,
@@ -3274,11 +3402,12 @@ cJSON *bam_printer_locations_assign_json(const bam_auth_caller_t *caller, const 
     if (has_location && printer_location_conflicts_locked(location)) {
       return status_error(409, kDuplicateLocationDetail, status);
     }
+    const ResolvedPrinterScope scope = resolve_printer_scope_locked(caller);
     std::vector<int64_t> missing;
     std::vector<PrinterRow> found;
     for (int64_t id : ids) {
       PrinterRow p;
-      if (load_printer_by_id_locked(id, p)) {
+      if (scope_allows_id(scope, id) && load_printer_by_id_locked(id, p)) {
         found.push_back(p);
       } else {
         missing.push_back(id);

@@ -545,10 +545,49 @@ void replace_group_locations_locked(int64_t group_id, const std::vector<std::str
   }
 }
 
+void replace_group_printers_locked(int64_t group_id, const std::vector<int64_t> &printer_ids) {
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "DELETE FROM group_printers WHERE group_id = ?1;", -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_int64(st, 1, group_id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+  }
+  std::set<int64_t> ordered(printer_ids.begin(), printer_ids.end());
+  const char *ins_sql = "INSERT OR IGNORE INTO group_printers (group_id, printer_id) VALUES (?1, ?2);";
+  for (int64_t pid : ordered) {
+    if (sqlite3_prepare_v2(db, ins_sql, -1, &st, nullptr) != SQLITE_OK) return;
+    sqlite3_bind_int64(st, 1, group_id);
+    sqlite3_bind_int64(st, 2, pid);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+  }
+}
+
+// Expects the storage lock to be held. Unknown ids are reported sorted/unique.
 bool printers_exist_locked(const std::vector<int64_t> &printer_ids, std::vector<int64_t> *missing) {
-  // Phase 1 has no printers table yet: every concrete printer id is invalid.
-  if (missing != nullptr) *missing = printer_ids;
-  return printer_ids.empty();
+  std::set<int64_t> wanted(printer_ids.begin(), printer_ids.end());
+  if (missing != nullptr) missing->clear();
+  if (wanted.empty()) return true;
+  sqlite3 *db = bam_storage_db();
+  std::set<int64_t> found;
+  if (db != nullptr) {
+    std::string sql = "SELECT id FROM printers WHERE id IN (";
+    for (size_t i = 0; i < wanted.size(); i++) sql += (i == 0 ? "?" : ",?");
+    sql += ");";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      int idx = 1;
+      for (int64_t pid : wanted) sqlite3_bind_int64(st, idx++, pid);
+      while (sqlite3_step(st) == SQLITE_ROW) found.insert(sqlite3_column_int64(st, 0));
+      sqlite3_finalize(st);
+    }
+  }
+  for (int64_t pid : wanted) {
+    if (found.count(pid) == 0 && missing != nullptr) missing->push_back(pid);
+  }
+  return found.size() == wanted.size();
 }
 
 std::string join_ints(const std::vector<int64_t> &ids, const char *sep) {
@@ -1078,6 +1117,8 @@ bool bam_auth_authorize(const char *authorization, const char *x_api_key, const 
 
   if (via_key) {
     caller.via_api_key = true;
+    caller.has_api_key = true;
+    caller.api_key_id = key.id;
     if (has_owner) {
       caller.has_user = true;
       caller.user_id = owner.id;
@@ -1251,11 +1292,6 @@ cJSON *bam_api_keys_create_json(const bam_auth_caller_t *caller, const cJSON *bo
     return error_body(400, "can_access_cloud requires authentication to be enabled (per-user cloud tokens)", status,
                       nullptr, false);
   }
-  if (!printer_ids.empty()) {
-    const std::string detail = "Invalid printers: " + join_ints(printer_ids, ", ");
-    return error_body(400, detail.c_str(), status, nullptr, false);
-  }
-
   const std::string full_key = "bb_" + random_token_urlsafe(32);
   key.key_prefix = full_key.substr(0, 8) + "...";
   const int64_t t0 = esp_timer_get_time();
@@ -1268,6 +1304,13 @@ cJSON *bam_api_keys_create_json(const bam_auth_caller_t *caller, const cJSON *bo
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return error_body(503, kStorageNotReadyDetail, status, nullptr, false);
+    if (!printer_ids.empty()) {
+      std::vector<int64_t> missing;
+      if (!printers_exist_locked(printer_ids, &missing)) {
+        const std::string detail = "Invalid printers: " + join_ints(missing, ", ");
+        return error_body(400, detail.c_str(), status, nullptr, false);
+      }
+    }
     const char *sql =
         "INSERT INTO api_keys (name, key_hash, key_prefix, user_id, can_queue, can_control_printer, can_read_status, "
         "can_manage_library, can_manage_inventory, can_manage_maintenance, can_manage_archives, can_manage_projects, "
@@ -1390,13 +1433,9 @@ cJSON *bam_api_keys_update_json(int64_t key_id, const cJSON *body, int *status) 
   if (!read_optional_int_list(body, "printer_ids", &printer_ids, &printer_ids_present)) {
     return error_body(422, "Invalid request", status, nullptr, false);
   }
-  if (printer_ids_present && !printer_ids.empty()) {
-    const std::string detail = "Invalid printers: " + join_ints(printer_ids, ", ");
-    return error_body(400, detail.c_str(), status, nullptr, false);
-  }
   if (printer_ids_present) {
     key.has_printer_ids = true;
-    key.printer_ids_json = "[]";
+    key.printer_ids_json = "[" + join_ints(printer_ids, ",") + "]";
   }
 
   bool expires_present = false;
@@ -1413,6 +1452,13 @@ cJSON *bam_api_keys_update_json(int64_t key_id, const cJSON *body, int *status) 
 
   {
     DbLock lock;
+    if (printer_ids_present && !printer_ids.empty()) {
+      std::vector<int64_t> missing;
+      if (!printers_exist_locked(printer_ids, &missing)) {
+        const std::string detail = "Invalid printers: " + join_ints(missing, ", ");
+        return error_body(400, detail.c_str(), status, nullptr, false);
+      }
+    }
     if (!update_api_key_row_locked(key)) return error_body(500, "Failed to update API key", status, nullptr, false);
     if (!key.enabled || api_key_expired_locked(key)) drop_api_key_tokens_locked(key.id);
     if (!load_api_key_by_id_locked(key.id, key)) return error_body(500, "Failed to update API key", status, nullptr, false);
@@ -2053,11 +2099,6 @@ cJSON *bam_groups_create_json(const cJSON *body, int *status) {
   if (restrict_filaments && name == "Administrators") {
     return error_body(400, "Administrators can always use every filament", status, nullptr, false);
   }
-  std::vector<int64_t> missing_printers;
-  if (!printers_exist_locked(printer_ids, &missing_printers)) {
-    const std::string detail = "Invalid printers: " + join_ints(missing_printers, ", ");
-    return error_body(400, detail.c_str(), status, nullptr, false);
-  }
   std::vector<std::string> clean_locs;
   bool loc_too_long = false;
   if (!clean_locations(locations, &clean_locs, &loc_too_long)) {
@@ -2069,6 +2110,13 @@ cJSON *bam_groups_create_json(const cJSON *body, int *status) {
     DbLock lock;
     sqlite3 *db = bam_storage_db();
     if (db == nullptr) return error_body(503, kStorageNotReadyDetail, status, nullptr, false);
+    if (!printer_ids.empty()) {
+      std::vector<int64_t> missing_printers;
+      if (!printers_exist_locked(printer_ids, &missing_printers)) {
+        const std::string detail = "Invalid printers: " + join_ints(missing_printers, ", ");
+        return error_body(400, detail.c_str(), status, nullptr, false);
+      }
+    }
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(db, "SELECT 1 FROM groups WHERE name = ?1 LIMIT 1;", -1, &st, nullptr) != SQLITE_OK) {
       return error_body(500, "Failed to create group", status, nullptr, false);
@@ -2105,6 +2153,7 @@ cJSON *bam_groups_create_json(const cJSON *body, int *status) {
     sqlite3_finalize(st);
     if (!ok) return error_body(500, "Failed to create group", status, nullptr, false);
     new_id = sqlite3_last_insert_rowid(db);
+    if (!printer_ids.empty()) replace_group_printers_locked(new_id, printer_ids);
     if (!clean_locs.empty()) replace_group_locations_locked(new_id, clean_locs);
   }
   cJSON *created = bam_groups_get_json(new_id, status);
@@ -2245,6 +2294,7 @@ cJSON *bam_groups_update_json(int64_t group_id, const cJSON *body, int *status) 
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     if (!ok) return error_body(500, "Failed to update group", status, nullptr, false);
+    if (printer_ids_present) replace_group_printers_locked(g.id, printer_ids);
     if (locations_present) replace_group_locations_locked(g.id, clean_locs);
   }
   return bam_groups_get_json(group_id, status);
@@ -2361,3 +2411,203 @@ cJSON *bam_groups_remove_user_json(int64_t group_id, int64_t user_id, int *statu
 }
 
 }  // extern "C"
+
+namespace bamauth {
+
+namespace {
+
+void load_user_printer_scope_locked(int64_t user_id, bool *unrestricted, std::vector<int64_t> *ids) {
+  if (unrestricted != nullptr) *unrestricted = false;
+  if (ids != nullptr) ids->clear();
+  if (user_id <= 0) return;
+  UserRow user;
+  if (!load_user_by_id_locked(user_id, user) || !user.is_active) return;
+  if (user.is_admin()) {
+    if (unrestricted != nullptr) *unrestricted = true;
+    return;
+  }
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return;
+  std::vector<int64_t> restricted;
+  sqlite3_stmt *st = nullptr;
+  const char *gsql =
+      "SELECT g.id FROM groups g JOIN user_groups ug ON ug.group_id = g.id "
+      "WHERE ug.user_id = ?1 AND g.restrict_printers = 1;";
+  if (sqlite3_prepare_v2(db, gsql, -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_int64(st, 1, user_id);
+    while (sqlite3_step(st) == SQLITE_ROW) restricted.push_back(sqlite3_column_int64(st, 0));
+    sqlite3_finalize(st);
+  }
+  if (restricted.empty()) {
+    if (unrestricted != nullptr) *unrestricted = true;
+    return;
+  }
+  std::set<int64_t> allowed;
+  std::string marks;
+  for (size_t i = 0; i < restricted.size(); i++) marks += (i == 0 ? "?" : ",?");
+  const auto collect = [&](const std::string &sql) {
+    sqlite3_stmt *q = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &q, nullptr) != SQLITE_OK) return;
+    int idx = 1;
+    for (int64_t gid : restricted) sqlite3_bind_int64(q, idx++, gid);
+    while (sqlite3_step(q) == SQLITE_ROW) allowed.insert(sqlite3_column_int64(q, 0));
+    sqlite3_finalize(q);
+  };
+  collect("SELECT DISTINCT printer_id FROM group_printers WHERE group_id IN (" + marks + ");");
+  collect("SELECT DISTINCT p.id FROM printers p JOIN group_locations gl ON gl.location = p.location "
+          "WHERE gl.group_id IN (" + marks + ");");
+  if (ids != nullptr) ids->assign(allowed.begin(), allowed.end());
+}
+
+}  // namespace
+
+bool printer_scope_ids_locked_impl(const bam_auth_caller_t *caller, bool *unrestricted,
+                                   std::vector<int64_t> *ids) {
+  if (unrestricted != nullptr) *unrestricted = false;
+  if (ids != nullptr) ids->clear();
+  if (caller == nullptr || !caller->auth_enabled) {
+    if (unrestricted != nullptr) *unrestricted = true;
+    return true;
+  }
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return true;
+  if (caller->via_api_key) {
+    if (!caller->has_api_key || caller->api_key_id <= 0) return true;
+    ApiKeyRow key;
+    if (!load_api_key_by_id_locked(caller->api_key_id, key)) return true;
+    const bool key_unrestricted = !key.has_printer_ids;
+    std::set<int64_t> key_ids;
+    if (!key_unrestricted) {
+      cJSON *arr = cJSON_ParseWithLength(key.printer_ids_json.c_str(),
+                                         static_cast<int>(key.printer_ids_json.size()));
+      if (arr != nullptr && cJSON_IsArray(arr)) {
+        const cJSON *item = nullptr;
+        cJSON_ArrayForEach(item, arr) {
+          if (item != nullptr && cJSON_IsNumber(item) && std::isfinite(item->valuedouble) &&
+              std::floor(item->valuedouble) == item->valuedouble) {
+            key_ids.insert(static_cast<int64_t>(item->valuedouble));
+          }
+        }
+      }
+      if (arr != nullptr) cJSON_Delete(arr);
+    }
+    bool owner_unrestricted = true;
+    std::vector<int64_t> owner_ids;
+    if (key.has_owner) load_user_printer_scope_locked(key.user_id, &owner_unrestricted, &owner_ids);
+    if (key_unrestricted) {
+      if (owner_unrestricted) {
+        if (unrestricted != nullptr) *unrestricted = true;
+        return true;
+      }
+      if (ids != nullptr) *ids = owner_ids;
+      return true;
+    }
+    if (!owner_unrestricted) {
+      const std::set<int64_t> owner_set(owner_ids.begin(), owner_ids.end());
+      std::set<int64_t> inter;
+      for (int64_t pid : key_ids) {
+        if (owner_set.count(pid) != 0) inter.insert(pid);
+      }
+      key_ids.swap(inter);
+    }
+    if (ids != nullptr) ids->assign(key_ids.begin(), key_ids.end());
+    return true;
+  }
+  if (caller->via_jwt) {
+    if (caller->is_admin) {
+      if (unrestricted != nullptr) *unrestricted = true;
+      return true;
+    }
+    load_user_printer_scope_locked(caller->user_id, unrestricted, ids);
+    return true;
+  }
+  return true;
+}
+
+bool caller_has_permission_impl(const bam_auth_caller_t *caller, const char *permission) {
+  if (caller == nullptr || !caller->auth_enabled) return true;
+  if (caller->via_api_key) return false;
+  if (caller->is_admin) return true;
+  if (permission == nullptr) return false;
+  DbLock lock;
+  UserRow user;
+  if (!load_user_by_id_locked(caller->user_id, user) || !user.is_active) return false;
+  return user.is_admin() || user.has_permission(permission);
+}
+
+void drop_printers_from_api_keys_impl(const int64_t *printer_ids, size_t count) {
+  if (printer_ids == nullptr || count == 0) return;
+  const std::set<int64_t> gone(printer_ids, printer_ids + count);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return;
+  std::vector<std::pair<int64_t, std::string>> rows;
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT id, printer_ids FROM api_keys WHERE printer_ids IS NOT NULL;", -1, &st,
+                         nullptr) == SQLITE_OK) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const unsigned char *txt = sqlite3_column_text(st, 1);
+      const int len = sqlite3_column_bytes(st, 1);
+      rows.emplace_back(sqlite3_column_int64(st, 0),
+                        txt != nullptr ? std::string(reinterpret_cast<const char *>(txt), static_cast<size_t>(len))
+                                       : std::string());
+    }
+    sqlite3_finalize(st);
+  }
+  for (const auto &kv : rows) {
+    cJSON *arr = cJSON_ParseWithLength(kv.second.c_str(), static_cast<int>(kv.second.size()));
+    if (arr == nullptr) continue;
+    if (!cJSON_IsArray(arr)) {
+      cJSON_Delete(arr);
+      continue;
+    }
+    std::vector<int64_t> kept;
+    bool changed = false;
+    const cJSON *item = nullptr;
+    cJSON_ArrayForEach(item, arr) {
+      if (item == nullptr || !cJSON_IsNumber(item) || !std::isfinite(item->valuedouble) ||
+          std::floor(item->valuedouble) != item->valuedouble) {
+        continue;
+      }
+      const int64_t pid = static_cast<int64_t>(item->valuedouble);
+      if (gone.count(pid) != 0) changed = true;
+      else kept.push_back(pid);
+    }
+    cJSON_Delete(arr);
+    if (!changed) continue;
+    std::string updated = "[";
+    for (size_t i = 0; i < kept.size(); i++) {
+      if (i != 0) updated += ",";
+      updated += std::to_string(kept[i]);
+    }
+    updated += "]";
+    sqlite3_stmt *us = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE api_keys SET printer_ids = ?1 WHERE id = ?2;", -1, &us, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(us, 1, updated.c_str(), static_cast<int>(updated.size()), SQLITE_TRANSIENT);
+      sqlite3_bind_int64(us, 2, kv.first);
+      sqlite3_step(us);
+      sqlite3_finalize(us);
+    }
+  }
+}
+
+}  // namespace bamauth
+
+bool bam_auth_printer_scope_ids_locked(const bam_auth_caller_t *caller, bool *unrestricted,
+                                       std::vector<int64_t> *ids) {
+  return bamauth::printer_scope_ids_locked_impl(caller, unrestricted, ids);
+}
+
+bool bam_auth_printer_scope_ids(const bam_auth_caller_t *caller, bool *unrestricted,
+                                std::vector<int64_t> *ids) {
+  bamauth::DbLock lock;
+  return bamauth::printer_scope_ids_locked_impl(caller, unrestricted, ids);
+}
+
+bool bam_auth_caller_has_permission(const bam_auth_caller_t *caller, const char *permission) {
+  return bamauth::caller_has_permission_impl(caller, permission);
+}
+
+void bam_auth_drop_printers_from_api_keys(const int64_t *printer_ids, size_t count) {
+  bamauth::drop_printers_from_api_keys_impl(printer_ids, count);
+}

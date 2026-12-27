@@ -558,6 +558,11 @@ batches implemented; library-file sources since the library slice)
 - [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
   client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
   file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
+- [x] Printer scope core (#1727): group/API-key `printer_ids` validation + persistence (unknown
+  ids -> `400 Invalid printers`), restricted-group picks + granted locations and API-key ∩
+  owner scope resolution, `/api/v1/printers` + `/api/v1/printer-locations` filtering and
+  write guards, `access_code` visibility, printer-delete cleanup; simulator +
+  `tests/test_simulator_printer_scope.py`
 - [x] External library folders + scan (schema v25 / 42 tables adds `library_files.fs_modified_at`):
   `/api/v1/library/folders/external` validation and `/api/v1/library/folders/{id}/scan`
   recursive sync (thumbnails/metadata, hidden filtering, fs mtimes, cleanup, queue/variant

@@ -224,6 +224,16 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       printer rebind (incl. null) clearing target/resolved fields with cross-model mismatch
       skips and no-op same-printer case, transactional updates and upstream message/skip
       counts; simulator + `tests/test_simulator_queue_bulk.py`.
+- [x] **Phase 2c: printer scope core** (upstream #1727, `docs/AUTH.md` + `docs/DOMAIN.md`):
+      group/API-key `printer_ids` validation against `printers` (`400 Invalid printers:
+      <sorted missing>`) and persistence (`group_printers`, compact JSON); scope resolution
+      (restricted groups = picked printers + granted locations, API keys = own list ∩ owner
+      scope, fail-closed for deleted/disabled principals); `/api/v1/printers` list/get/update/
+      delete filtering (`404` out of scope), grant-changing location move admin guard,
+      printer-delete cleanup of API-key ids; `/api/v1/printer-locations` scoped list counts,
+      mixed-location `403`, delete intersection, scoped assign; printer `access_code` only for
+      auth-off/admin/JWT with `printers:update`; simulator + `tests/test_simulator_printer_scope.py`.
+      Remaining route families + WebSocket scope filtering + filament policies follow.
 - [x] **Phase 2c: external library folders + scanning** (`POST
       /api/v1/library/folders/external`, `POST /api/v1/library/folders/{id}/scan`,
       `docs/LIBRARY.md`): allowlist/reserved-path validation + disabled default, shared
@@ -543,7 +553,8 @@ duplicate; runtime variant dispatch deferred); queue WS events deferred.
 - [ ] Printer connectivity (Phase 2c): MQTT status/telemetry client (Bambu local protocol, TLS),
       FTPS file client for print jobs/timelapse, `/printers/{id}/status|connect|disconnect|files`,
       SSDP/ARP/mDNS discovery; assignment auto-configure (live `configured`, `printer_offline`,
-      fingerprints, AMS labels); printer/filament scope enforcement for groups and API keys.
+      fingerprints, AMS labels); remaining printer-scope filtering on archives/queue/library/
+      projects/print_log/inventory/maintenance/WebSocket events and filament rule policies.
 - [x] 3MF parser (ROM miniz ZIP + XML/JSON metadata + thumbnail), queue core and library
       files/folders core (schema v13, `docs/ARCHIVES.md`, `docs/QUEUE.md`, `docs/LIBRARY.md`);
       remaining: slicer → server upload flow, library sweeper,
