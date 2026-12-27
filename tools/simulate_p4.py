@@ -10529,11 +10529,14 @@ def _writable_check(con: sqlite3.Connection, folder_id: int, actor: dict | None)
 def _archive_link(con: sqlite3.Connection, archive_id: int | None, actor: dict | None) -> tuple[int | None, str | None]:
     if not archive_id:
         return None, None
-    row = con.execute("SELECT print_name, filename, created_by_id, deleted_at FROM print_archives WHERE id = ?",
-                      (archive_id,)).fetchone()
+    row = con.execute("SELECT print_name, filename, created_by_id, deleted_at, printer_id "
+                      "FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
     if row is None or row["deleted_at"] is not None:
         return None, None
     if not _lib_sees_all(actor) and not _lib_actor_owns(actor, row["created_by_id"]):
+        return None, None
+    scope = _printer_scope_for_caller(con, actor)
+    if not _archive_allows_scope(con, int(archive_id), row["printer_id"], scope):
         return None, None
     return int(archive_id), (row["print_name"] or row["filename"] or "")
 
@@ -15231,19 +15234,25 @@ def library_add_to_queue(payload: object, actor: dict | None) -> tuple[int, obje
         return 400, {"detail": "Cannot specify both printer_id and target_model"}
     con = db_connect()
     try:
+        scope = _printer_scope_for_caller(con, actor)
         printer_model = ""
         canonical_model = ""
         if printer_raw is not None:
+            if not _printer_scope_allows(scope, int(printer_raw)):
+                return 404, {"detail": "Printer not found"}
             printer_row = con.execute("SELECT id, model FROM printers WHERE id = ?", (int(printer_raw),)).fetchone()
             if printer_row is None:
                 return 400, {"detail": "Printer not found"}
             printer_model = printer_row["model"] or ""
-        elif target_model_norm:
-            row = con.execute("SELECT model FROM printers WHERE lower(model) = lower(?) AND is_active = 1 "
-                              "ORDER BY id LIMIT 1", (target_model_norm,)).fetchone()
-            if row is None:
-                return 400, {"detail": f"No active printers for model: {target_model_norm}"}
-            canonical_model = row["model"] or ""
+        else:
+            if not _queue_model_target_allowed(actor, scope):
+                return 400, {"detail": _QUEUE_MODEL_LIMIT_DETAIL}
+            if target_model_norm:
+                row = con.execute("SELECT model FROM printers WHERE lower(model) = lower(?) AND is_active = 1 "
+                                  "ORDER BY id LIMIT 1", (target_model_norm,)).fetchone()
+                if row is None:
+                    return 400, {"detail": f"No active printers for model: {target_model_norm}"}
+                canonical_model = row["model"] or ""
         review_required = _queue_review_required(actor)
         confirm_outcome = _queue_setting_bool(con, "default_confirm_outcome", False)
         bed_levelling = _queue_setting_tristate(con, "default_bed_levelling", "auto")
@@ -21438,6 +21447,10 @@ class Handler(BaseHTTPRequestHandler):
         actor = {
             "auth_enabled": bool(caller.get("auth_enabled")),
             "via_api_key": bool(caller.get("via_api_key")),
+            "via_jwt": bool(caller.get("via_jwt")),
+            "is_admin": bool(caller.get("is_admin")),
+            "api_key_id": caller.get("api_key_id"),
+            "username": caller.get("username", ""),
             "has_user": bool(caller.get("has_user")),
             "user_id": int(caller.get("user_id") or 0),
             "can_archive_read_all": caller_can("archives:read_all"),
@@ -21477,6 +21490,11 @@ class Handler(BaseHTTPRequestHandler):
         def build_actor(caller: dict) -> dict:
             return {
                 "auth_enabled": bool(caller.get("auth_enabled")),
+                "via_api_key": bool(caller.get("via_api_key")),
+                "via_jwt": bool(caller.get("via_jwt")),
+                "is_admin": bool(caller.get("is_admin")),
+                "api_key_id": caller.get("api_key_id"),
+                "username": caller.get("username", ""),
                 "has_user": bool(caller.get("has_user")),
                 "user_id": int(caller.get("user_id") or 0),
                 "read_all": caller_can("library:read_all"),
@@ -21568,6 +21586,11 @@ class Handler(BaseHTTPRequestHandler):
         def build_actor(caller: dict) -> dict:
             return {
                 "auth_enabled": bool(caller.get("auth_enabled")),
+                "via_api_key": bool(caller.get("via_api_key")),
+                "via_jwt": bool(caller.get("via_jwt")),
+                "is_admin": bool(caller.get("is_admin")),
+                "api_key_id": caller.get("api_key_id"),
+                "username": caller.get("username", ""),
                 "has_user": bool(caller.get("has_user")),
                 "user_id": int(caller.get("user_id") or 0),
                 "read_all": caller_can("library:read_all"),
@@ -21702,6 +21725,11 @@ class Handler(BaseHTTPRequestHandler):
         def build_actor(caller: dict) -> dict:
             return {
                 "auth_enabled": bool(caller.get("auth_enabled")),
+                "via_api_key": bool(caller.get("via_api_key")),
+                "via_jwt": bool(caller.get("via_jwt")),
+                "is_admin": bool(caller.get("is_admin")),
+                "api_key_id": caller.get("api_key_id"),
+                "username": caller.get("username", ""),
                 "has_user": bool(caller.get("has_user")),
                 "user_id": int(caller.get("user_id") or 0),
                 "read_all": caller_can("library:read_all"),
@@ -21962,6 +21990,11 @@ class Handler(BaseHTTPRequestHandler):
         def build_actor(caller: dict) -> dict:
             return {
                 "auth_enabled": bool(caller.get("auth_enabled")),
+                "via_api_key": bool(caller.get("via_api_key")),
+                "via_jwt": bool(caller.get("via_jwt")),
+                "is_admin": bool(caller.get("is_admin")),
+                "api_key_id": caller.get("api_key_id"),
+                "username": caller.get("username", ""),
                 "has_user": bool(caller.get("has_user")),
                 "user_id": int(caller.get("user_id") or 0),
                 "read_all": caller_can("library:read_all"),
@@ -22139,6 +22172,11 @@ class Handler(BaseHTTPRequestHandler):
         def build_actor(caller: dict) -> dict:
             return {
                 "auth_enabled": bool(caller.get("auth_enabled")),
+                "via_api_key": bool(caller.get("via_api_key")),
+                "via_jwt": bool(caller.get("via_jwt")),
+                "is_admin": bool(caller.get("is_admin")),
+                "api_key_id": caller.get("api_key_id"),
+                "username": caller.get("username", ""),
                 "has_user": bool(caller.get("has_user")),
                 "user_id": int(caller.get("user_id") or 0),
                 "read_all": caller_can("library:read_all"),

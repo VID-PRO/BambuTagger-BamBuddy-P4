@@ -558,6 +558,9 @@ batches implemented; library-file sources since the library slice)
 - [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
   client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
   file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
+- [x] Printer scope for library folder archive links + add-to-queue (#1727): hidden
+  out-of-scope links/404s, run-visible archives, add-to-queue printer/model scope; simulator +
+  `tests/test_simulator_printer_scope_library.py`
 - [x] Filament scope policies (#3522): group allow/block rules in `/auth/me` and user/API-key
   responses (`filament_policies`), `POST /queue` 3MF requirement judging with overrides (403
   naming blocked filaments); simulator + `tests/test_simulator_filament_scope.py`

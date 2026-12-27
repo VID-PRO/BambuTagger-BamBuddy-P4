@@ -449,8 +449,7 @@ not in the public `/api/v1/settings` subset.
   history, todo, item routes, create/update/bulk/duplicate, batches, reorder/resume; model
   target/variant jobs are refused to restricted API keys) and WebSocket event delivery
   (per-printer events filtered by the token principal's scope, re-resolved per broadcast).
-  Remaining route families (archives/library/projects/remaining inventory/filament endpoints)
-  are follow-up slices.
+  Remaining route families (archives, projects) are follow-up slices.
 - **Filament rules policies (#3522) are enforced**: `UserResponse.filament_policies` (JWT
   `/auth/me`, `/users` list/get/create/update, and API-key `/auth/me` using its owner) reports
   `null` when the user is admin or in no `restrict_filaments` group, else one

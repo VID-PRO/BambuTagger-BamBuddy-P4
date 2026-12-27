@@ -4442,12 +4442,17 @@ esp_err_t queue_post_handler(httpd_req_t *req) {
 
 // ---- /api/v1/library/files (Phase 2c: library files core) ------------------
 
-void library_actor_fill(httpd_req_t *req, bool auth_enabled, bool has_user, int64_t user_id,
-                        bam_library_actor_t *actor) {
+void library_actor_fill(httpd_req_t *req, const bam_auth_caller_t &caller, bam_library_actor_t *actor) {
   *actor = {};
-  actor->auth_enabled = auth_enabled;
-  actor->has_user = has_user;
-  actor->user_id = user_id;
+  actor->auth_enabled = caller.auth_enabled;
+  actor->via_api_key = caller.via_api_key;
+  actor->via_jwt = caller.via_jwt;
+  actor->has_user = caller.has_user;
+  actor->is_admin = caller.is_admin;
+  actor->has_api_key = caller.has_api_key;
+  actor->user_id = caller.has_user ? caller.user_id : 0;
+  actor->api_key_id = caller.api_key_id;
+  std::snprintf(actor->username, sizeof(actor->username), "%.99s", caller.username);
   const std::string authorization = get_header(req, "Authorization");
   const std::string api_key = get_header(req, "X-API-Key");
   actor->read_all = request_caller_can(authorization, api_key, "library:read_all");
@@ -4567,7 +4572,7 @@ esp_err_t library_files_list_handler(httpd_req_t *req) {
     tag_ids.push_back(tid);
   }
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_files_list_json(has_folder, folder_id, include_root, internal_only, external_only,
                                             tag_ids.empty() ? nullptr : tag_ids.data(), tag_ids.size(),
@@ -4610,7 +4615,7 @@ esp_err_t library_files_extract_zip_handler(httpd_req_t *req) {
     return send_error_json(req, 400, "Invalid request body");
   }
   bam_library_actor_t actor = {};
-  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
+  library_actor_fill(req, caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_extract_zip_json(reinterpret_cast<const uint8_t *>(part.data), part.size,
                                              part.filename.c_str(), folder_id, preserve_structure,
@@ -4645,7 +4650,7 @@ esp_err_t library_files_upload_handler(httpd_req_t *req) {
     return send_error_json(req, 400, "Invalid request body");
   }
   bam_library_actor_t actor = {};
-  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
+  library_actor_fill(req, caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_file_create_from_3mf_json(
       reinterpret_cast<const uint8_t *>(part.data), part.size, part.filename.c_str(), clears_plate, folder_id, &actor,
@@ -4892,7 +4897,7 @@ esp_err_t library_files_put_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_file_update_json(id, doc, &actor, &status);
   cJSON_Delete(doc);
@@ -4908,7 +4913,7 @@ esp_err_t library_files_delete_handler(httpd_req_t *req) {
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
     bam_library_actor_t actor = {};
-    library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+    library_actor_fill(req, access.caller, &actor);
     int status = 500;
     cJSON *resp = bam_library_delete_photo_json(id, url_decode_path(segs[2]), &actor, &status);
     return send_api_result(req, resp, status, false);
@@ -4918,7 +4923,7 @@ esp_err_t library_files_delete_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_file_delete_json(id, &actor, &status);
   if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
@@ -4932,7 +4937,7 @@ esp_err_t library_folders_list_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_folders_tree_json(&actor, &status);
   return send_api_result(req, resp, status, false);
@@ -4947,7 +4952,7 @@ esp_err_t library_folders_external_create_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
+  library_actor_fill(req, caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_create_external_folder_json(doc, &actor, &status);
   cJSON_Delete(doc);
@@ -4965,7 +4970,7 @@ esp_err_t library_folders_scan_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
+  library_actor_fill(req, caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_scan_external_folder_json(id, &actor, &status);
   if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
@@ -4980,7 +4985,7 @@ esp_err_t library_folders_create_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, caller.auth_enabled, caller.has_user, caller.user_id, &actor);
+  library_actor_fill(req, caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_folder_create_json(doc, &actor, &status);
   cJSON_Delete(doc);
@@ -5007,7 +5012,7 @@ esp_err_t library_folders_get_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = nullptr;
   if (mode == 0) resp = bam_library_folder_get_json(id, &actor, &status);
@@ -5027,7 +5032,7 @@ esp_err_t library_folders_put_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_folder_update_json(id, doc, &actor, &status);
   cJSON_Delete(doc);
@@ -5043,7 +5048,7 @@ esp_err_t library_folders_delete_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_folder_delete_json(id, &actor, &status);
   if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
@@ -5071,7 +5076,7 @@ esp_err_t library_trash_list_handler(httpd_req_t *req) {
     offset = static_cast<int>(parsed);
   }
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_trash_list_json(&actor, limit, offset, &status);
   return send_api_result(req, resp, status, false);
@@ -5087,7 +5092,7 @@ esp_err_t library_trash_restore_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_trash_restore_json(id, &actor, &status);
   if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
@@ -5102,7 +5107,7 @@ esp_err_t library_trash_hard_delete_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_trash_hard_delete_json(id, &actor, &status);
   if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
@@ -5116,7 +5121,7 @@ esp_err_t library_trash_empty_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:delete_all", "library:delete_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_trash_empty_json(&actor, &status);
   if (status >= 200 && status < 300) bam_ws_broadcast_library_files_changed();
@@ -5184,7 +5189,7 @@ esp_err_t library_tags_list_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_tags_list_json(&actor, &status);
   return send_api_result(req, resp, status, false);
@@ -5243,7 +5248,7 @@ esp_err_t library_tags_bulk_assign_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_tags_bulk_assign_json(doc, &actor, &status);
   cJSON_Delete(doc);
@@ -5260,7 +5265,7 @@ esp_err_t library_variant_groups_create_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_variant_group_create_json(doc, &actor, &status);
   cJSON_Delete(doc);
@@ -5283,7 +5288,7 @@ esp_err_t library_variant_groups_get_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = by_file ? bam_library_variant_group_by_file_json(file_id, &actor, &status)
                         : bam_library_variant_group_get_json(group_id, &actor, &status);
@@ -5300,7 +5305,7 @@ esp_err_t library_variant_groups_patch_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_variant_group_update_json(group_id, doc, &actor, &status);
   cJSON_Delete(doc);
@@ -5320,7 +5325,7 @@ esp_err_t library_variant_groups_add_member_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_variant_group_add_member_json(group_id, doc, &actor, &status);
   cJSON_Delete(doc);
@@ -5344,7 +5349,7 @@ esp_err_t library_variant_groups_delete_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = remove_member ? bam_library_variant_group_remove_member_json(group_id, file_id, &actor, &status)
                               : bam_library_variant_group_delete_json(group_id, &actor, &status);
@@ -5361,7 +5366,7 @@ esp_err_t library_stats_handler(httpd_req_t *req) {
   esp_err_t send_err = ESP_OK;
   if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_stats_json(&actor, &status);
   return send_api_result(req, resp, status, false);
@@ -5376,7 +5381,7 @@ esp_err_t library_files_move_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_files_move_json(doc, &actor, &status);
   cJSON_Delete(doc);
@@ -5393,7 +5398,7 @@ esp_err_t library_bulk_delete_handler(httpd_req_t *req) {
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   bam_library_actor_t actor = {};
-  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  library_actor_fill(req, access.caller, &actor);
   int status = 500;
   cJSON *resp = bam_library_bulk_delete_json(doc, &actor, &status);
   cJSON_Delete(doc);
@@ -5460,7 +5465,7 @@ esp_err_t library_files_slicer_token_handler(httpd_req_t *req) {
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
     bam_library_actor_t actor = {};
-    library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+    library_actor_fill(req, access.caller, &actor);
     if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
     constexpr size_t kThumbMultipartCap = 3UL * 1024UL * 1024UL;
     if (static_cast<size_t>(req->content_len) > kThumbMultipartCap) {
@@ -5484,7 +5489,7 @@ esp_err_t library_files_slicer_token_handler(httpd_req_t *req) {
     esp_err_t send_err = ESP_OK;
     if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
     bam_library_actor_t actor = {};
-    library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+    library_actor_fill(req, access.caller, &actor);
     if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
     constexpr size_t kPhotoMultipartCap = 12UL * 1024UL * 1024UL;
     if (static_cast<size_t>(req->content_len) > kPhotoMultipartCap) {

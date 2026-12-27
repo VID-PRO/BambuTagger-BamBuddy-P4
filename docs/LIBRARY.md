@@ -272,7 +272,11 @@ id / API-key owner (`null` auth off or ownerless key); `project_id` = library fi
 Partial success answers 200 with both arrays. If no file could be added and at least one error
 exists the response is `400 {"detail": {"message": "No files could be added to the queue.",
 "errors": [...]}}` and nothing is inserted. Upstream's MQTT/notification/WS "jobs added"
-announcements and group/API-key printer-scope restrictions remain for later slices.
+announcements remain deferred. Printer scope (#1727) is enforced: `printer_id` must be in the
+caller's scope (`404 Printer not found`, checked before the missing-printer `400`), and a
+restricted API key without a `printer_id` (including model-inferred/unassigned batches) gets
+`400 A caller limited to certain printers must queue to a specific printer, not to any
+printer of a model`; restricted JWT users keep allowing model targeting.
 
 ## Stats and bulk operations
 
@@ -330,6 +334,14 @@ engine fields (`print_time_seconds`, `filament_used_grams`, `filament_type`, `fi
 explicit value (turning it on for a file that does not clear needs `printers:clear_plate`).
 Existing queue rows keep their `library_file_id` after the file is trashed (trash only hides
 the file from library listings).
+
+Printer scope (#1727, auth enabled) also applies to folder archive links: an archive is
+linkable/visible only when it is active, owned/visible per the library read rules, and
+printed in the caller's scope (`print_archives.printer_id` NULL or in scope, or any
+`print_log_entries` run of the archive on an in-scope printer). Folder responses and the
+folder tree/by-project views hide other archive links as `archive_id: null, archive_name: null`;
+creating/updating a folder with an out-of-scope archive answers `404 Archive not found`; and
+`GET /folders/by-archive/{id}` returns `[]` for an invisible archive.
 
 Schema note: external files and folders carry `fs_modified_at` (schema v25, `library_files.fs_modified_at`);
 file/folder `latest_activity_at` uses `COALESCE(fs_modified_at, updated_at)`.

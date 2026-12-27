@@ -4191,16 +4191,25 @@ cJSON *bam_queue_add_library_files_json(const cJSON *body, const bam_queue_actor
   sqlite3 *db = bam_storage_db();
   if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
 
+  const PrinterScope scope = printer_scope_for_actor_locked(actor);
   std::string printer_model;
   bool printer_exists = false;
   std::string canonical_model;
   if (has_printer) {
+    if (!scope_allows_printer_id(scope, printer_id)) {
+      return status_error(404, "Printer not found", status);
+    }
     if (!printer_lookup_locked(db, printer_id, &printer_model, &printer_exists) || !printer_exists) {
       return status_error(400, "Printer not found", status);
     }
-  } else if (!target_model_norm.empty()) {
-    if (!active_printer_model_locked(db, target_model_norm, &canonical_model)) {
-      return status_error(400, ("No active printers for model: " + target_model_norm).c_str(), status);
+  } else {
+    if (!scope_allows_model_target(scope, actor)) {
+      return status_error(400, kQueueModelLimitDetail, status);
+    }
+    if (!target_model_norm.empty()) {
+      if (!active_printer_model_locked(db, target_model_norm, &canonical_model)) {
+        return status_error(400, ("No active printers for model: " + target_model_norm).c_str(), status);
+      }
     }
   }
 

@@ -22,8 +22,14 @@ extern "C" {
 // false means auth is off (everything allowed, user_id 0, ownerless rows).
 typedef struct {
   bool auth_enabled;
+  bool via_api_key;
+  bool via_jwt;
   bool has_user;
+  bool is_admin;
+  bool has_api_key;
   int64_t user_id;
+  int64_t api_key_id;
+  char username[100];
   bool read_all;     // library:read_all
   bool update_all;   // library:update_all
   bool update_own;   // library:update_own

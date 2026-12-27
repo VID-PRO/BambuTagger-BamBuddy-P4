@@ -384,15 +384,17 @@ class QueueBatchesTestCase(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/v1/queue/batches/9999"),
                          (404, {"detail": "Batch not found"}))
         sim.STATE["sd_mounted"] = False
-        for method, path, payload in (("GET", "/api/v1/queue/batches", None),
-                                      ("POST", "/api/v1/queue/batches", {"name": "x"}),
-                                      ("GET", f"/api/v1/queue/batches/{bid}", None),
-                                      ("PATCH", f"/api/v1/queue/batches/{bid}", {}),
-                                      ("DELETE", f"/api/v1/queue/batches/{bid}", None),
-                                      ("POST", f"/api/v1/queue/batches/{bid}/dispatch", {}),
-                                      ("POST", f"/api/v1/queue/batches/{bid}/ungroup", None)):
+        # Bodyless: the storage gate answers 503 before reading a body, which
+        # races the local HTTP client on Windows when a body is sent.
+        for method, path in (("GET", "/api/v1/queue/batches"),
+                             ("POST", "/api/v1/queue/batches"),
+                             ("GET", f"/api/v1/queue/batches/{bid}"),
+                             ("PATCH", f"/api/v1/queue/batches/{bid}"),
+                             ("DELETE", f"/api/v1/queue/batches/{bid}"),
+                             ("POST", f"/api/v1/queue/batches/{bid}/dispatch"),
+                             ("POST", f"/api/v1/queue/batches/{bid}/ungroup")):
             try:
-                got = self.req(method, path, payload=payload)
+                got = self.req(method, path)
             except Exception as exc:  # noqa: BLE001
                 self.fail(f"{method} {path}: {exc!r}")
             self.assertEqual(got, (503, {"detail": sim.STORAGE_NOT_READY}), (method, path))

@@ -644,6 +644,62 @@ std::string folder_delete_blocker_locked(sqlite3 *db, const FolderRow &f, const 
   return "";
 }
 
+// Printer scope (#1727) for library callers, resolved while DbLock is held.
+struct LibraryPrinterScope {
+  bool unrestricted = true;
+  std::vector<int64_t> ids;  // sorted allowed printer ids when restricted
+};
+
+LibraryPrinterScope library_printer_scope_locked(const bam_library_actor_t *actor) {
+  LibraryPrinterScope scope;
+  if (actor == nullptr) return scope;
+  bam_auth_caller_t caller = {};
+  caller.auth_enabled = actor->auth_enabled;
+  caller.via_api_key = actor->via_api_key;
+  caller.via_jwt = actor->via_jwt;
+  caller.has_user = actor->has_user;
+  caller.user_id = actor->user_id;
+  std::snprintf(caller.username, sizeof(caller.username), "%.99s", actor->username);
+  caller.is_admin = actor->is_admin;
+  caller.has_api_key = actor->has_api_key;
+  caller.api_key_id = actor->api_key_id;
+  bool unrestricted = false;
+  std::vector<int64_t> ids;
+  bam_auth_printer_scope_ids_locked(&caller, &unrestricted, &ids);
+  scope.unrestricted = unrestricted;
+  if (!unrestricted) {
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    scope.ids = std::move(ids);
+  }
+  return scope;
+}
+
+// Printed_in_scope (#1727): archive printer NULL/in-scope, or any printer-log
+// run of the archive on an in-scope printer.
+bool archive_allows_scope_locked(sqlite3 *db, int64_t archive_id, bool has_printer, int64_t printer_id,
+                                 const LibraryPrinterScope &scope) {
+  if (scope.unrestricted) return true;
+  if (!has_printer) return true;
+  if (std::binary_search(scope.ids.begin(), scope.ids.end(), printer_id)) return true;
+  if (scope.ids.empty()) return false;
+  std::string in = "(";
+  for (size_t i = 0; i < scope.ids.size(); i++) {
+    if (i > 0) in += ",";
+    in += std::to_string(scope.ids[i]);
+  }
+  in += ")";
+  const std::string sql =
+      "SELECT 1 FROM print_log_entries WHERE archive_id = ?1 AND printer_id IS NOT NULL "
+      "AND printer_id IN " + in + " LIMIT 1;";
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_int64(st, 1, archive_id);
+  const bool found = sqlite3_step(st) == SQLITE_ROW;
+  sqlite3_finalize(st);
+  return found;
+}
+
 bool archive_link_locked(sqlite3 *db, int64_t archive_id, const bam_library_actor_t *actor, int64_t *out_id,
                          std::string *out_name) {
   *out_id = 0;
@@ -651,8 +707,8 @@ bool archive_link_locked(sqlite3 *db, int64_t archive_id, const bam_library_acto
   if (archive_id <= 0) return false;
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db,
-                         "SELECT print_name, filename, created_by_id, deleted_at FROM print_archives WHERE id = ?1 "
-                         "LIMIT 1;",
+                         "SELECT print_name, filename, created_by_id, deleted_at, printer_id FROM print_archives "
+                         "WHERE id = ?1 LIMIT 1;",
                          -1, &st, nullptr) != SQLITE_OK) {
     return false;
   }
@@ -664,9 +720,14 @@ bool archive_link_locked(sqlite3 *db, int64_t archive_id, const bam_library_acto
     const bool has_creator = col_has(st, 2);
     const int64_t creator = has_creator ? sqlite3_column_int64(st, 2) : 0;
     if (sees_all(actor) || actor_is_owner(actor, has_creator, creator)) {
-      *out_name = !pn.empty() ? pn : fn;
-      *out_id = archive_id;
-      linkable = true;
+      const bool has_printer = col_has(st, 4);
+      const int64_t printer_id = has_printer ? sqlite3_column_int64(st, 4) : 0;
+      const LibraryPrinterScope scope = library_printer_scope_locked(actor);
+      if (archive_allows_scope_locked(db, archive_id, has_printer, printer_id, scope)) {
+        *out_name = !pn.empty() ? pn : fn;
+        *out_id = archive_id;
+        linkable = true;
+      }
     }
   }
   sqlite3_finalize(st);
