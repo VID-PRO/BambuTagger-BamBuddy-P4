@@ -11118,6 +11118,509 @@ def projects_delete(project_id: int) -> tuple[int, object]:
     finally:
         con.close()
 
+
+_PROJECT_COVER_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+_PROJECT_COVER_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                        ".gif": "image/gif", ".webp": "image/webp"}
+_PROJECT_COVER_EXT_ERROR = "Cover image must be one of ['.gif', '.jpeg', '.jpg', '.png', '.webp']"
+
+
+def _project_caller_has_perm(caller: dict | None, perm: str) -> bool:
+    if not caller or not caller.get("auth_enabled"):
+        return True
+    if not caller.get("has_user"):
+        return True  # legacy API key without an owner reaches all rows
+    uid = int(caller.get("user_id") or 0)
+    if uid <= 0:
+        return False
+    con = db_connect()
+    try:
+        user = _load_user_by_id(con, uid)
+    finally:
+        con.close()
+    return user is not None and _has_permission(user, perm)
+
+
+def _project_row_scope(caller: dict | None, all_perm: str, own_perm: str) -> tuple[str, int]:
+    """'all' / 'own' (with user id) / 'none', matching owned_row_clauses."""
+    if not caller or not caller.get("auth_enabled"):
+        return "all", 0
+    if not caller.get("has_user"):
+        return "all", 0
+    uid = int(caller.get("user_id") or 0)
+    if _project_caller_has_perm(caller, all_perm):
+        return "all", uid
+    if _project_caller_has_perm(caller, own_perm):
+        return "own", uid
+    return "none", uid
+
+
+def _project_visible_archive_names(con: sqlite3.Connection, archive_ids: list[object],
+                                   caller: dict | None) -> dict[int, object]:
+    ids = sorted({int(i) for i in archive_ids if i})
+    if not ids:
+        return {}
+    mode, uid = _project_row_scope(caller, "archives:read_all", "archives:read_own")
+    if mode == "none":
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    sql = (f"SELECT id, print_name FROM print_archives WHERE deleted_at IS NULL AND id IN ({placeholders})")
+    args: list[object] = list(ids)
+    if mode == "own":
+        sql += " AND created_by_id = ?"
+        args.append(uid)
+    rows = con.execute(sql, args).fetchall()
+    return {int(r["id"]): r["print_name"] for r in rows}
+
+
+def _project_editable_ids(con: sqlite3.Connection, table: str, ids: list[int], caller: dict | None,
+                          all_perm: str, own_perm: str) -> list[int]:
+    unique: list[int] = []
+    seen: set[int] = set()
+    for i in ids:
+        if i not in seen:
+            seen.add(i)
+            unique.append(int(i))
+    if not unique:
+        return []
+    mode, uid = _project_row_scope(caller, all_perm, own_perm)
+    if mode == "none":
+        return []
+    placeholders = ",".join("?" for _ in unique)
+    sql = f"SELECT id FROM {table} WHERE id IN ({placeholders})"
+    args: list[object] = list(unique)
+    if mode == "own":
+        sql += " AND created_by_id = ?"
+        args.append(uid)
+    return [int(r["id"]) for r in con.execute(sql, args).fetchall()]
+
+
+def _project_bom_row(con: sqlite3.Connection, item_id: int, project_id: int) -> sqlite3.Row | None:
+    return con.execute("SELECT * FROM project_bom_items WHERE id = ? AND project_id = ?",
+                       (item_id, project_id)).fetchone()
+
+
+def _project_bom_response(row: sqlite3.Row, visible_names: dict[int, object]) -> dict:
+    archive_id = int(row["archive_id"]) if row["archive_id"] is not None else None
+    if archive_id is not None and archive_id not in visible_names:
+        archive_id = None
+    return {
+        "id": int(row["id"]),
+        "project_id": int(row["project_id"]),
+        "name": row["name"],
+        "quantity_needed": int(row["quantity_needed"]),
+        "quantity_acquired": int(row["quantity_acquired"]),
+        "unit_price": row["unit_price"],
+        "sourcing_url": row["sourcing_url"],
+        "archive_id": archive_id,
+        "archive_name": visible_names.get(archive_id) if archive_id is not None else None,
+        "stl_filename": row["stl_filename"],
+        "remarks": row["remarks"],
+        "sort_order": int(row["sort_order"]),
+        "is_complete": bool(int(row["quantity_acquired"]) >= int(row["quantity_needed"])),
+        "created_at": _iso(row["created_at"]),
+        "updated_at": _iso(row["updated_at"]),
+    }
+
+
+def projects_bom_list(project_id: int, caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _project_row(con, project_id) is None:
+            return 404, {"detail": "Project not found"}
+        rows = con.execute("SELECT * FROM project_bom_items WHERE project_id = ? ORDER BY sort_order, id",
+                           (project_id,)).fetchall()
+        names = _project_visible_archive_names(con, [r["archive_id"] for r in rows], caller)
+        return 200, [_project_bom_response(r, names) for r in rows]
+    finally:
+        con.close()
+
+
+def projects_bom_create(project_id: int, payload: object, caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    name = payload.get("name")
+    if not isinstance(name, str):
+        return 422, {"detail": "Invalid request"}
+    quantity_needed = 1
+    if "quantity_needed" in payload:
+        v = payload["quantity_needed"]
+        if not _is_int(v):
+            return 422, {"detail": "Invalid request"}
+        quantity_needed = int(v)
+    unit_price = None
+    if "unit_price" in payload and payload["unit_price"] is not None:
+        v = payload["unit_price"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return 422, {"detail": "Invalid request"}
+        unit_price = float(v)
+    strings: dict[str, object] = {"sourcing_url": None, "stl_filename": None, "remarks": None}
+    for key in strings:
+        if key in payload:
+            v = payload[key]
+            if v is not None and not isinstance(v, str):
+                return 422, {"detail": "Invalid request"}
+            strings[key] = v
+    archive_id = None
+    if "archive_id" in payload and payload["archive_id"] is not None:
+        v = payload["archive_id"]
+        if not _is_int(v):
+            return 422, {"detail": "Invalid request"}
+        archive_id = int(v) or None
+    con = db_connect()
+    try:
+        if _project_row(con, project_id) is None:
+            return 404, {"detail": "Project not found"}
+        if archive_id is not None:
+            names = _project_visible_archive_names(con, [archive_id], caller)
+            if archive_id not in names:
+                return 400, {"detail": "Archive not found"}
+        max_order = int(con.execute(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM project_bom_items WHERE project_id = ?",
+            (project_id,)).fetchone()[0])
+        cur = con.execute(
+            "INSERT INTO project_bom_items (project_id, name, quantity_needed, unit_price, sourcing_url, "
+            "archive_id, stl_filename, remarks, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (project_id, name, quantity_needed, unit_price, strings["sourcing_url"], archive_id,
+             strings["stl_filename"], strings["remarks"], max_order + 1))
+        con.commit()
+        row = _project_bom_row(con, int(cur.lastrowid), project_id)
+        names = _project_visible_archive_names(con, [archive_id], caller)
+        return 200, _project_bom_response(row, names)
+    finally:
+        con.close()
+
+
+def projects_bom_update(project_id: int, item_id: int, payload: object,
+                        caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    # Pydantic field validation precedes the row lookup.
+    checks: dict[str, object] = {}
+    if "name" in payload and payload["name"] is not None:
+        if not isinstance(payload["name"], str):
+            return 422, {"detail": "Invalid request"}
+        checks["name"] = payload["name"]
+    for key in ("quantity_needed", "quantity_acquired"):
+        if key in payload and payload[key] is not None:
+            if not _is_int(payload[key]):
+                return 422, {"detail": "Invalid request"}
+            checks[key] = int(payload[key])
+    if "unit_price" in payload and payload["unit_price"] is not None:
+        v = payload["unit_price"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return 422, {"detail": "Invalid request"}
+        checks["unit_price"] = float(v)
+    for key in ("sourcing_url", "stl_filename", "remarks"):
+        if key in payload and payload[key] is not None:
+            if not isinstance(payload[key], str):
+                return 422, {"detail": "Invalid request"}
+            checks[key] = payload[key]
+    if "archive_id" in payload and payload["archive_id"] is not None:
+        if not _is_int(payload["archive_id"]):
+            return 422, {"detail": "Invalid request"}
+        checks["archive_id"] = int(payload["archive_id"])
+    con = db_connect()
+    try:
+        row = _project_bom_row(con, item_id, project_id)
+        if row is None:
+            return 404, {"detail": "BOM item not found"}
+        sets: list[str] = []
+        args: list[object] = []
+        if "name" in checks:
+            sets.append("name = ?"); args.append(checks["name"])
+        if "quantity_needed" in checks:
+            sets.append("quantity_needed = ?"); args.append(checks["quantity_needed"])
+        if "quantity_acquired" in checks:
+            sets.append("quantity_acquired = ?"); args.append(checks["quantity_acquired"])
+        if "unit_price" in checks:
+            sets.append("unit_price = ?"); args.append(checks["unit_price"] if checks["unit_price"] != 0 else None)
+        for key in ("sourcing_url", "stl_filename", "remarks"):
+            if key in checks:
+                sets.append(f"{key} = ?"); args.append(checks[key] if checks[key] else None)
+        if "archive_id" in checks:
+            aid = int(checks["archive_id"])
+            if aid != 0:
+                names = _project_visible_archive_names(con, [aid], caller)
+                if aid not in names:
+                    return 400, {"detail": "Archive not found"}
+                sets.append("archive_id = ?"); args.append(aid)
+            else:
+                sets.append("archive_id = NULL")
+        if sets:
+            sets.append("updated_at = CURRENT_TIMESTAMP")
+            con.execute("UPDATE project_bom_items SET " + ", ".join(sets) + " WHERE id = ?",
+                        (*args, item_id))
+            con.commit()
+        fresh = _project_bom_row(con, item_id, project_id)
+        names = _project_visible_archive_names(con, [fresh["archive_id"]], caller)
+        return 200, _project_bom_response(fresh, names)
+    finally:
+        con.close()
+
+
+def projects_bom_delete(project_id: int, item_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if _project_bom_row(con, item_id, project_id) is None:
+            return 404, {"detail": "BOM item not found"}
+        con.execute("DELETE FROM project_bom_items WHERE id = ? AND project_id = ?", (item_id, project_id))
+        con.commit()
+        return 200, {"status": "success", "message": "BOM item deleted"}
+    finally:
+        con.close()
+
+
+def _project_copy_insert(con: sqlite3.Connection, src: sqlite3.Row, new_name: str, is_template: bool,
+                         template_source_id: int) -> int:
+    cur = con.execute(
+        "INSERT INTO projects (name, description, color, status, target_count, target_parts_count, target_sets, "
+        "notes, tags, priority, budget, url, is_template, template_source_id) "
+        "VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (new_name, src["description"], src["color"], src["target_count"], src["target_parts_count"],
+         src["target_sets"], src["notes"], src["tags"], src["priority"], src["budget"], src["url"],
+         1 if is_template else 0, template_source_id))
+    new_id = int(cur.lastrowid)
+    for item in con.execute(
+            "SELECT name, quantity_needed, unit_price, sourcing_url, stl_filename, remarks, sort_order "
+            "FROM project_bom_items WHERE project_id = ? ORDER BY id", (int(src["id"]),)).fetchall():
+        con.execute(
+            "INSERT INTO project_bom_items (project_id, name, quantity_needed, quantity_acquired, unit_price, "
+            "sourcing_url, stl_filename, remarks, sort_order) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)",
+            (new_id, item["name"], item["quantity_needed"], item["unit_price"], item["sourcing_url"],
+             item["stl_filename"], item["remarks"], item["sort_order"]))
+    return new_id
+
+
+def projects_templates_list() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute(
+            f"SELECT {_PROJECT_COLUMNS} FROM projects WHERE is_template = 1 ORDER BY name").fetchall()
+        out = []
+        for row in rows:
+            archive_count = int(con.execute(
+                "SELECT COUNT(*) FROM print_archives WHERE project_id = ? AND deleted_at IS NULL",
+                (int(row["id"]),)).fetchone()[0])
+            out.append({
+                "id": int(row["id"]), "name": row["name"], "description": row["description"],
+                "color": row["color"], "status": row["status"], "target_count": row["target_count"],
+                "target_parts_count": row["target_parts_count"], "target_sets": row["target_sets"],
+                "budget": row["budget"], "tags": row["tags"], "due_date": _project_due(row["due_date"]),
+                "priority": row["priority"], "created_at": _iso(row["created_at"]),
+                "archive_count": archive_count, "total_items": 0, "completed_count": 0, "failed_count": 0,
+                "queue_count": 0, "progress_percent": None, "parent_id": None, "child_count": 0,
+                "archives": [], "url": row["url"], "cover_image_filename": row["cover_image_filename"],
+            })
+        return 200, out
+    finally:
+        con.close()
+
+
+def projects_from_template(template_id: int, name_arg: str | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        tpl = _project_row(con, template_id)
+        if tpl is None:
+            return 404, {"detail": "Template not found"}
+        if not bool(tpl["is_template"]):
+            return 400, {"detail": "Project is not a template"}
+        new_name = name_arg if name_arg else tpl["name"].replace(" (Template)", "")
+        new_id = _project_copy_insert(con, tpl, new_name, False, int(tpl["id"]))
+        con.commit()
+        row = _project_row(con, new_id)
+        return 200, _project_full_response(con, row)
+    finally:
+        con.close()
+
+
+def projects_create_template(project_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        src = _project_row(con, project_id)
+        if src is None:
+            return 404, {"detail": "Project not found"}
+        new_id = _project_copy_insert(con, src, f"{src['name']} (Template)", True, int(src["id"]))
+        con.commit()
+        row = _project_row(con, new_id)
+        return 200, _project_full_response(con, row)
+    finally:
+        con.close()
+
+
+def _project_parse_id_list(payload: object, key: str) -> tuple[list[int] | None, tuple[int, object] | None]:
+    if not isinstance(payload, dict) or key not in payload or not isinstance(payload[key], list):
+        return None, (422, {"detail": "Invalid request"})
+    ids: list[int] = []
+    for v in payload[key]:
+        if not _is_int(v):
+            return None, (422, {"detail": "Invalid request"})
+        ids.append(int(v))
+    return ids, None
+
+
+def projects_add_archives(project_id: int, payload: object, caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    ids, err = _project_parse_id_list(payload, "archive_ids")
+    if err is not None:
+        return err
+    con = db_connect()
+    try:
+        if _project_row(con, project_id) is None:
+            return 404, {"detail": "Project not found"}
+        editable = _project_editable_ids(con, "print_archives", ids or [], caller,
+                                         "archives:update_all", "archives:update_own")
+        for aid in editable:
+            con.execute("UPDATE print_archives SET project_id = ? WHERE id = ?", (project_id, aid))
+        con.commit()
+        return 200, {"message": f"Added {len(editable)} archives to project", "count": len(editable)}
+    finally:
+        con.close()
+
+
+def projects_remove_archives(project_id: int, payload: object, caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    ids, err = _project_parse_id_list(payload, "archive_ids")
+    if err is not None:
+        return err
+    con = db_connect()
+    try:
+        editable = _project_editable_ids(con, "print_archives", ids or [], caller,
+                                         "archives:update_all", "archives:update_own")
+        matched: list[int] = []
+        for aid in editable:
+            row = con.execute("SELECT project_id FROM print_archives WHERE id = ?", (aid,)).fetchone()
+            if row is not None and row["project_id"] is not None and int(row["project_id"]) == project_id:
+                matched.append(aid)
+        for aid in matched:
+            con.execute("UPDATE print_archives SET project_id = NULL WHERE id = ?", (aid,))
+        con.commit()
+        return 200, {"message": f"Removed {len(matched)} archives from project", "count": len(matched)}
+    finally:
+        con.close()
+
+
+def projects_add_queue(project_id: int, payload: object, caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    ids, err = _project_parse_id_list(payload, "queue_item_ids")
+    if err is not None:
+        return err
+    con = db_connect()
+    try:
+        if _project_row(con, project_id) is None:
+            return 404, {"detail": "Project not found"}
+        editable = _project_editable_ids(con, "print_queue", ids or [], caller,
+                                         "queue:update_all", "queue:update_own")
+        for qid in editable:
+            con.execute("UPDATE print_queue SET project_id = ? WHERE id = ?", (project_id, qid))
+        con.commit()
+        return 200, {"message": f"Added {len(editable)} queue items to project", "count": len(editable)}
+    finally:
+        con.close()
+
+
+def _project_cover_dir(project_id: int) -> Path:
+    return SIM_DATA / "projects" / str(project_id) / "attachments"
+
+
+def projects_upload_cover(project_id: int, content: bytes, filename: str | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _project_row(con, project_id)
+        if row is None:
+            return 404, {"detail": "Project not found"}
+        original = filename or "cover"
+        dot = original.rfind(".")
+        ext = original[dot:].lower() if dot >= 0 else ""
+        if ext not in _PROJECT_COVER_EXTS:
+            return 400, {"detail": _PROJECT_COVER_EXT_ERROR}
+        directory = _project_cover_dir(project_id)
+        if row["cover_image_filename"]:
+            try:
+                (directory / str(row["cover_image_filename"])).unlink()
+            except OSError:
+                pass
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            new_name = f"cover_{secrets.token_hex(16)}{ext}"
+            (directory / new_name).write_bytes(content)
+        except OSError:
+            return 500, {"detail": "Failed to save cover image"}
+        con.execute("UPDATE projects SET cover_image_filename = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (new_name, project_id))
+        con.commit()
+        return 200, {"status": "success", "filename": new_name, "size": len(content)}
+    finally:
+        con.close()
+
+
+def projects_get_cover(project_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _project_row(con, project_id)
+        if row is None:
+            return 404, {"detail": "Project not found"}
+        fname = row["cover_image_filename"]
+        if not fname:
+            return 404, {"detail": "No cover image set"}
+        path = _project_cover_dir(project_id) / str(fname)
+        if not path.is_file():
+            con.execute("UPDATE projects SET cover_image_filename = NULL, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?", (project_id,))
+            con.commit()
+            return 404, {"detail": "Cover image file not found"}
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return 404, {"detail": "Cover image file not found"}
+        dot = str(fname).rfind(".")
+        ext = str(fname)[dot:].lower() if dot >= 0 else ""
+        return 200, {"bytes": data, "content_type": _PROJECT_COVER_TYPES.get(ext, "application/octet-stream")}
+    finally:
+        con.close()
+
+
+def projects_delete_cover(project_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _project_row(con, project_id)
+        if row is None:
+            return 404, {"detail": "Project not found"}
+        if row["cover_image_filename"]:
+            try:
+                (_project_cover_dir(project_id) / str(row["cover_image_filename"])).unlink()
+            except OSError:
+                pass
+            con.execute("UPDATE projects SET cover_image_filename = NULL, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?", (project_id,))
+            con.commit()
+        return 200, {"status": "success"}
+    finally:
+        con.close()
+
 def _lib_find_writable_folder(con: sqlite3.Connection, name: str, parent_id: int | None,
                                   actor: dict | None) -> int | None:
     if parent_id is None:
@@ -20345,20 +20848,74 @@ class Handler(BaseHTTPRequestHandler):
         def gate_failure(res: dict) -> None:
             self._result(res["status"], {"detail": res["detail"]}, res["www"])
 
-        def caller_can(perm: str) -> bool:
-            return bool(self._authorize((perm,))["allowed"])
-
         def preview_actor(caller: dict) -> dict:
-            auth = bool(caller.get("auth_enabled"))
-            uid = int(caller.get("user_id") or 0) if caller.get("has_user") else 0
+            mode, uid = _project_row_scope(caller, "archives:read_all", "archives:read_own")
             return {
-                "auth_enabled": auth,
+                "auth_enabled": bool(caller.get("auth_enabled")),
                 "user_id": uid,
-                "archives_read_all": (not auth) or caller_can("archives:read_all"),
-                "archives_read_own": (not auth) or caller_can("archives:read_own"),
+                "archives_read_all": mode == "all",
+                "archives_read_own": mode in ("all", "own"),
             }
 
+        def read_json_body():
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return None
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return None
+            return payload
+
+        def numeric(item: str) -> int | None:
+            if item.isdigit() and 0 < int(item) < 10**18:
+                return int(item)
+            return None
+
         if method == "GET":
+            if segs == ["templates"]:
+                res = self._authorize(("projects:read",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*projects_templates_list())
+                return True
+            if (len(segs) == 2 and numeric(segs[0]) is not None and segs[1] == "cover-image"):
+                # Media-token or header permission gate (projects:read).
+                con = db_connect()
+                try:
+                    auth_on = _is_auth_enabled(con)
+                finally:
+                    con.close()
+                if auth_on and params.get("token"):
+                    username = verify_media_token(params["token"])
+                    if not username:
+                        self._error(401, "Valid media token required. Obtain one from "
+                                         "POST /api/v1/auth/media-token")
+                        return True
+                    con = db_connect()
+                    try:
+                        user = _load_user(con, "username", username)
+                    finally:
+                        con.close()
+                    if user is None or not user["is_active"]:
+                        self._error(401, "Valid media token required. Obtain one from "
+                                         "POST /api/v1/auth/media-token")
+                        return True
+                    if not _has_permission(user, "projects:read"):
+                        self._error(403, "Missing required permissions: projects:read")
+                        return True
+                else:
+                    res = self._authorize(("projects:read",))
+                    if not res["allowed"]:
+                        gate_failure(res)
+                        return True
+                result = projects_get_cover(int(segs[0]))
+                if result[0] == 200 and isinstance(result[1], dict) and "bytes" in result[1]:
+                    self._send(200, result[1]["content_type"], result[1]["bytes"], cache=False)
+                else:
+                    self._result(*result)
+                return True
             res = self._authorize(("projects:read",))
             if not res["allowed"]:
                 gate_failure(res)
@@ -20368,47 +20925,141 @@ class Handler(BaseHTTPRequestHandler):
                 status_filter = params.get("status") or None
                 self._result(*projects_list(status_filter, actor))
                 return True
-            if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
+            if len(segs) == 2 and numeric(segs[0]) is not None and segs[1] == "bom":
+                self._result(*projects_bom_list(int(segs[0]), res["caller"]))
+                return True
+            if len(segs) == 1 and numeric(segs[0]) is not None:
                 self._result(*projects_get(int(segs[0])))
                 return True
             self._error(404, "Not Found")
             return True
         if method == "POST":
-            if segs:
-                self._error(404, "Not Found")
+            if not segs:
+                res = self._authorize(("projects:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*projects_create(payload))
                 return True
-            res = self._authorize(("projects:create",))
-            if not res["allowed"]:
-                gate_failure(res)
+            if len(segs) == 2 and segs[0] == "from-template" and numeric(segs[1]) is not None:
+                res = self._authorize(("projects:create",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*projects_from_template(int(segs[1]), params.get("name")))
                 return True
-            payload, err = self._read_json()
-            if err:
-                self._error(400, err)
-                return True
-            if not isinstance(payload, dict):
-                self._error(422, "Invalid request")
-                return True
-            self._result(*projects_create(payload))
+            if len(segs) == 2 and numeric(segs[0]) is not None:
+                pid = int(segs[0])
+                if segs[1] == "create-template":
+                    res = self._authorize(("projects:create",))
+                    if not res["allowed"]:
+                        gate_failure(res)
+                        return True
+                    self._result(*projects_create_template(pid))
+                    return True
+                if segs[1] == "bom":
+                    res = self._authorize(("projects:update",))
+                    if not res["allowed"]:
+                        gate_failure(res)
+                        return True
+                    payload = read_json_body()
+                    if payload is None:
+                        return True
+                    self._result(*projects_bom_create(pid, payload, res["caller"]))
+                    return True
+                if segs[1] in ("add-archives", "remove-archives", "add-queue"):
+                    res = self._authorize(("projects:update",))
+                    if not res["allowed"]:
+                        gate_failure(res)
+                        return True
+                    payload = read_json_body()
+                    if payload is None:
+                        return True
+                    if segs[1] == "add-archives":
+                        self._result(*projects_add_archives(pid, payload, res["caller"]))
+                    elif segs[1] == "remove-archives":
+                        self._result(*projects_remove_archives(pid, payload, res["caller"]))
+                    else:
+                        self._result(*projects_add_queue(pid, payload, res["caller"]))
+                    return True
+                if segs[1] == "cover-image":
+                    res = self._authorize(("projects:update",))
+                    if not res["allowed"]:
+                        gate_failure(res)
+                        return True
+                    try:
+                        length = int(self.headers.get("Content-Length", "0") or "0")
+                    except ValueError:
+                        length = 0
+                    if length <= 0:
+                        self._error(400, "Invalid request body")
+                        return True
+                    if length > _ARCHIVE_MAX_UPLOAD:
+                        self._error(413, "File too large")
+                        return True
+                    raw = self.rfile.read(length)
+                    upload = None
+                    try:
+                        message = email.message_from_bytes(
+                            b"Content-Type: " +
+                            self.headers.get("Content-Type", "").encode("latin-1", "replace") +
+                            b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+                        if message.is_multipart():
+                            for part in message.get_payload():
+                                if part.get_param("name", header="content-disposition") == "file":
+                                    upload = (part.get_filename(), part.get_payload(decode=True))
+                                    break
+                    except Exception:
+                        upload = None
+                    if upload is None or upload[0] is None or upload[1] is None:
+                        self._error(400, "Invalid request body")
+                        return True
+                    self._result(*projects_upload_cover(pid, upload[1], upload[0]))
+                    return True
+            self._error(404, "Not Found")
             return True
         if method == "PATCH":
-            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+            if len(segs) == 3 and numeric(segs[0]) is not None and segs[1] == "bom" and numeric(segs[2]) is not None:
+                res = self._authorize(("projects:update",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*projects_bom_update(int(segs[0]), int(segs[2]), payload, res["caller"]))
+                return True
+            if not (len(segs) == 1 and numeric(segs[0]) is not None):
                 self._error(404, "Not Found")
                 return True
             res = self._authorize(("projects:update",))
             if not res["allowed"]:
                 gate_failure(res)
                 return True
-            payload, err = self._read_json()
-            if err:
-                self._error(400, err)
-                return True
-            if not isinstance(payload, dict):
-                self._error(422, "Invalid request")
+            payload = read_json_body()
+            if payload is None:
                 return True
             self._result(*projects_update(int(segs[0]), payload))
             return True
         if method == "DELETE":
-            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+            if len(segs) == 3 and numeric(segs[0]) is not None and segs[1] == "bom" and numeric(segs[2]) is not None:
+                res = self._authorize(("projects:update",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*projects_bom_delete(int(segs[0]), int(segs[2])))
+                return True
+            if len(segs) == 2 and numeric(segs[0]) is not None and segs[1] == "cover-image":
+                res = self._authorize(("projects:update",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                self._result(*projects_delete_cover(int(segs[0])))
+                return True
+            if not (len(segs) == 1 and numeric(segs[0]) is not None):
                 self._error(404, "Not Found")
                 return True
             res = self._authorize(("projects:delete",))

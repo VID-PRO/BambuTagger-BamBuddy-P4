@@ -558,6 +558,9 @@ batches implemented; library-file sources since the library slice)
 - [x] Library preview thumbnails (`POST /api/v1/library/files/{id}/preview-thumbnail`):
   client PNG validation (size/dimensions), one-time storage under `library/thumbnails/`,
   file-type/ownership gates; simulator + `tests/test_simulator_library_preview_thumbnail.py`
+- [x] Project extras: templates (list/from-template/create-template with BOM copy), BOM
+  endpoints, add/remove archives + add-queue (owner-based row scoping), cover image
+  upload/serve/delete with media tokens; simulator + `tests/test_simulator_projects_extras.py`
 - [x] Projects core (schema v23 / 37 tables adds `projects` + `project_bom_items`): CRUD,
   priorities/status/URL validation, hierarchy/subtree roll-up stats, quick list stats and
   archive previews, delete reparent/unlink, permission/API-key scopes; simulator +

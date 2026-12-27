@@ -21,6 +21,29 @@ mutations use `projects:create` / `projects:update` / `projects:delete` (API key
 | `GET` | `/api/v1/projects/{id}` | `projects:read` | `ProjectResponse` with own stats, `parent_name`, direct `children` previews (sorted by name), `descendant_count`, and `rollup_stats` over itself + all descendants (null without sub-projects). |
 | `PATCH` | `/api/v1/projects/{id}` | `projects:update` | Partial update. `name`/`status`/`priority` null = unchanged (`name` string, `status` in `active/completed/archived` -> `400 Invalid status`, `priority` valid -> `400 Invalid priority`); `description`/`color`/`notes`/`target_count`/`target_parts_count` only written when non-null; sent `target_sets`, `tags`, `due_date`, `budget`, `url` accept null to clear (`url` whitespace -> null). `parent_id`: null ignored, `0` clears, self -> `400 Project cannot be its own parent`, missing -> `400 Parent project not found`, descendant -> `400 Project cannot be moved under one of its own sub-projects`. Validation errors `422 Invalid request`. |
 | `DELETE` | `/api/v1/projects/{id}` | `projects:delete` | Direct sub-projects move to the deleted project's parent; BOM items are deleted; linked archives, queue items and library folders get `project_id = NULL`; returns `200 {"message": "Project deleted"}`. |
+| `GET` | `/api/v1/projects/templates` | `projects:read` | Templates (`is_template=1`) ordered by name as `ProjectListResponse`: `archive_count` counts live archive rows of the template, all run stats/queue_count = 0, `progress_percent=null`, `archives=[]`, `parent_id=null`, `child_count=0`. |
+| `POST` | `/api/v1/projects/from-template/{template_id}?name=` | `projects:create` | `404 Template not found` / `400 Project is not a template`. Copies description, color, target counts/sets, notes, tags, priority, budget, url, and BOM items (reset `quantity_acquired=0`, drop archive links); new project is active, non-template, `template_source_id=template.id`, no due date/parent/cover. Default name strips every ` (Template)` from the template name. |
+| `POST` | `/api/v1/projects/{id}/create-template` | `projects:create` | `404 Project not found`; creates an active template named `<name> (Template)` with `is_template=true`, `template_source_id=source.id`, copied settings + BOM items (acquired reset, archive links dropped), no due date/parent/cover. |
+| `GET` | `/api/v1/projects/{id}/bom` | `projects:read` | `404 Project not found`; items ordered `sort_order, id` with `id, project_id, name, quantity_needed, quantity_acquired, unit_price, sourcing_url, archive_id, archive_name, stl_filename, remarks, sort_order, is_complete` (`quantity_acquired >= quantity_needed`), timestamps. Archive links are live and read-visible to the caller (`archives:read_all`, or own `created_by_id` for read_own; API keys act with their owner's rights); hidden/deleted archives read as `archive_id=null, archive_name=null`. |
+| `POST` | `/api/v1/projects/{id}/bom` | `projects:update` | Body `name` required string, `quantity_needed` int default 1, optional nullable `unit_price` number, `sourcing_url`, `archive_id` int (`0` = null), `stl_filename`, `remarks`; invalid types `422`. `404 Project not found`; nonzero archive id must be live and read-visible -> `400 Archive not found`. `quantity_acquired=0`, `sort_order = max+1`, returns `BOMItemResponse`. |
+| `PATCH` | `/api/v1/projects/{id}/bom/{item_id}` | `projects:update` | Item scoped to project (`404 BOM item not found`). Null values are ignored; `unit_price=0`, empty `sourcing_url`/`stl_filename`/`remarks` clear to null; `archive_id=0` clears, nonzero requires live read-visible archive (`400 Archive not found`). Type errors `422` before lookup. |
+| `DELETE` | `/api/v1/projects/{id}/bom/{item_id}` | `projects:update` | `404 BOM item not found` when not in project; returns `{"status":"success","message":"BOM item deleted"}`. |
+| `POST` | `/api/v1/projects/{id}/add-archives` | `projects:update` | Body `{"archive_ids": [int,...]}` (unique ints; invalid/missing -> `422` before project lookup). `404 Project not found`. Rows the caller may edit via archive ownership (`archives:update_all`, else `archives:update_own` own `created_by_id`; API keys use owner rights) get `project_id`; returns `{"message": "Added N archives to project", "count": N}`. |
+| `POST` | `/api/v1/projects/{id}/remove-archives` | `projects:update` | Same editable scope; only rows currently in this project are unlinked; no project existence check (unknown project -> count 0); `{"message": "Removed N archives from project", "count": N}`. |
+| `POST` | `/api/v1/projects/{id}/add-queue` | `projects:update` | Body `{"queue_item_ids": [int,...]}`; `404 Project not found`; editable via queue ownership (`queue:update_all` / `queue:update_own`); returns `{"message": "Added N queue items to project", "count": N}`. |
+| `POST` | `/api/v1/projects/{id}/cover-image` | `projects:update` | Multipart `file`; extension in `.jpg/.jpeg/.png/.gif/.webp` else `400 Cover image must be one of ['.gif', '.jpeg', '.jpg', '.png', '.webp']`; up to 16 MiB (`413 File too large`); stores `projects/<id>/attachments/cover_<32hex><ext>`, deletes the previous cover, updates `cover_image_filename`; returns `{"status":"success","filename":..., "size":...}`. |
+| `GET` | `/api/v1/projects/{id}/cover-image` | `projects:read` via media token (`?token=`) or header/API key | Auth off allows. Token flow: invalid/inactive -> `401 Valid media token required. Obtain one from POST /api/v1/auth/media-token`; missing permission -> `403 Missing required permissions: projects:read`. `404 Project not found`; `404 No cover image set`; missing file clears `cover_image_filename` and answers `404 Cover image file not found`; otherwise raw image bytes with content type. |
+| `DELETE` | `/api/v1/projects/{id}/cover-image` | `projects:update` | `404 Project not found`; removes file when set, clears `cover_image_filename`, returns `{"status":"success"}` (also when none was set). |
+
+## Scoping notes
+
+Ownership-scoped row reach for archives/queue (archive previews, BOM archive
+links, add/remove links) mirrors upstream `owned_row_clauses`: auth off sees
+all; an API key acts with its owner's permissions (a legacy key without an
+owner sees all); a user with the `*_all` permission sees all rows, otherwise
+`*_own` limits to rows whose `created_by_id` matches the user id (ownerless rows
+stay out); no permission sees none. Archive links ignore soft-deleted archives
+for read/BOM visibility; editable-row lookup does not filter deleted rows.
 
 ## Response shapes
 
@@ -47,9 +70,6 @@ upload attachment routes are not part of this slice).
 
 ## Deferred
 
-Templates (`/projects/templates`, `/from-template/{id}`,
-`/create-template`), cover-image upload/serve/delete, BOM endpoints
-(`/projects/{id}/bom*`; the table and its stats columns are already live),
-project archive/queue link/unlink, `/file-progress`, `/timeline`,
-`/export` + `/import`, and archive/queue `project_name` enrichment remain
-follow-up slices. Printer-scope filtering follows the printer scope work.
+`/projects/{id}/file-progress`, `/timeline`, `/export` + `/import`, project
+attachment lists, and archive/queue `project_name` enrichment remain follow-up
+slices. Printer-scope filtering follows the printer scope work.

@@ -16,9 +16,14 @@ extern "C" {
 
 typedef struct {
   bool auth_enabled;
+  bool has_user;
   int64_t user_id;
   bool archives_read_all;
   bool archives_read_own;
+  bool archives_update_all;
+  bool archives_update_own;
+  bool queue_update_all;
+  bool queue_update_own;
 } bam_projects_actor_t;
 
 esp_err_t bam_projects_init(const char *data_dir);
@@ -29,6 +34,28 @@ cJSON *bam_projects_get_json(int64_t project_id, int *status);
 cJSON *bam_projects_update_json(int64_t project_id, const cJSON *body, int *status);
 cJSON *bam_projects_delete_json(int64_t project_id, int *status);
 
+// Templates + BOM + project links + cover image.
+cJSON *bam_projects_templates_json(int *status);
+cJSON *bam_projects_from_template_json(int64_t template_id, const char *name, int *status);
+cJSON *bam_projects_create_template_json(int64_t project_id, int *status);
+cJSON *bam_projects_bom_list_json(int64_t project_id, const bam_projects_actor_t *actor, int *status);
+cJSON *bam_projects_bom_create_json(int64_t project_id, const cJSON *body, const bam_projects_actor_t *actor,
+                                    int *status);
+cJSON *bam_projects_bom_update_json(int64_t project_id, int64_t item_id, const cJSON *body,
+                                    const bam_projects_actor_t *actor, int *status);
+cJSON *bam_projects_bom_delete_json(int64_t project_id, int64_t item_id, int *status);
+cJSON *bam_projects_add_archives_json(int64_t project_id, const cJSON *body, const bam_projects_actor_t *actor,
+                                      int *status);
+cJSON *bam_projects_remove_archives_json(int64_t project_id, const cJSON *body, const bam_projects_actor_t *actor,
+                                         int *status);
+cJSON *bam_projects_add_queue_json(int64_t project_id, const cJSON *body, const bam_projects_actor_t *actor,
+                                   int *status);
+cJSON *bam_projects_upload_cover_json(int64_t project_id, const uint8_t *data, size_t len, const char *filename,
+                                      int *status);
+cJSON *bam_projects_delete_cover_json(int64_t project_id, int *status);
+
 #ifdef __cplusplus
 }
+#include <string>
+cJSON *bam_projects_get_cover(int64_t project_id, std::string *bytes, std::string *content_type, int *status);
 #endif

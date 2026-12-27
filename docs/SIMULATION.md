@@ -320,6 +320,9 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_queue_variants.py` - cross-model queue variants validation/resolution,
   per-candidate summaries/requirements, quantity copies + auto-batch, duplicate variant
   cloning + candidate-file read gates, library-read ownership
+- `tests/test_simulator_projects_extras.py` - project templates/from-template copies, BOM
+  CRUD/validation + archive link owner visibility, add/remove archives + add-queue row
+  ownership (incl. API-key owner semantics), cover image upload/serve/delete + media token
 - `tests/test_simulator_projects.py` - project CRUD/validation, hierarchy + roll-up/subtree
   stats (print-log runs, queue, BOM), list previews, delete reparent/unlink, projects
   permission and API-key scope gates, archive preview scoping (read_own/read_all)

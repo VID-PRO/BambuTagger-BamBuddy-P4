@@ -5463,77 +5463,229 @@ esp_err_t library_files_add_to_queue_handler(httpd_req_t *req) {
 // ---- /api/v1/projects (Phase 2c: schema v23) --------------------------------
 
 void projects_actor_fill(httpd_req_t *req, const bam_auth_caller_t &caller, bam_projects_actor_t *actor) {
+  (void)req;
   *actor = {};
   actor->auth_enabled = caller.auth_enabled;
+  actor->has_user = caller.has_user;
   actor->user_id = caller.has_user ? caller.user_id : 0;
-  const std::string authorization = get_header(req, "Authorization");
-  const std::string api_key = get_header(req, "X-API-Key");
-  actor->archives_read_all = request_caller_can(authorization, api_key, "archives:read_all");
-  actor->archives_read_own = request_caller_can(authorization, api_key, "archives:read_own");
+  if (!caller.auth_enabled || !caller.has_user) {
+    actor->archives_read_all = actor->archives_read_own = true;
+    actor->archives_update_all = actor->archives_update_own = true;
+    actor->queue_update_all = actor->queue_update_own = true;
+    return;
+  }
+  bamauth::DbLock lock;
+  bamauth::UserRow user;
+  const bool ok = bamauth::load_user_by_id_locked(caller.user_id, user) && user.is_active;
+  auto has = [&](const char *perm) { return ok && user.has_permission(perm); };
+  actor->archives_read_all = has("archives:read_all");
+  actor->archives_read_own = has("archives:read_own");
+  actor->archives_update_all = has("archives:update_all");
+  actor->archives_update_own = has("archives:update_own");
+  actor->queue_update_all = has("queue:update_all");
+  actor->queue_update_own = has("queue:update_own");
+}
+
+bool projects_cover_gate(httpd_req_t *req, esp_err_t *send_err) {
+  if (!bam_auth_auth_enabled()) return true;
+  std::string token;
+  if (query_value(req, "token", token) && !token.empty()) {
+    int64_t uid = 0;
+    bool read_all = false;
+    const int rc = bam_auth_media_token_access(token.c_str(), "projects:read", "projects:read", &uid, &read_all);
+    if (rc == 0) return true;
+    if (rc == 401) {
+      *send_err = send_error_json(req, 401, "Valid media token required. Obtain one from POST /api/v1/auth/media-token");
+      return false;
+    }
+    *send_err = send_error_json(req, 403, "Missing required permissions: projects:read");
+    return false;
+  }
+  static const char *const perms[] = {"projects:read"};
+  return gate_or_respond(req, perms, 1, false, false, nullptr, send_err);
 }
 
 esp_err_t projects_read_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/projects");
   int64_t id = 0;
-  const bool list = segs.empty();
-  const bool get = segs.size() == 1 && parse_positive_id(segs[0], &id);
-  if (!list && !get) return send_error_json(req, 404, "Not Found");
+  int mode = 0;  // 0 list, 1 item, 2 templates, 3 bom, 4 cover-image
+  if (segs.empty()) {
+    mode = 0;
+  } else if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
+    mode = 1;
+  } else if (segs.size() == 1 && segs[0] == "templates") {
+    mode = 2;
+  } else if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "bom") {
+    mode = 3;
+  } else if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "cover-image") {
+    mode = 4;
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
+  esp_err_t send_err = ESP_OK;
+  if (mode == 4) {
+    if (!projects_cover_gate(req, &send_err)) return send_err;
+    int status = 500;
+    std::string bytes, content_type;
+    cJSON *resp = bam_projects_get_cover(id, &bytes, &content_type, &status);
+    if (status == 200 && resp == nullptr) {
+      httpd_resp_set_type(req, content_type.c_str());
+      httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+      return httpd_resp_send(req, bytes.empty() ? "" : bytes.data(), bytes.size());
+    }
+    return send_api_result(req, resp, status, false);
+  }
   static const char *const perms[] = {"projects:read"};
   bam_auth_caller_t caller = {};
-  esp_err_t send_err = ESP_OK;
   if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
   cJSON *resp = nullptr;
-  if (list) {
+  if (mode == 0) {
     std::string status_filter;
     query_value(req, "status", status_filter);
     bam_projects_actor_t actor = {};
     projects_actor_fill(req, caller, &actor);
     resp = bam_projects_list_json(status_filter.c_str(), &actor, &status);
-  } else {
+  } else if (mode == 1) {
     resp = bam_projects_get_json(id, &status);
+  } else if (mode == 2) {
+    resp = bam_projects_templates_json(&status);
+  } else {
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    resp = bam_projects_bom_list_json(id, &actor, &status);
   }
   return send_api_result(req, resp, status, false);
 }
 
 esp_err_t projects_create_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/projects");
-  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
-  static const char *const perms[] = {"projects:create"};
+  int64_t id = 0;
+  int mode = 0;  // 0 create, 1 from-template, 2 create-template, 3 bom, 4 cover, 5 add-archives,
+                 // 6 remove-archives, 7 add-queue
+  int64_t template_id = 0;
+  if (segs.empty()) {
+    mode = 0;
+  } else if (segs.size() == 2 && segs[0] == "from-template" && parse_positive_id(segs[1], &template_id)) {
+    mode = 1;
+  } else if (segs.size() == 2 && parse_positive_id(segs[0], &id)) {
+    if (segs[1] == "create-template") mode = 2;
+    else if (segs[1] == "bom") mode = 3;
+    else if (segs[1] == "cover-image") mode = 4;
+    else if (segs[1] == "add-archives") mode = 5;
+    else if (segs[1] == "remove-archives") mode = 6;
+    else if (segs[1] == "add-queue") mode = 7;
+    else return send_error_json(req, 404, "Not Found");
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
-  cJSON *doc = nullptr;
-  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_auth_caller_t caller = {};
+  const char *perm = (mode == 0 || mode == 1 || mode == 2) ? "projects:create" : "projects:update";
+  const char *perms[] = {perm};
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_projects_create_json(doc, &status);
-  cJSON_Delete(doc);
+  cJSON *resp = nullptr;
+  if (mode == 0) {
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    resp = bam_projects_create_json(doc, &status);
+    cJSON_Delete(doc);
+  } else if (mode == 1) {
+    std::string name;
+    query_value(req, "name", name);
+    resp = bam_projects_from_template_json(template_id, name.c_str(), &status);
+  } else if (mode == 2) {
+    resp = bam_projects_create_template_json(id, &status);
+  } else if (mode == 3) {
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    resp = bam_projects_bom_create_json(id, doc, &actor, &status);
+    cJSON_Delete(doc);
+  } else if (mode == 4) {
+    if (req->content_len <= 0) return send_error_json(req, 400, "Invalid request body");
+    if (static_cast<size_t>(req->content_len) > kMaxArchiveUploadBytes) {
+      return send_error_json(req, 413, "File too large");
+    }
+    std::string body;
+    if (!read_body_limit(req, kMaxArchiveUploadBytes, body)) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    MultipartFile part;
+    if (!parse_multipart_file(get_header(req, "Content-Type"), body, &part) || !part.found) {
+      return send_error_json(req, 400, "Invalid request body");
+    }
+    resp = bam_projects_upload_cover_json(id, reinterpret_cast<const uint8_t *>(part.data), part.size,
+                                          part.filename.c_str(), &status);
+  } else {
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    if (mode == 5) resp = bam_projects_add_archives_json(id, doc, &actor, &status);
+    else if (mode == 6) resp = bam_projects_remove_archives_json(id, doc, &actor, &status);
+    else resp = bam_projects_add_queue_json(id, doc, &actor, &status);
+    cJSON_Delete(doc);
+  }
   return send_api_result(req, resp, status, false);
 }
 
 esp_err_t projects_update_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/projects");
-  int64_t id = 0;
-  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  int64_t id = 0, item_id = 0;
+  bool bom_mode = false;
+  if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
+    bom_mode = false;
+  } else if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "bom" &&
+             parse_positive_id(segs[2], &item_id)) {
+    bom_mode = true;
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
   static const char *const perms[] = {"projects:update"};
+  bam_auth_caller_t caller = {};
   esp_err_t send_err = ESP_OK;
-  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
   cJSON *doc = nullptr;
   if (!read_json_object(req, &doc, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_projects_update_json(id, doc, &status);
+  cJSON *resp = nullptr;
+  if (bom_mode) {
+    bam_projects_actor_t actor = {};
+    projects_actor_fill(req, caller, &actor);
+    resp = bam_projects_bom_update_json(id, item_id, doc, &actor, &status);
+  } else {
+    resp = bam_projects_update_json(id, doc, &status);
+  }
   cJSON_Delete(doc);
   return send_api_result(req, resp, status, false);
 }
 
 esp_err_t projects_delete_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/projects");
-  int64_t id = 0;
-  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
-  static const char *const perms[] = {"projects:delete"};
+  int64_t id = 0, item_id = 0;
+  int mode = 0;  // 0 delete project, 1 delete BOM item, 2 delete cover
+  if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
+    mode = 0;
+  } else if (segs.size() == 3 && parse_positive_id(segs[0], &id) && segs[1] == "bom" &&
+             parse_positive_id(segs[2], &item_id)) {
+    mode = 1;
+  } else if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "cover-image") {
+    mode = 2;
+  } else {
+    return send_error_json(req, 404, "Not Found");
+  }
+  const char *perm = mode == 0 ? "projects:delete" : "projects:update";
+  const char *perms[] = {perm};
   esp_err_t send_err = ESP_OK;
   if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
   int status = 500;
-  cJSON *resp = bam_projects_delete_json(id, &status);
+  cJSON *resp = nullptr;
+  if (mode == 0) resp = bam_projects_delete_json(id, &status);
+  else if (mode == 1) resp = bam_projects_bom_delete_json(id, item_id, &status);
+  else resp = bam_projects_delete_cover_json(id, &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -5909,6 +6061,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/projects", HTTP_POST, projects_create_handler);
   register_uri(s_httpd, "/api/v1/projects/", HTTP_POST, projects_create_handler);
   register_uri(s_httpd, "/api/v1/projects/*", HTTP_GET, projects_read_handler);
+  register_uri(s_httpd, "/api/v1/projects/*", HTTP_POST, projects_create_handler);
   register_uri(s_httpd, "/api/v1/projects/*", HTTP_PATCH, projects_update_handler);
   register_uri(s_httpd, "/api/v1/projects/*", HTTP_DELETE, projects_delete_handler);
 
