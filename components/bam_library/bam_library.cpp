@@ -257,7 +257,25 @@ cJSON *lib_to_json_list_locked(sqlite3 *db, const LibRow &f) {
   cJSON *meta = parse_metadata(f);
   add_metadata_summary(o, meta);
   if (meta != nullptr) cJSON_Delete(meta);
-  cJSON_AddItemToObject(o, "tags", cJSON_CreateArray());
+  cJSON *tags = cJSON_CreateArray();
+  {
+    sqlite3_stmt *tst = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT t.id, t.name FROM library_file_tags ft JOIN library_tags t ON t.id = ft.tag_id "
+                           "WHERE ft.file_id = ?1 ORDER BY t.id;",
+                           -1, &tst, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(tst, 1, f.id);
+      while (sqlite3_step(tst) == SQLITE_ROW) {
+        cJSON *tag = cJSON_CreateObject();
+        cJSON_AddNumberToObject(tag, "id", sqlite3_column_double(tst, 0));
+        const std::string tn = col_text(tst, 1);
+        cJSON_AddStringToObject(tag, "name", tn.c_str());
+        cJSON_AddItemToArray(tags, tag);
+      }
+      sqlite3_finalize(tst);
+    }
+  }
+  cJSON_AddItemToObject(o, "tags", tags);
   cJSON_AddNullToObject(o, "variant_group_id");
   cJSON_AddNumberToObject(o, "variant_count", 0);
   cJSON_AddNullToObject(o, "variant_group_name");
@@ -725,6 +743,7 @@ bool delete_folder_tree_locked(sqlite3 *db, int64_t folder_id, int *status) {
     if (!d.file_path.empty()) unlink(full_path(d.file_path).c_str());
     if (!d.thumb_path.empty()) unlink(full_path(d.thumb_path).c_str());
     release_file_queue_refs_locked(db, d.id, d.filename);
+    exec_sql_locked(("DELETE FROM library_file_tags WHERE file_id = " + std::to_string(d.id) + ";").c_str());
   }
   for (int64_t fid : folder_ids) {
     if (!exec_sql_locked(("DELETE FROM library_files WHERE folder_id = " + std::to_string(fid) + ";").c_str())) {
@@ -783,8 +802,19 @@ esp_err_t bam_library_init(const char *data_dir) {
       "shared BOOLEAN NOT NULL DEFAULT 0, fs_modified_at DATETIME, "
       "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
       "CREATE INDEX IF NOT EXISTS ix_library_folders_parent_id ON library_folders (parent_id);",
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '13') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 13 THEN '13' ELSE value END;",
+      // Phase 2c: library tags + file associations (schema v14)
+      "CREATE TABLE IF NOT EXISTS library_tags ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(64) NOT NULL, "
+      "name_key VARCHAR(64) NOT NULL UNIQUE, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+      "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+      "CREATE UNIQUE INDEX IF NOT EXISTS ix_library_tags_name_key ON library_tags (name_key);",
+      "CREATE TABLE IF NOT EXISTS library_file_tags ("
+      "file_id INTEGER NOT NULL REFERENCES library_files (id) ON DELETE CASCADE, "
+      "tag_id INTEGER NOT NULL REFERENCES library_tags (id) ON DELETE CASCADE, "
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (file_id, tag_id));",
+      "CREATE INDEX IF NOT EXISTS ix_library_file_tags_tag_id ON library_file_tags (tag_id);",
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '14') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 14 THEN '14' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return ESP_FAIL;
@@ -795,8 +825,8 @@ esp_err_t bam_library_init(const char *data_dir) {
 // ---- files -----------------------------------------------------------------
 
 cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bool include_root,
-                                   bool internal_only, bool external_only, const bam_library_actor_t *actor,
-                                   int *status) {
+                                   bool internal_only, bool external_only, const int64_t *tag_ids,
+                                   size_t tag_ids_count, const bam_library_actor_t *actor, int *status) {
   if (status != nullptr) *status = 500;
   if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
   if (internal_only && external_only) {
@@ -812,13 +842,23 @@ cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bo
   }
   const int64_t owner_filter = sees_all(actor) ? 0 : actor_uid(actor);
   std::string sql = std::string(kLibSelect) + " WHERE f.deleted_at IS NULL";
-  if (has_folder_filter) {
-    sql += " AND f.folder_id = " + std::to_string(folder_id);
-  } else if (include_root) {
-    sql += " AND f.folder_id IS NULL";
+  if (tag_ids != nullptr && tag_ids_count > 0) {
+    // Tag filter is cross-cutting: it bypasses folder/root/internal/external
+    // scoping and requires ALL listed tags (AND semantics).
+    for (size_t i = 0; i < tag_ids_count; i++) {
+      sql += " AND EXISTS (SELECT 1 FROM library_file_tags ft" + std::to_string(i) + " WHERE ft" +
+             std::to_string(i) + ".file_id = f.id AND ft" + std::to_string(i) + ".tag_id = " +
+             std::to_string(tag_ids[i]) + ")";
+    }
+  } else {
+    if (has_folder_filter) {
+      sql += " AND f.folder_id = " + std::to_string(folder_id);
+    } else if (include_root) {
+      sql += " AND f.folder_id IS NULL";
+    }
+    if (internal_only) sql += " AND f.is_external = 0";
+    if (external_only) sql += " AND 1 = 0";
   }
-  if (internal_only) sql += " AND f.is_external = 0";
-  if (external_only) sql += " AND 1 = 0";
   if (owner_filter > 0) sql += " AND f.created_by_id = " + std::to_string(owner_filter);
   sql += " ORDER BY f.created_at DESC, f.id DESC;";
   sqlite3_stmt *st = nullptr;
@@ -1510,6 +1550,7 @@ static bool hard_delete_trashed_locked(sqlite3 *db, const TrashRow &t) {
   if (!t.file_path.empty()) unlink(full_path(t.file_path).c_str());
   if (t.has_thumb && !t.thumbnail_path.empty()) unlink(full_path(t.thumbnail_path).c_str());
   release_file_queue_refs_locked(db, t.id, t.filename);
+  exec_sql_locked(("DELETE FROM library_file_tags WHERE file_id = " + std::to_string(t.id) + ";").c_str());
   sqlite3_stmt *st = nullptr;
   if (sqlite3_prepare_v2(db, "DELETE FROM library_files WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK) return false;
   sqlite3_bind_int64(st, 1, t.id);
@@ -1839,6 +1880,376 @@ cJSON *bam_library_purge_execute_json(const cJSON *body, int *status) {
   cJSON *o = cJSON_CreateObject();
   if (o != nullptr) cJSON_AddNumberToObject(o, "moved_to_trash", static_cast<double>(changed));
   if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+
+// ---- tags (#1268) ----------------------------------------------------------
+
+static std::string tag_name_key(const std::string &raw) {
+  std::string s = trim_copy(raw);
+  for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+static bool tag_name_from_body(const cJSON *body, std::string *name_out, int *status) {
+  if (body == nullptr || !cJSON_IsObject(body)) {
+    if (status != nullptr) *status = 422;
+    return false;
+  }
+  const cJSON *it = field(body, "name");
+  if (it == nullptr || !cJSON_IsString(it) || it->valuestring == nullptr) {
+    if (status != nullptr) *status = 422;
+    return false;
+  }
+  const std::string raw(it->valuestring);
+  if (raw.empty() || raw.size() > 64) {
+    if (status != nullptr) *status = 422;
+    return false;
+  }
+  const std::string trimmed = trim_copy(raw);
+  if (trimmed.empty()) {
+    if (status != nullptr) *status = 422;
+    return false;
+  }
+  *name_out = trimmed;
+  return true;
+}
+
+static cJSON *tag_to_json(sqlite3_stmt *st) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  cJSON_AddNumberToObject(o, "id", sqlite3_column_double(st, 0));
+  const std::string name = col_text(st, 1);
+  cJSON_AddStringToObject(o, "name", name.c_str());
+  cJSON_AddNumberToObject(o, "file_count", sqlite3_column_double(st, 2));
+  const std::string created_at = col_text(st, 3);
+  const std::string updated_at = col_text(st, 4);
+  cJSON_AddStringToObject(o, "created_at", to_iso_datetime(created_at).c_str());
+  cJSON_AddStringToObject(o, "updated_at", to_iso_datetime(updated_at).c_str());
+  return o;
+}
+
+cJSON *bam_library_tags_list_json(const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  const bool own_only = actor != nullptr && actor->auth_enabled && !actor->read_all;
+  const int64_t uid = actor_uid(actor);
+  std::string sql =
+      "SELECT t.id, t.name, "
+      "(SELECT COUNT(DISTINCT f.id) FROM library_file_tags ft JOIN library_files f ON f.id = ft.file_id "
+      " WHERE ft.tag_id = t.id AND f.deleted_at IS NULL";
+  if (own_only) sql += " AND f.created_by_id = " + std::to_string(uid);
+  sql += "), t.created_at, t.updated_at FROM library_tags t ORDER BY lower(t.name), t.id;";
+  cJSON *arr = cJSON_CreateArray();
+  sqlite3_stmt *st = nullptr;
+  if (arr != nullptr && sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      cJSON *o = tag_to_json(st);
+      if (o != nullptr) cJSON_AddItemToArray(arr, o);
+    }
+    sqlite3_finalize(st);
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
+}
+
+cJSON *bam_library_tag_create_json(const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  std::string name;
+  if (!tag_name_from_body(body, &name, status)) return status_error(422, "Invalid request", status);
+  const std::string key = tag_name_key(name);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  {
+    sqlite3_stmt *chk = nullptr;
+    bool exists = false;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM library_tags WHERE name_key = ?1 LIMIT 1;", -1, &chk, nullptr) ==
+        SQLITE_OK) {
+      sqlite3_bind_text(chk, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+      exists = sqlite3_step(chk) == SQLITE_ROW;
+      sqlite3_finalize(chk);
+    }
+    if (exists) return status_error(409, "Tag with this name already exists", status);
+  }
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db, "INSERT INTO library_tags (name, name_key) VALUES (?1, ?2);", -1, &st, nullptr) !=
+      SQLITE_OK) {
+    return status_error(500, "Failed to create tag", status);
+  }
+  sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) return status_error(409, "Tag with this name already exists", status);
+  const int64_t new_id = sqlite3_last_insert_rowid(db);
+  sqlite3_stmt *sel = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT id, name, 0, created_at, updated_at FROM library_tags WHERE id = ?1 LIMIT 1;", -1,
+                         &sel, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to create tag", status);
+  }
+  sqlite3_bind_int64(sel, 1, new_id);
+  cJSON *o = nullptr;
+  if (sqlite3_step(sel) == SQLITE_ROW) o = tag_to_json(sel);
+  sqlite3_finalize(sel);
+  if (o != nullptr && status != nullptr) *status = 201;
+  return o;
+}
+
+cJSON *bam_library_tag_update_json(int64_t tag_id, const cJSON *body, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  std::string name;
+  if (!tag_name_from_body(body, &name, status)) return status_error(422, "Invalid request", status);
+  const std::string key = tag_name_key(name);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  std::string cur_key;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT name_key FROM library_tags WHERE id = ?1 LIMIT 1;", -1, &st, nullptr) !=
+        SQLITE_OK) {
+      return status_error(500, "Failed to update tag", status);
+    }
+    sqlite3_bind_int64(st, 1, tag_id);
+    bool found = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      cur_key = col_text(st, 0);
+      found = true;
+    }
+    sqlite3_finalize(st);
+    if (!found) return status_error(404, "Tag not found", status);
+  }
+  if (key != cur_key) {
+    sqlite3_stmt *chk = nullptr;
+    bool dup = false;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM library_tags WHERE name_key = ?1 AND id <> ?2 LIMIT 1;", -1, &chk,
+                           nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(chk, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(chk, 2, tag_id);
+      dup = sqlite3_step(chk) == SQLITE_ROW;
+      sqlite3_finalize(chk);
+    }
+    if (dup) return status_error(409, "Tag with this name already exists", status);
+  }
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db,
+                           "UPDATE library_tags SET name = ?1, name_key = ?2, updated_at = CURRENT_TIMESTAMP "
+                           "WHERE id = ?3;",
+                           -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to update tag", status);
+    }
+    sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, tag_id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) return status_error(409, "Tag with this name already exists", status);
+  }
+  // Re-count every association row for the tag (upstream projection counts all
+  // association rows, trashed files included).
+  sqlite3_stmt *sel = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT t.id, t.name, (SELECT COUNT(*) FROM library_file_tags ft WHERE ft.tag_id = t.id), "
+                         "t.created_at, t.updated_at FROM library_tags t WHERE t.id = ?1 LIMIT 1;",
+                         -1, &sel, nullptr) != SQLITE_OK) {
+    return status_error(500, "Failed to update tag", status);
+  }
+  sqlite3_bind_int64(sel, 1, tag_id);
+  cJSON *o = nullptr;
+  if (sqlite3_step(sel) == SQLITE_ROW) o = tag_to_json(sel);
+  sqlite3_finalize(sel);
+  if (o != nullptr && status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_library_tag_delete_json(int64_t tag_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  {
+    sqlite3_stmt *chk = nullptr;
+    bool found = false;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM library_tags WHERE id = ?1 LIMIT 1;", -1, &chk, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(chk, 1, tag_id);
+      found = sqlite3_step(chk) == SQLITE_ROW;
+      sqlite3_finalize(chk);
+    }
+    if (!found) return status_error(404, "Tag not found", status);
+  }
+  exec_sql_locked(("DELETE FROM library_file_tags WHERE tag_id = " + std::to_string(tag_id) + ";").c_str());
+  if (!exec_sql_locked(("DELETE FROM library_tags WHERE id = " + std::to_string(tag_id) + ";").c_str())) {
+    return status_error(500, "Failed to delete tag", status);
+  }
+  if (status != nullptr) *status = 204;
+  return nullptr;
+}
+
+static std::string json_int_array_sql_in(const cJSON *arr, bool *ok) {
+  *ok = false;
+  if (arr == nullptr || !cJSON_IsArray(arr)) return "";
+  std::string out;
+  const cJSON *el = nullptr;
+  cJSON_ArrayForEach(el, arr) {
+    if (!is_int_json(el)) return "";
+    if (!out.empty()) out += ",";
+    out += std::to_string(static_cast<int64_t>(el->valuedouble));
+  }
+  *ok = true;
+  return out;
+}
+
+cJSON *bam_library_tags_bulk_assign_json(const cJSON *body, const bam_library_actor_t *actor, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  if (body == nullptr || !cJSON_IsObject(body)) return status_error(422, "Invalid request", status);
+  const cJSON *files_j = field(body, "file_ids");
+  if (files_j == nullptr || !cJSON_IsArray(files_j) || cJSON_GetArraySize(files_j) < 1) {
+    return status_error(422, "Invalid request", status);
+  }
+  bool ok = false;
+  const std::string files_in = json_int_array_sql_in(files_j, &ok);
+  if (!ok) return status_error(422, "Invalid request", status);
+  std::string tags_in;
+  const cJSON *tags_j = field(body, "tag_ids");
+  if (tags_j != nullptr && !cJSON_IsNull(tags_j)) {
+    tags_in = json_int_array_sql_in(tags_j, &ok);
+    if (!ok) return status_error(422, "Invalid request", status);
+  }
+  std::string action = "add";
+  const cJSON *action_j = field(body, "action");
+  if (action_j != nullptr && !cJSON_IsNull(action_j)) {
+    if (!cJSON_IsString(action_j) || action_j->valuestring == nullptr) {
+      return status_error(422, "Invalid request", status);
+    }
+    action = action_j->valuestring;
+    if (action != "add" && action != "remove" && action != "replace") {
+      return status_error(422, "Invalid request", status);
+    }
+  }
+  const bool can_update_all = actor == nullptr || !actor->auth_enabled || actor->update_all;
+  const int64_t uid = actor_uid(actor);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, kStorageNotReadyDetail, status);
+  // Resolve the visible file scope (active rows; own-only callers only theirs).
+  std::vector<int64_t> file_ids;
+  {
+    std::string sql = "SELECT id FROM library_files WHERE deleted_at IS NULL AND id IN (" + files_in + ")";
+    if (!can_update_all) sql += " AND created_by_id = " + std::to_string(uid);
+    sql += ";";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(st) == SQLITE_ROW) file_ids.push_back(sqlite3_column_int64(st, 0));
+      sqlite3_finalize(st);
+    }
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return nullptr;
+  if (file_ids.empty()) {
+    cJSON_AddNumberToObject(o, "files_updated", 0);
+    cJSON_AddNumberToObject(o, "associations_added", 0);
+    cJSON_AddNumberToObject(o, "associations_removed", 0);
+    if (status != nullptr) *status = 200;
+    return o;
+  }
+  std::vector<int64_t> tag_ids;
+  if (!tags_in.empty()) {
+    const std::string sql = "SELECT id FROM library_tags WHERE id IN (" + tags_in + ");";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(st) == SQLITE_ROW) tag_ids.push_back(sqlite3_column_int64(st, 0));
+      sqlite3_finalize(st);
+    }
+  }
+  int64_t added = 0, removed = 0;
+  int64_t files_updated = 0;
+  exec_sql_locked("BEGIN IMMEDIATE;");
+  bool failed = false;
+  if (action == "add") {
+    if (!tag_ids.empty()) {
+      files_updated = static_cast<int64_t>(file_ids.size());
+      for (int64_t fid : file_ids) {
+        for (int64_t tid : tag_ids) {
+          sqlite3_stmt *st = nullptr;
+          if (sqlite3_prepare_v2(db,
+                                 "INSERT OR IGNORE INTO library_file_tags (file_id, tag_id) VALUES (?1, ?2);", -1, &st,
+                                 nullptr) != SQLITE_OK) {
+            failed = true;
+            break;
+          }
+          sqlite3_bind_int64(st, 1, fid);
+          sqlite3_bind_int64(st, 2, tid);
+          if (sqlite3_step(st) == SQLITE_DONE) added += sqlite3_changes(db);
+          sqlite3_finalize(st);
+        }
+        if (failed) break;
+      }
+    }
+  } else if (action == "remove") {
+    if (!tag_ids.empty()) {
+      files_updated = static_cast<int64_t>(file_ids.size());
+      for (int64_t fid : file_ids) {
+        for (int64_t tid : tag_ids) {
+          sqlite3_stmt *st = nullptr;
+          if (sqlite3_prepare_v2(db, "DELETE FROM library_file_tags WHERE file_id = ?1 AND tag_id = ?2;", -1, &st,
+                                 nullptr) != SQLITE_OK) {
+            failed = true;
+            break;
+          }
+          sqlite3_bind_int64(st, 1, fid);
+          sqlite3_bind_int64(st, 2, tid);
+          if (sqlite3_step(st) == SQLITE_DONE) removed += sqlite3_changes(db);
+          sqlite3_finalize(st);
+        }
+        if (failed) break;
+      }
+    }
+  } else {  // replace
+    files_updated = static_cast<int64_t>(file_ids.size());
+    for (int64_t fid : file_ids) {
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, "DELETE FROM library_file_tags WHERE file_id = ?1;", -1, &st, nullptr) != SQLITE_OK) {
+        failed = true;
+        break;
+      }
+      sqlite3_bind_int64(st, 1, fid);
+      if (sqlite3_step(st) == SQLITE_DONE) removed += sqlite3_changes(db);
+      sqlite3_finalize(st);
+      for (int64_t tid : tag_ids) {
+        sqlite3_stmt *ins = nullptr;
+        if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO library_file_tags (file_id, tag_id) VALUES (?1, ?2);", -1,
+                               &ins, nullptr) != SQLITE_OK) {
+          failed = true;
+          break;
+        }
+        sqlite3_bind_int64(ins, 1, fid);
+        sqlite3_bind_int64(ins, 2, tid);
+        if (sqlite3_step(ins) == SQLITE_DONE) added += sqlite3_changes(db);
+        sqlite3_finalize(ins);
+      }
+      if (failed) break;
+    }
+  }
+  if (failed || !exec_sql_locked("COMMIT;")) {
+    exec_sql_locked("ROLLBACK;");
+    cJSON_Delete(o);
+    return status_error(500, "Failed to assign tags", status);
+  }
+  cJSON_AddNumberToObject(o, "files_updated", static_cast<double>(files_updated));
+  cJSON_AddNumberToObject(o, "associations_added", static_cast<double>(added));
+  cJSON_AddNumberToObject(o, "associations_removed", static_cast<double>(removed));
+  if (status != nullptr) *status = 200;
   return o;
 }
 

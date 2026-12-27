@@ -36,9 +36,12 @@ esp_err_t bam_library_init(const char *data_dir);
 
 // ---- files -----------------------------------------------------------------
 
+// `tag_ids`/`tag_ids_count`: when non-null count > 0 the listing is restricted
+// to active files carrying ALL listed tags (AND) and bypasses folder/root and
+// internal/external scoping (upstream tag_ids semantics).
 cJSON *bam_library_files_list_json(bool has_folder_filter, int64_t folder_id, bool include_root,
-                                   bool internal_only, bool external_only, const bam_library_actor_t *actor,
-                                   int *status);
+                                   bool internal_only, bool external_only, const int64_t *tag_ids,
+                                   size_t tag_ids_count, const bam_library_actor_t *actor, int *status);
 cJSON *bam_library_file_get_json(int64_t file_id, int *status);
 cJSON *bam_library_file_create_from_3mf_json(const uint8_t *data, size_t len, const char *filename, bool clears_plate,
                                              int64_t folder_id, const bam_library_actor_t *actor, int *status);
@@ -70,6 +73,18 @@ cJSON *bam_library_trash_settings_get_json(int *status);
 cJSON *bam_library_trash_settings_put_json(const cJSON *body, int *status);
 cJSON *bam_library_purge_preview_json(int64_t older_than_days, bool include_never_printed, int *status);
 cJSON *bam_library_purge_execute_json(const cJSON *body, int *status);
+
+// ---- tags (#1268) ----------------------------------------------------------
+// GET is gated by library:read_all/read_own (file_count filtered to own files
+// for read_own callers); catalog mutations by library:update_all (admin or
+// JWT group holding it; no API-key scope mapping); bulk-assign by
+// library:update_all/update_own (own-only callers re-tag only own files).
+cJSON *bam_library_tags_list_json(const bam_library_actor_t *actor, int *status);
+cJSON *bam_library_tag_create_json(const cJSON *body, int *status);
+cJSON *bam_library_tag_update_json(int64_t tag_id, const cJSON *body, int *status);
+// On success sets *status = 204 and returns nullptr (empty body).
+cJSON *bam_library_tag_delete_json(int64_t tag_id, int *status);
+cJSON *bam_library_tags_bulk_assign_json(const cJSON *body, const bam_library_actor_t *actor, int *status);
 
 #ifdef __cplusplus
 }

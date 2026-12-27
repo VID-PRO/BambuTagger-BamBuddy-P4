@@ -158,7 +158,7 @@
     <section class="hero">
       <div>
         <h2>Systemstatus <span class="accent">· Phase 2b</span></h2>
-        <p>Simulierter Zugriff auf den P4-Server über Port 8080: microSD, SQLite (Schema v13),
+        <p>Simulierter Zugriff auf den P4-Server über Port 8080: microSD, SQLite (Schema v14),
            100-Mbit-Ethernet, Settings-API, Auth-Kern mit TOTP-2FA, API-Keys/Benutzer/Gruppen
            sowie Drucker, Lagerorte, Spulen, Filament-Katalog, AMS-Zuweisungen und Drucker-Standorte.
            Kein Flashen erforderlich.</p>
@@ -197,8 +197,8 @@
           <dt>Medium</dt><dd>SDMMC 4-bit · GPIO 39–44 · Power 45</dd>
         </dl>
         <p class="note">SQLite-VFS auf SD (<code>DELETE</code>-Journal, <code>synchronous=FULL</code>,
-          1 MiB PSRAM-Page-Cache, Schema v13). Settings, Benutzer, Gruppen, API-Keys, TOTP-Secrets,
-          Drucker, Lagerorte, Spulen, Filamente, AMS-Zuweisungen, Drucker-Standorte, Wartung, 3MF-Archive, Dateibibliothek (mit Ordnern) und die Druckwarteschlange liegen in
+          1 MiB PSRAM-Page-Cache, Schema v14). Settings, Benutzer, Gruppen, API-Keys, TOTP-Secrets,
+          Drucker, Lagerorte, Spulen, Filamente, AMS-Zuweisungen, Drucker-Standorte, Wartung, 3MF-Archive, Dateibibliothek (mit Ordnern und Tags) und die Druckwarteschlange liegen in
           Upstream-kompatiblen Tabellen (siehe <code>docs/STORAGE.md</code>).</p>
       </div>
 
@@ -301,7 +301,7 @@
           <ul class="tree" id="spools-list"><li><span class="path muted">GET /api/v1/inventory/spools</span></li></ul>
         </div>
       </div>
-      <p class="note" id="catalog-summary" style="margin: 12px 0 0;">Filament-Katalog, AMS-Zuweisungen, Drucker-Standorte, Wartung, Archive, Bibliothek (Ordner + Dateien) und Queue werden nach dem Login geladen.</p>
+      <p class="note" id="catalog-summary" style="margin: 12px 0 0;">Filament-Katalog, AMS-Zuweisungen, Drucker-Standorte, Wartung, Archive, Bibliothek (Ordner, Dateien, Tags) und Queue werden nach dem Login geladen.</p>
       <p class="note">Phase-2-Teilmenge: Drucker-CRUD (<code>/api/v1/printers</code>, ohne MQTT-Verbindungstest),
         Lagerorte (<code>/api/v1/inventory/locations</code>), Spulen (<code>/api/v1/inventory/spools</code>
         inkl. <code>archive</code>/<code>restore</code>/<code>reset-consumed-counter</code>), Filament-Katalog
@@ -358,7 +358,7 @@
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 1d:</strong> TOTP-2FA: Setup/Enable/Disable/Backup-Codes, Login-Challenge mit <code>2fa_challenge</code>-Cookie, <code>/auth/2fa/verify</code>, Replay-Schutz, Schema v4.</span></div>
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2a:</strong> Drucker-CRUD, Lagerorte, Spulen-Inventar (Schema v5, Teilmengen der Upstream-Modelle, Permission-Gate).</span></div>
         <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2b:</strong> Filament-Katalog (CRUD, <code>seed-defaults</code>, <code>calculate-cost</code>, <code>by-type</code>), Spulen-<code>archive</code>/<code>restore</code>/<code>reset-consumed-counter</code>, AMS-Slot-Zuweisungen (<code>/inventory/assignments</code>), Drucker-Standorte (<code>/printer-locations</code>, Union mit <code>printers.location</code>, natürliche Sortierung, Admin-Schutz bei Gruppen-Freigaben), Schema v10.</span></div>
-        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2c (erste Slices):</strong> Realtime-WebSocket <code>/api/v1/ws</code> (Domain-Events, Token-Gate, Revalidierung) und Wartungs-Tracking (<code>/api/v1/maintenance/*</code>, Schema v13, 27 Tabellen), 3MF-Archive (<code>/api/v1/archives/*</code>), Dateibibliothek (<code>/api/v1/library/files</code> + <code>/api/v1/library/folders</code>: Ordnerbaum mit Shared/Ownership, 3MF-Upload, PUT, Trash, Download, Thumbnail) und Druckwarteschlange (<code>/api/v1/queue/*</code> inkl. <code>library_file_id</code>; Dispatch folgt mit MQTT/FTPS).</span></div>
+        <div class="roadmap-row"><span class="tick">✓</span><span><strong>Phase 2c (erste Slices):</strong> Realtime-WebSocket <code>/api/v1/ws</code> (Domain-Events, Token-Gate, Revalidierung) und Wartungs-Tracking (<code>/api/v1/maintenance/*</code>, Schema v14, 29 Tabellen), 3MF-Archive (<code>/api/v1/archives/*</code>), Dateibibliothek (<code>/api/v1/library/files</code> + <code>/folders</code> + <code>/tags</code>: Ordnerbaum mit Shared/Ownership, Tags inkl. Bulk-Zuweisung und <code>tag_ids</code>-Filter, 3MF-Upload, PUT, Trash/Purge, Download, Thumbnail) und Druckwarteschlange (<code>/api/v1/queue/*</code> inkl. <code>library_file_id</code>; Dispatch folgt mit MQTT/FTPS).</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Phase 2:</strong> Drucker, MQTT/FTPS, Inventar/Spulen, Archive/3MF, WebSocket-Updates.</span></div>
         <div class="roadmap-row"><span class="todo">○</span><span><strong>Upstream-Sync:</strong> <code>python scripts/import_upstream.py report --ref main</code> → Änderungen gezielt auf den P4-Port abbilden.</span></div>
       </div>
@@ -432,7 +432,7 @@
     async function loadDomainData() {
       if (!authToken) return;
       try {
-        const [printers, locations, spools, filaments, assignments, printerLocations, maintenance, archives, queue, library, libraryFolders] = await Promise.all([
+        const [printers, locations, spools, filaments, assignments, printerLocations, maintenance, archives, queue, library, libraryFolders, libraryTags] = await Promise.all([
           authCall('GET', '/api/v1/printers', undefined, authToken),
           authCall('GET', '/api/v1/inventory/locations', undefined, authToken),
           authCall('GET', '/api/v1/inventory/spools', undefined, authToken),
@@ -444,6 +444,7 @@
           authCall('GET', '/api/v1/queue', undefined, authToken),
           authCall('GET', '/api/v1/library/files?include_root=false', undefined, authToken),
           authCall('GET', '/api/v1/library/folders', undefined, authToken),
+          authCall('GET', '/api/v1/library/tags', undefined, authToken),
         ]);
         if (Array.isArray(printers.body)) {
           $('printers-count').textContent = `(${printers.body.length})`;
@@ -491,12 +492,14 @@
             ? `Library: ${library.body.length}` : 'Library: -';
           const foldersText = libraryFolders.status === 200 && Array.isArray(libraryFolders.body)
             ? `Ordner: ${libraryFolders.body.length}` : 'Ordner: -';
-          $('catalog-summary').textContent = `Filament-Katalog: ${filaments.body.length} Einträge · AMS-Zuweisungen (${list.length}): ${assignText} · Drucker-Standorte (${locs.length}): ${locText} · ${maintText} · ${archiveText} · ${libraryText} · ${foldersText} · ${queueText}`;
+          const tagsText = libraryTags.status === 200 && Array.isArray(libraryTags.body)
+            ? `Tags: ${libraryTags.body.length}` : 'Tags: -';
+          $('catalog-summary').textContent = `Filament-Katalog: ${filaments.body.length} Einträge · AMS-Zuweisungen (${list.length}): ${assignText} · Drucker-Standorte (${locs.length}): ${locText} · ${maintText} · ${archiveText} · ${libraryText} · ${foldersText} · ${tagsText} · ${queueText}`;
         }
         const ok = printers.status === 200 && locations.status === 200 && spools.status === 200
           && filaments.status === 200 && assignments.status === 200 && printerLocations.status === 200
           && maintenance.status === 200 && archives.status === 200 && queue.status === 200
-          && library.status === 200 && libraryFolders.status === 200;
+          && library.status === 200 && libraryFolders.status === 200 && libraryTags.status === 200;
         setPill($('domain-pill'), ok, ok ? 'geladen · Phase 2c'
           : `HTTP ${printers.status}/${locations.status}/${spools.status}/${filaments.status}/${assignments.status}/${printerLocations.status}/${maintenance.status}`);
       } catch (err) {

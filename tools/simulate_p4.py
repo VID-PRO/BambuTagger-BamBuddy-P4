@@ -545,8 +545,24 @@ CREATE TABLE IF NOT EXISTS library_folders (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_library_folders_parent_id ON library_folders (parent_id);
-INSERT INTO bam_meta (key, value) VALUES ('schema_version', '13')
-  ON CONFLICT(key) DO UPDATE SET value='13';
+-- Phase 2c: library tags + associations, schema_version -> '14'
+CREATE TABLE IF NOT EXISTS library_tags (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(64) NOT NULL,
+  name_key VARCHAR(64) NOT NULL UNIQUE,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_library_tags_name_key ON library_tags (name_key);
+CREATE TABLE IF NOT EXISTS library_file_tags (
+  file_id INTEGER NOT NULL REFERENCES library_files (id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES library_tags (id) ON DELETE CASCADE,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (file_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS ix_library_file_tags_tag_id ON library_file_tags (tag_id);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '14')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 14 THEN '14' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -6127,7 +6143,10 @@ def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
     }
     out.update(_lib_meta_summary(meta))
     out.update({
-        "tags": [], "variant_group_id": None, "variant_count": 0, "variant_group_name": None,
+        "tags": [{"id": int(t["id"]), "name": t["name"]} for t in con.execute(
+            "SELECT t.id, t.name FROM library_file_tags ft JOIN library_tags t ON t.id = ft.tag_id "
+            "WHERE ft.file_id = ? ORDER BY t.id", (row["id"],)).fetchall()],
+        "variant_group_id": None, "variant_count": 0, "variant_group_name": None,
         "variant_position": None, "variant_group_editable": None, "variant_elsewhere": False,
         "folder_name": row["folder_name"] if row["folder_id"] is not None else None,
         "external_url": row["external_url"], "clears_plate": bool(row["clears_plate"]),
@@ -6137,7 +6156,8 @@ def _lib_to_json_list(con: sqlite3.Connection, row: sqlite3.Row) -> dict:
 
 
 def library_files_list(has_folder: bool, folder_id: int | None, include_root: bool, internal_only: bool,
-                       external_only: bool, owner_user_id: int | None) -> tuple[int, object]:
+                       external_only: bool, owner_user_id: int | None,
+                       tag_ids: list[int] | None = None) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
     if internal_only and external_only:
@@ -6146,15 +6166,23 @@ def library_files_list(has_folder: bool, folder_id: int | None, include_root: bo
            "LEFT JOIN users u ON u.id = f.created_by_id LEFT JOIN library_folders fo ON fo.id = f.folder_id "
            "WHERE f.deleted_at IS NULL")
     args: list[object] = []
-    if has_folder:
-        sql += " AND f.folder_id = ?"
-        args.append(folder_id)
-    elif include_root:
-        sql += " AND f.folder_id IS NULL"
-    if internal_only:
-        sql += " AND f.is_external = 0"
-    if external_only:
-        sql += " AND 1 = 0"
+    if tag_ids:
+        # Cross-cutting: bypasses folder/root/internal/external scoping and
+        # requires ALL listed tags (AND semantics).
+        for idx, tid in enumerate(tag_ids):
+            sql += (f" AND EXISTS (SELECT 1 FROM library_file_tags ft{idx} WHERE ft{idx}.file_id = f.id "
+                    f"AND ft{idx}.tag_id = ?)")
+            args.append(int(tid))
+    else:
+        if has_folder:
+            sql += " AND f.folder_id = ?"
+            args.append(folder_id)
+        elif include_root:
+            sql += " AND f.folder_id IS NULL"
+        if internal_only:
+            sql += " AND f.is_external = 0"
+        if external_only:
+            sql += " AND 1 = 0"
     if owner_user_id:
         sql += " AND f.created_by_id = ?"
         args.append(owner_user_id)
@@ -6595,6 +6623,7 @@ def library_folder_delete(folder_id: int, actor: dict | None) -> tuple[int, obje
                     except OSError:
                         pass
             _release_file_queue_refs(con, int(d["id"]), d["filename"])
+            con.execute("DELETE FROM library_file_tags WHERE file_id = ?", (d["id"],))
         for fid in folder_ids:
             con.execute("DELETE FROM library_files WHERE folder_id = ?", (fid,))
         for fid in folder_ids:
@@ -6828,6 +6857,7 @@ def _hard_delete_row(con: sqlite3.Connection, row: sqlite3.Row) -> None:
             except OSError:
                 pass
     _release_file_queue_refs(con, int(row["id"]), row["filename"])
+    con.execute("DELETE FROM library_file_tags WHERE file_id = ?", (row["id"],))
     con.execute("DELETE FROM library_files WHERE id = ?", (row["id"],))
 
 
@@ -7026,6 +7056,183 @@ def library_purge_execute(payload: object) -> tuple[int, object]:
         cur = con.execute(f"UPDATE library_files SET deleted_at = CURRENT_TIMESTAMP WHERE {clause}", args)
         con.commit()
         return 200, {"moved_to_trash": int(cur.rowcount or 0)}
+    finally:
+        con.close()
+
+
+# ---- Phase 2c: library tags (mirrors components/bam_library) -----------------
+
+
+def _tag_name_from_body(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    name = payload.get("name")
+    if not isinstance(name, str) or not name or len(name) > 64:
+        return None
+    trimmed = name.strip()
+    return trimmed or None
+
+
+def _tag_to_json(row: sqlite3.Row) -> dict:
+    return {"id": int(row["id"]), "name": row["name"], "file_count": int(row["file_count"] or 0),
+            "created_at": _iso(row["created_at"]), "updated_at": _iso(row["updated_at"])}
+
+
+def library_tags_list(actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        own_only = actor is not None and actor.get("auth_enabled") and not actor.get("read_all")
+        uid = _lib_uid(actor)
+        sql = ("SELECT t.id, t.name, (SELECT COUNT(DISTINCT f.id) FROM library_file_tags ft "
+               "JOIN library_files f ON f.id = ft.file_id WHERE ft.tag_id = t.id AND f.deleted_at IS NULL")
+        args: list[object] = []
+        if own_only:
+            sql += " AND f.created_by_id = ?"
+            args.append(uid)
+        sql += ") AS file_count, t.created_at, t.updated_at FROM library_tags t ORDER BY lower(t.name), t.id"
+        return 200, [_tag_to_json(r) for r in con.execute(sql, args).fetchall()]
+    finally:
+        con.close()
+
+
+def library_tag_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    name = _tag_name_from_body(payload)
+    if name is None:
+        return 422, {"detail": "Invalid request"}
+    key = name.strip().lower()
+    con = db_connect()
+    try:
+        if con.execute("SELECT 1 FROM library_tags WHERE name_key = ?", (key,)).fetchone() is not None:
+            return 409, {"detail": "Tag with this name already exists"}
+        cur = con.execute("INSERT INTO library_tags (name, name_key) VALUES (?, ?)", (name, key))
+        con.commit()
+        row = con.execute("SELECT id, name, 0 AS file_count, created_at, updated_at FROM library_tags WHERE id = ?",
+                          (int(cur.lastrowid),)).fetchone()
+        return 201, _tag_to_json(row)
+    finally:
+        con.close()
+
+
+def library_tag_update(tag_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    name = _tag_name_from_body(payload)
+    if name is None:
+        return 422, {"detail": "Invalid request"}
+    key = name.strip().lower()
+    con = db_connect()
+    try:
+        row = con.execute("SELECT name_key FROM library_tags WHERE id = ?", (tag_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Tag not found"}
+        if key != row["name_key"]:
+            dup = con.execute("SELECT 1 FROM library_tags WHERE name_key = ? AND id <> ?",
+                              (key, tag_id)).fetchone()
+            if dup is not None:
+                return 409, {"detail": "Tag with this name already exists"}
+        con.execute("UPDATE library_tags SET name = ?, name_key = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (name, key, tag_id))
+        con.commit()
+        out = con.execute(
+            "SELECT t.id, t.name, (SELECT COUNT(*) FROM library_file_tags ft WHERE ft.tag_id = t.id) AS file_count, "
+            "t.created_at, t.updated_at FROM library_tags t WHERE t.id = ?", (tag_id,)).fetchone()
+        return 200, _tag_to_json(out)
+    finally:
+        con.close()
+
+
+def library_tag_delete(tag_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        if con.execute("SELECT 1 FROM library_tags WHERE id = ?", (tag_id,)).fetchone() is None:
+            return 404, {"detail": "Tag not found"}
+        con.execute("DELETE FROM library_file_tags WHERE tag_id = ?", (tag_id,))
+        con.execute("DELETE FROM library_tags WHERE id = ?", (tag_id,))
+        con.commit()
+        return 204, None
+    finally:
+        con.close()
+
+
+def library_tags_bulk_assign(payload: object, actor: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    files = payload.get("file_ids")
+    if not isinstance(files, list) or len(files) < 1 or not all(_q_is_int(v) for v in files):
+        return 422, {"detail": "Invalid request"}
+    tags_in = payload.get("tag_ids", [])
+    if tags_in is None:
+        tags_in = []
+    if not isinstance(tags_in, list) or not all(_q_is_int(v) for v in tags_in):
+        return 422, {"detail": "Invalid request"}
+    action = payload.get("action", "add")
+    if action is None:
+        action = "add"
+    if not isinstance(action, str) or action not in ("add", "remove", "replace"):
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        can_all = actor is None or not actor.get("auth_enabled") or bool(actor.get("update_all"))
+        uid = _lib_uid(actor)
+        file_ids = [int(v) for v in files]
+        marks = ",".join("?" * len(file_ids))
+        sql = f"SELECT id FROM library_files WHERE deleted_at IS NULL AND id IN ({marks})"
+        args: list[object] = list(file_ids)
+        if not can_all:
+            sql += " AND created_by_id = ?"
+            args.append(uid)
+        scope = [int(r["id"]) for r in con.execute(sql, args).fetchall()]
+        if not scope:
+            return 200, {"files_updated": 0, "associations_added": 0, "associations_removed": 0}
+        tag_ids_in = sorted({int(v) for v in tags_in})
+        valid_tags: list[int] = []
+        if tag_ids_in:
+            tmarks = ",".join("?" * len(tag_ids_in))
+            valid_tags = [int(r["id"]) for r in con.execute(
+                f"SELECT id FROM library_tags WHERE id IN ({tmarks}) ORDER BY id", tag_ids_in).fetchall()]
+        added = 0
+        removed = 0
+        files_updated = 0
+        if action == "add":
+            if valid_tags:
+                files_updated = len(scope)
+                for fid in scope:
+                    for tid in valid_tags:
+                        cur = con.execute("INSERT OR IGNORE INTO library_file_tags (file_id, tag_id) VALUES (?, ?)",
+                                          (fid, tid))
+                        if cur.rowcount and cur.rowcount > 0:
+                            added += cur.rowcount
+        elif action == "remove":
+            if valid_tags:
+                files_updated = len(scope)
+                for fid in scope:
+                    for tid in valid_tags:
+                        cur = con.execute("DELETE FROM library_file_tags WHERE file_id = ? AND tag_id = ?",
+                                          (fid, tid))
+                        if cur.rowcount and cur.rowcount > 0:
+                            removed += cur.rowcount
+        else:
+            files_updated = len(scope)
+            for fid in scope:
+                cur = con.execute("DELETE FROM library_file_tags WHERE file_id = ?", (fid,))
+                if cur.rowcount and cur.rowcount > 0:
+                    removed += cur.rowcount
+                for tid in valid_tags:
+                    cur = con.execute("INSERT OR IGNORE INTO library_file_tags (file_id, tag_id) VALUES (?, ?)",
+                                      (fid, tid))
+                    if cur.rowcount and cur.rowcount > 0:
+                        added += cur.rowcount
+        con.commit()
+        return 200, {"files_updated": files_updated, "associations_added": added,
+                     "associations_removed": removed}
     finally:
         con.close()
 
@@ -9612,6 +9819,114 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _library_tags_request(self, path: str, method: str, query: str = "") -> bool:
+        segs: list[str] = [s for s in path.split("/") if s][4:] if path.startswith("/api/v1/library/tags/") else []
+
+        def gate_failure(res: dict) -> None:
+            self._result(res["status"], {"detail": res["detail"]}, res["www"])
+
+        def ownership(all_perm: str, own_perm: str):
+            first = self._authorize((all_perm,))
+            if first["allowed"]:
+                return first["caller"], True
+            if first["status"] != 403:
+                gate_failure(first)
+                return None
+            second = self._authorize((own_perm,))
+            if second["allowed"]:
+                return second["caller"], False
+            if second["status"] != 403:
+                gate_failure(second)
+                return None
+            self._error(403, f"Missing permission: {own_perm} or {all_perm}")
+            return None
+
+        def caller_can(perm: str) -> bool:
+            return bool(self._authorize((perm,))["allowed"])
+
+        def build_actor(caller: dict) -> dict:
+            return {
+                "auth_enabled": bool(caller.get("auth_enabled")),
+                "has_user": bool(caller.get("has_user")),
+                "user_id": int(caller.get("user_id") or 0),
+                "read_all": caller_can("library:read_all"),
+                "update_all": caller_can("library:update_all"),
+                "update_own": caller_can("library:update_own"),
+                "delete_all": caller_can("library:delete_all"),
+                "delete_own": caller_can("library:delete_own"),
+                "clear_plate": caller_can("printers:clear_plate"),
+            }
+
+        def update_all_gate() -> bool:
+            res = self._authorize(("library:update_all",))
+            if not res["allowed"]:
+                gate_failure(res)
+                return False
+            return True
+
+        def read_json_body():
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return None
+            if not isinstance(payload, dict):
+                self._error(422, "Invalid request")
+                return None
+            return payload
+
+        if method == "GET":
+            if segs:
+                self._error(404, "Not Found")
+                return True
+            access = ownership("library:read_all", "library:read_own")
+            if access is None:
+                return True
+            caller, _read_all = access
+            self._result(*library_tags_list(build_actor(caller)))
+            return True
+        if method == "POST":
+            if segs == ["bulk-assign"]:
+                access = ownership("library:update_all", "library:update_own")
+                if access is None:
+                    return True
+                caller, _read_all = access
+                payload = read_json_body()
+                if payload is None:
+                    return True
+                self._result(*library_tags_bulk_assign(payload, build_actor(caller)))
+                return True
+            if segs:
+                self._error(404, "Not Found")
+                return True
+            if not update_all_gate():
+                return True
+            payload = read_json_body()
+            if payload is None:
+                return True
+            self._result(*library_tag_create(payload))
+            return True
+        if method == "PATCH":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            if not update_all_gate():
+                return True
+            payload = read_json_body()
+            if payload is None:
+                return True
+            self._result(*library_tag_update(int(segs[0]), payload))
+            return True
+        if method == "DELETE":
+            if not (len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0):
+                self._error(404, "Not Found")
+                return True
+            if not update_all_gate():
+                return True
+            self._result(*library_tag_delete(int(segs[0])))
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def _library_trash_request(self, path: str, method: str, query: str = "") -> bool:
         params: dict[str, str] = {}
         for pair in query.split("&"):
@@ -9869,6 +10184,8 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _library_request(self, path: str, method: str, query: str = "") -> bool:
+        if path == "/api/v1/library/tags" or path.startswith("/api/v1/library/tags/"):
+            return self._library_tags_request(path, method, query)
         if path.startswith("/api/v1/library/trash") or path.startswith("/api/v1/library/purge"):
             return self._library_trash_request(path, method, query)
         if path == "/api/v1/library/folders" or path.startswith("/api/v1/library/folders/"):
@@ -9972,9 +10289,17 @@ class Handler(BaseHTTPRequestHandler):
                 if include_root is None or internal_only is None or external_only is None:
                     self._error(422, "Invalid request")
                     return True
+                tag_ids_f: list[int] = []
+                for pair in query.split("&"):
+                    tkey, _, tval = pair.partition("=")
+                    if unquote(tkey) == "tag_ids":
+                        if not (tval.isdigit() and 0 < int(tval) < 10**18):
+                            self._error(422, "Invalid request")
+                            return True
+                        tag_ids_f.append(int(tval))
                 owner = None if read_all else caller_uid(caller)
                 self._result(*library_files_list(folder_id is not None, folder_id, include_root, internal_only,
-                                                 external_only, owner))
+                                                 external_only, owner, tag_ids_f or None))
                 return True
             file_id = None
             kind = None

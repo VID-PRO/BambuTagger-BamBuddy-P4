@@ -2324,6 +2324,23 @@ cJSON *library_get_visible(httpd_req_t *req, int64_t id, const OwnershipAccess &
   return obj;
 }
 
+void query_values_all(httpd_req_t *req, const char *name, std::vector<std::string> &out) {
+  out.clear();
+  char query[512];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) return;
+  const std::string q(query);
+  const std::string key(name);
+  size_t pos = 0;
+  while (pos <= q.size()) {
+    const size_t amp = q.find('&', pos);
+    const std::string pair = q.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+    const size_t eq = pair.find('=');
+    if (eq != std::string::npos && pair.substr(0, eq) == key) out.push_back(pair.substr(eq + 1));
+    if (amp == std::string::npos) break;
+    pos = amp + 1;
+  }
+}
+
 esp_err_t library_files_list_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
   if (!segs.empty()) return send_error_json(req, 404, "Not Found");
@@ -2347,11 +2364,20 @@ esp_err_t library_files_list_handler(httpd_req_t *req) {
   if (query_value(req, "external_only", v) && !parse_bool_query_value(v, &external_only)) {
     return send_error_json(req, 422, "Invalid request");
   }
+  std::vector<std::string> tag_raw;
+  query_values_all(req, "tag_ids", tag_raw);
+  std::vector<int64_t> tag_ids;
+  for (const auto &s : tag_raw) {
+    int64_t tid = 0;
+    if (!parse_positive_id(s, &tid)) return send_error_json(req, 422, "Invalid request");
+    tag_ids.push_back(tid);
+  }
   bam_library_actor_t actor = {};
   library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
   int status = 500;
   cJSON *resp = bam_library_files_list_json(has_folder, folder_id, include_root, internal_only, external_only,
-                                            &actor, &status);
+                                            tag_ids.empty() ? nullptr : tag_ids.data(), tag_ids.size(), &actor,
+                                            &status);
   return send_api_result(req, resp, status, false);
 }
 
@@ -2668,6 +2694,78 @@ esp_err_t library_purge_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- /api/v1/library/tags (Phase 2c: cross-cutting file labels, #1268) -----
+
+esp_err_t library_tags_list_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/tags");
+  if (!segs.empty()) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_tags_list_json(&actor, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_tags_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"library:update_all"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_library_tag_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_tags_patch_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/tags");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"library:update_all"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_library_tag_update_json(id, doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_tags_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/tags");
+  int64_t id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"library:update_all"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_library_tag_delete_json(id, &status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t library_tags_bulk_assign_handler(httpd_req_t *req) {
+  static const char *const segs_check[] = {"/api/v1/library/tags/bulk-assign"};
+  (void)segs_check;
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/tags");
+  if (!(segs.size() == 1 && segs[0] == "bulk-assign")) return send_error_json(req, 404, "Not Found");
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:update_all", "library:update_own", &access, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  bam_library_actor_t actor = {};
+  library_actor_fill(req, access.auth_enabled, access.user_id > 0, access.user_id, &actor);
+  int status = 500;
+  cJSON *resp = bam_library_tags_bulk_assign_json(doc, &actor, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -2827,6 +2925,15 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_GET, external_links_get_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_PATCH, external_links_patch_handler);
   register_uri(s_httpd, "/api/v1/external-links/*", HTTP_DELETE, external_links_delete_handler);
+
+  // Phase 2c: library tags (catalog CRUD + bulk file assignment).
+  register_uri(s_httpd, "/api/v1/library/tags", HTTP_GET, library_tags_list_handler);
+  register_uri(s_httpd, "/api/v1/library/tags/", HTTP_GET, library_tags_list_handler);
+  register_uri(s_httpd, "/api/v1/library/tags", HTTP_POST, library_tags_create_handler);
+  register_uri(s_httpd, "/api/v1/library/tags/", HTTP_POST, library_tags_create_handler);
+  register_uri(s_httpd, "/api/v1/library/tags/bulk-assign", HTTP_POST, library_tags_bulk_assign_handler);
+  register_uri(s_httpd, "/api/v1/library/tags/*", HTTP_PATCH, library_tags_patch_handler);
+  register_uri(s_httpd, "/api/v1/library/tags/*", HTTP_DELETE, library_tags_delete_handler);
 
   // Phase 2c: library trash (list/restore/hard-delete/empty) + admin purge/settings.
   register_uri(s_httpd, "/api/v1/library/trash", HTTP_GET, library_trash_list_handler);

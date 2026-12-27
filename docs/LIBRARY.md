@@ -2,9 +2,9 @@
 
 Subset of upstream `models/library.py` + `schemas/library.py` + `api/routes/library.py`: managed
 3MF uploads with metadata/thumbnail extraction, list/get/update/soft-delete, download,
-thumbnail, managed folders (tree, CRUD, ownership/shared access), trash bin + admin purge
-and queue sources (`library_file_id`). Schema **v13** adds `library_files` (v12) and `library_folders` (v13)
-(27 tables total). Firmware: `components/bam_library/bam_library.cpp` (reuses
+thumbnail, managed folders (tree, CRUD, ownership/shared access), tags, trash bin + admin
+purge and queue sources (`library_file_id`). Schema **v14** adds `library_files` (v12),
+`library_folders` (v13) and `library_tags` + `library_file_tags` (v14) (29 tables total). Firmware: `components/bam_library/bam_library.cpp` (reuses
 `bam_threemf.cpp` from `components/bam_archives`) + routes in `main/http_api.cpp`; uploaded
 files live under `/sdcard/bambuddy/library/library_<16 hex>.3mf` (+ `.png` thumbnail).
 Simulator mirror + `tests/test_simulator_library.py`.
@@ -13,7 +13,7 @@ Simulator mirror + `tests/test_simulator_library.py`.
 
 | Method | Path | Permission | Notes |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/library/files` (and `/`) | `library:read_all` or `library:read_own` | Own-only callers see rows with `created_by_id ==` their user id. Ordered `created_at DESC, id DESC`; `folder_name` resolved from the folder. `?folder_id=` int; no folder filter + `include_root=true` (default) returns root files (`folder_id IS NULL`); `include_root=false` returns all files; `internal_only` / `external_only` booleans (`internal_only and external_only are mutually exclusive` -> 400; this slice has only internal files, so `external_only=true` -> `[]`) |
+| `GET` | `/api/v1/library/files` (and `/`) | `library:read_all` or `library:read_own` | Own-only callers see rows with `created_by_id ==` their user id. Ordered `created_at DESC, id DESC`; `folder_name` resolved from the folder and `tags: [{id, name}]`; `?tag_ids=` (repeated, AND) bypasses folder/root scoping (see Tags). `?folder_id=` int; no folder filter + `include_root=true` (default) returns root files (`folder_id IS NULL`); `include_root=false` returns all files; `internal_only` / `external_only` booleans (`internal_only and external_only are mutually exclusive` -> 400; this slice has only internal files, so `external_only=true` -> `[]`) |
 | `POST` | `/api/v1/library/files` (and `/`) | `library:upload` | `multipart/form-data` part `file`; `?clears_plate=` bool (requires `printers:clear_plate` when true); `?folder_id=` positive int (target folder must be visible+writable: `404 Folder not found` / `403 You can only add to your own folders and folders shared with everyone`); body limit 16 MiB (`413 File too large`); returns `FileUploadResponse` |
 | `GET` | `/api/v1/library/files/{id}` | `library:read_all` / `library:read_own` | Invisible or missing rows -> `404 File not found` |
 | `PUT` | `/api/v1/library/files/{id}` | `library:update_all` / `library:update_own` | JSON object <= 16 KiB. Missing/invisible row -> `404 File not found`; own-only mismatch -> `403 You can only update your own files` |
@@ -85,7 +85,7 @@ sliced_for_model`.
 `FileListResponse` (`GET /files`): `id, folder_id, is_external, filename, file_type,
 file_size, thumbnail_path, print_count, duplicate_count, created_by_id, created_by_username,
 created_at, fs_modified_at (null), print_name, print_time_seconds, filament_used_grams,
-sliced_for_model, tags ([]), variant_group_id (null), variant_count (0), variant_group_name
+sliced_for_model, tags ([{id, name}]), variant_group_id (null), variant_count (0), variant_group_name
 (null), variant_position (null), variant_group_editable (null), variant_elsewhere (false),
 folder_name (null), external_url, clears_plate, has_notes, photo_count (0)`.
 
@@ -112,6 +112,40 @@ sees/edits/deletes everything; read_own sees as described above; write = read_al
 shared folder; rename = update_all or (update_own and owner); delete = delete_all or
 delete_own with the blocker rules. Owner is the API-key owner for named keys (`created_by_id`
 = owner id), legacy ownerless keys own nothing.
+
+## Tags (#1268)
+
+Global cross-cutting labels for library files (catalog shared by all users; no
+colors/icons; folders express hierarchy, tags express attributes). Association rows live in
+`library_file_tags` (composite PK `(file_id, tag_id)`).
+
+| Method | Path | Permission | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/library/tags` (and `/`) | `library:read_all` / `library:read_own` | Every catalog tag ordered by `lower(name), id`: `{id, name, file_count, created_at, updated_at}`. `file_count` = distinct active files carrying the tag; for read_own callers only their own active files count (catalog rows are still all visible) |
+| `POST` | `/api/v1/library/tags` (and `/`) | `library:update_all` | Body `{"name": 1..64}` (trimmed; `name_key = lower(trim(name))` is unique). Duplicate key (case/whitespace-insensitive) -> `409 Tag with this name already exists`. Empty/whitespace-only or wrong type/range -> `422 Invalid request`. Returns **201** `TagResponse` with `file_count: 0` |
+| `PATCH` | `/api/v1/library/tags/{id}` | `library:update_all` | Body `{"name": 1..64}` required. Missing -> `404 Tag not found`; duplicate key of another tag -> `409 Tag with this name already exists` (renaming to the same key, even different case/whitespace, is allowed and updates the stored name); `file_count` in the response counts every association row of the tag (trashed files included) |
+| `DELETE` | `/api/v1/library/tags/{id}` | `library:update_all` | Deletes the tag and its association rows (files untouched), status **204** empty body; missing -> `404 Tag not found` |
+| `POST` | `/api/v1/library/tags/bulk-assign` | `library:update_all` / `library:update_own` | Body `{"file_ids": [int, ...] (>=1), "tag_ids": [int, ...] (default []), "action": "add"|"remove"|"replace" (default "add")}`. Returns `{"files_updated", "associations_added", "associations_removed"}` |
+
+Bulk-assign rules: the file scope is resolved first - only active files (`deleted_at IS NULL`)
+visible to the caller (`update_all`: all; `update_own`: `created_by_id ==` caller user id);
+other/unknown ids are silently dropped, and an empty scope returns all zeros. Unknown tag ids
+are silently dropped too. `add` inserts missing `(file, tag)` pairs (idempotent);
+`remove` deletes the listed pairs (zeros when no valid tag ids); `replace` deletes all pairs of
+the visible files and inserts the new set (omitting `tag_ids` clears them; `associations_added`
+= visible files x valid tags). For `add`/`remove` with no valid tag ids the response is all
+zeros; otherwise `files_updated` is the resolved file count.
+
+File listing integration: `FileListResponse.tags` carries the file's tags as
+`[{"id", "name"}]` ordered by tag id (`FileResponse` has no `tags` field, matching upstream).
+`GET /api/v1/library/files?tag_ids=A&tag_ids=B` (repeated parameter, positive ints; invalid ->
+`422`) restricts the listing to active files carrying **all** listed tags (AND), bypassing the
+folder/root/internal/external scoping (ownership filter still applies); unknown tag ids simply
+match nothing. Soft-deleted files keep their associations for restore and are excluded from
+bulk scopes and `GET /tags` counts; hard delete / folder cascade / empty trash remove the
+association rows. `library:update_all` maps to the API-key scope flag `can_manage_library`, so
+keys with that flag may manage the catalog; JWT users without the permission get
+`403 Missing required permissions: library:update_all`.
 
 ## Trash bin and admin purge (#1008)
 
@@ -162,7 +196,7 @@ the file from library listings).
 External folders + scanning (`/folders/external`, `/folders/{id}/scan`), folder readme
 (`/folders/{id}/readme`), by-project/by-archive folder lookups, tags (`/library/tags*`),
 background trash sweeper / auto-purge loop (settings persist, no periodic task on the P4),
-non-3MF file types (`.gcode`, `.gcode.3mf`, STL,
+variant groups, photos, non-3MF file types (`.gcode`, `.gcode.3mf`, STL,
 images, PDF), `POST /files/extract-zip|combine|add-to-queue|move|bulk-delete`,
 `GET /files/{id}/plates|plate-thumbnail|filament-requirements|gcode`, slicer download tokens
 (`/files/{id}/slicer-token`, `/dl/{token}/{filename}`), photos, variant groups, browser

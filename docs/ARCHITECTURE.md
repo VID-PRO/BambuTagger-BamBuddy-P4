@@ -106,7 +106,7 @@ Consequences:
   metadata + PNG thumbnails; stored under `archives/`) - see `docs/ARCHIVES.md`. The print
   queue (`print_queue`; schema v11) lives in `components/bam_queue/` - see
   `docs/QUEUE.md`. Managed library files and folders (`library_files` v12, `library_folders`
-  v13, 27 tables, stored under `library/`, with trash/restore/purge) live in
+  v13, tags v14, 29 tables, stored under `library/`, with trash/restore/purge) live in
   `components/bam_library/` - see `docs/LIBRARY.md`. Remaining
   domain models (projects, …), printer connectivity as MQTT/FTPS
   client and live slot configuration follow in Phase 2c–4; the realtime WebSocket hub lives in

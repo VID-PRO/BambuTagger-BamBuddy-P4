@@ -424,10 +424,10 @@ not in the public `/api/v1/settings` subset.
   password flow is not implemented.
 - `POST /api/v1/users/{id}/items-count`, user notification preferences, finance defaults and
   per-user cloud/OIDC/TOTP token tables are not present (`print_archives` since schema v10,
-  `print_queue` since v11, `library_files` since v12 and `library_folders` since v13 use the
-  ownership gates; library trash/purge settings live in `settings` and `library:purge` is
-  admin-only without an API-key scope mapping; library tags/variant-group tables are not
-  present yet).
+  `print_queue` since v11, `library_files` since v12, `library_folders` since v13 and
+  `library_tags`/`library_file_tags` since v14 use the ownership/permission gates; library
+  trash/purge settings live in `settings` and `library:purge` is admin-only without an
+  API-key scope mapping; library variant-group tables are not present yet).
 - **Printer/filament scopes are stored, not enforced**: group `restrict_printers`,
   `printer_ids`, `locations`, `restrict_filaments`, `filament_rules` round-trip through the
   API, but there is no printer table yet (non-empty `printer_ids` is rejected as invalid) and

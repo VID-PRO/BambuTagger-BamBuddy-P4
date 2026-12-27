@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v13, 27 tables, upstream-compatible; see
+Schema created on first open (schema v14, 29 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -269,6 +269,19 @@ CREATE TABLE IF NOT EXISTS library_folders (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_library_folders_parent_id ON library_folders (parent_id);
+
+-- Phase 2c: library tags + associations, schema_version -> '14'
+CREATE TABLE IF NOT EXISTS library_tags (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(64) NOT NULL, name_key VARCHAR(64) NOT NULL UNIQUE,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_library_tags_name_key ON library_tags (name_key);
+CREATE TABLE IF NOT EXISTS library_file_tags (
+  file_id INTEGER NOT NULL REFERENCES library_files (id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES library_tags (id) ON DELETE CASCADE,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (file_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS ix_library_file_tags_tag_id ON library_file_tags (tag_id);
 ```
 
 The Phase-2 tables are a **subset** of the upstream SQLAlchemy models (no MQTT/project/queue-batch
