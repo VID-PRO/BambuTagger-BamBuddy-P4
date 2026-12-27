@@ -36,4 +36,20 @@ struct Metadata {
 // unset (a valid but unsliced 3MF yields has_slice_info=false).
 bool parse(const uint8_t *data, size_t len, Metadata *out);
 
+// Selection of a `*.gcode` plate member for the gcode download routes.
+// `plate == 0`: no explicit plate (lowest numbered plate_N.gcode, else the
+// first `.gcode` member); `plate > 0`: exact `plate_N.gcode` (zero-padded
+// numbers match too). `metadata_only` restricts candidates to `Metadata/...`
+// (archive route); the library route accepts every `*.gcode` member.
+enum class GcodeResult {
+  kOk,
+  kZipError,
+  kNoGcode,
+  kPlateNotFound,
+  kTooLarge,
+};
+constexpr size_t kMaxGcodeBytes = 16 * 1024 * 1024;
+GcodeResult extract_gcode(const uint8_t *data, size_t len, int plate, bool metadata_only,
+                          std::vector<uint8_t> *out);
+
 }  // namespace bamthreemf

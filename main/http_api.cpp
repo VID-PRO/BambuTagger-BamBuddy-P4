@@ -15,6 +15,7 @@
 #include "bam_archives.h"
 #include "bam_library.h"
 #include "bam_queue.h"
+#include "bam_threemf.h"
 #include "bam_auth.h"
 #include "bam_auth_internal.h"
 #include "bam_domain.h"
@@ -1971,6 +1972,25 @@ std::string url_decode_path(const std::string &s) {
   return out;
 }
 
+bool parse_plate_query(httpd_req_t *req, int64_t *plate_out, bool *has_plate) {
+  *plate_out = 0;
+  *has_plate = false;
+  std::string v;
+  if (!query_value(req, "plate", v)) return true;
+  if (v.empty() || v.size() > 18) return false;
+  size_t i = 0;
+  if (v[0] == '-') {
+    if (v.size() == 1) return false;
+    i = 1;
+  }
+  for (; i < v.size(); i++) {
+    if (v[i] < '0' || v[i] > '9') return false;
+  }
+  *plate_out = strtoll(v.c_str(), nullptr, 10);
+  *has_plate = true;
+  return true;
+}
+
 esp_err_t archives_get_handler(httpd_req_t *req) {
   const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/archives");
   int64_t id = 0;
@@ -2007,6 +2027,76 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     int status = 500;
     cJSON *resp = bam_archives_purge_settings_get_json(&status);
     return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() == 4 && parse_positive_id(segs[0], &id) && segs[1] == "dl") {
+    if (!bam_auth_verify_slicer_token(segs[2].c_str(), "archive", id, false)) {
+      return send_error_json(req, 403, "Invalid or expired download token");
+    }
+    int st = 500;
+    cJSON *row = bam_archives_get_json(id, &st);
+    if (st != 200) {
+      cJSON_Delete(row);
+      if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "Archive not found");
+    }
+    const cJSON *fn_j = cJSON_GetObjectItemCaseSensitive(row, "filename");
+    const std::string fname = cJSON_IsString(fn_j) && fn_j->valuestring != nullptr ? fn_j->valuestring : "archive.3mf";
+    cJSON_Delete(row);
+    std::string bytes, filename, content_type;
+    if (!bam_archives_read_file(id, false, &bytes, &filename, &content_type, nullptr, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "File not found");
+    }
+    std::string safe_name;
+    for (unsigned char c : fname) {
+      if (c >= 0x20 && c != 0x7F && c != '"' && c != '\\') safe_name += static_cast<char>(c);
+    }
+    httpd_resp_set_type(req, "application/vnd.ms-package.3dmanufacturing-3dmodel+xml");
+    char disp[400];
+    snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", safe_name.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "gcode") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    int64_t plate = 0;
+    bool has_plate = false;
+    if (!parse_plate_query(req, &plate, &has_plate)) return send_error_json(req, 422, "Invalid request");
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    std::string bytes, filename, content_type;
+    int st = 500;
+    if (!bam_archives_read_file(id, false, &bytes, &filename, &content_type, nullptr, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Archive storage not ready");
+      return send_error_json(req, 404, "File not found");
+    }
+    if (has_plate && plate < 1) return send_error_json(req, 400, "Plate index must be >= 1");
+    const int plate_arg = !has_plate ? 0 : (plate <= 100000000 ? static_cast<int>(plate) : -1);
+    if (plate_arg < 0) {
+      const std::string detail = "Plate " + std::to_string(plate) + " not found in this archive";
+      return send_error_json(req, 404, detail.c_str());
+    }
+    std::vector<uint8_t> gcode;
+    const bamthreemf::GcodeResult res = bamthreemf::extract_gcode(
+        reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), plate_arg, true, &gcode);
+    if (res == bamthreemf::GcodeResult::kZipError) return send_error_json(req, 400, "Invalid 3MF file");
+    if (res == bamthreemf::GcodeResult::kNoGcode) {
+      return send_error_json(req, 404,
+                             "No G-code found. This file hasn't been sliced yet - G-code is only available after "
+                             "slicing in Bambu Studio.");
+    }
+    if (res == bamthreemf::GcodeResult::kPlateNotFound) {
+      const std::string detail = "Plate " + std::to_string(plate) + " not found in this archive";
+      return send_error_json(req, 404, detail.c_str());
+    }
+    if (res == bamthreemf::GcodeResult::kTooLarge) return send_error_json(req, 413, "G-code too large");
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, gcode.empty() ? nullptr : reinterpret_cast<const char *>(gcode.data()), gcode.size());
   }
   if (segs.size() == 1 && parse_positive_id(segs[0], &id)) {
     OwnershipAccess access = {};
@@ -2140,6 +2230,22 @@ esp_err_t archives_post_handler(httpd_req_t *req) {
     return send_api_result(req, resp, status, false);
   }
   int64_t id = 0;
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "slicer-token") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    char token[128] = "";
+    if (!bam_auth_create_slicer_token("archive", id, token, sizeof(token))) {
+      return send_error_json(req, 500, "Could not create token");
+    }
+    cJSON *o = cJSON_CreateObject();
+    if (o == nullptr) return send_error_json(req, 500, "out of memory");
+    cJSON_AddStringToObject(o, "token", token);
+    return send_api_result(req, o, 200, false);
+  }
   if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "favorite")) {
     return send_error_json(req, 404, "Not Found");
   }
@@ -2503,7 +2609,39 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
   const bool single = segs.size() == 1 && parse_positive_id(segs[0], &id);
   const bool download = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "download";
   const bool thumbnail = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "thumbnail";
-  if (!single && !download && !thumbnail) return send_error_json(req, 404, "Not Found");
+  const bool gcode = segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "gcode";
+  const bool dl = segs.size() == 4 && parse_positive_id(segs[0], &id) && segs[1] == "dl";
+  if (dl) {
+    if (!bam_auth_verify_slicer_token(segs[2].c_str(), "library", id, false)) {
+      return send_error_json(req, 403, "Invalid or expired download token");
+    }
+    int st = 500;
+    cJSON *row = bam_library_file_get_json(id, &st);
+    if (st != 200) {
+      cJSON_Delete(row);
+      if (st == 503) return send_error_json(req, 503, "Library storage not ready");
+      return send_error_json(req, 404, "File not found");
+    }
+    const cJSON *fn_j = cJSON_GetObjectItemCaseSensitive(row, "filename");
+    const std::string fname = cJSON_IsString(fn_j) && fn_j->valuestring != nullptr ? fn_j->valuestring : "file.3mf";
+    cJSON_Delete(row);
+    std::string bytes, filename, content_type;
+    if (!bam_library_file_read(id, false, &bytes, &filename, &content_type, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Library storage not ready");
+      return send_error_json(req, 404, "File not found on disk");
+    }
+    std::string safe_name;
+    for (unsigned char c : fname) {
+      if (c >= 0x20 && c != 0x7F && c != '"' && c != '\\') safe_name += static_cast<char>(c);
+    }
+    httpd_resp_set_type(req, "application/octet-stream");
+    char disp[400];
+    snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", safe_name.c_str());
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, bytes.data(), bytes.size());
+  }
+  if (!single && !download && !thumbnail && !gcode) return send_error_json(req, 404, "Not Found");
   OwnershipAccess access = {};
   esp_err_t send_err = ESP_OK;
   if (thumbnail) {
@@ -2515,6 +2653,55 @@ esp_err_t library_files_get_handler(httpd_req_t *req) {
     cJSON *resp = library_get_visible(req, id, access, &send_err);
     if (resp == nullptr) return send_err;
     return send_api_result(req, resp, 200, false);
+  }
+  if (gcode) {
+    int64_t plate = 0;
+    bool has_plate = false;
+    if (!parse_plate_query(req, &plate, &has_plate)) return send_error_json(req, 422, "Invalid request");
+    cJSON *grow = library_get_visible(req, id, access, &send_err);
+    if (grow == nullptr) return send_err;
+    const cJSON *ft_j = cJSON_GetObjectItemCaseSensitive(grow, "file_type");
+    const cJSON *fn_j = cJSON_GetObjectItemCaseSensitive(grow, "filename");
+    const std::string ftype = cJSON_IsString(ft_j) && ft_j->valuestring != nullptr ? ft_j->valuestring : "";
+    const std::string fname = cJSON_IsString(fn_j) && fn_j->valuestring != nullptr ? fn_j->valuestring : "";
+    cJSON_Delete(grow);
+    std::string bytes, filename, content_type;
+    int st = 500;
+    if (!bam_library_file_read(id, false, &bytes, &filename, &content_type, &st)) {
+      if (st == 503) return send_error_json(req, 503, "Library storage not ready");
+      return send_error_json(req, 404, "File not found on disk");
+    }
+    if (has_plate && plate < 1) return send_error_json(req, 400, "Plate index must be >= 1");
+    const std::string lower_name = archive_lower(fname);
+    const bool is_gcode_3mf = ftype == "3mf" || ftype == "gcode.3mf" ||
+                              (lower_name.size() >= 9 &&
+                               lower_name.compare(lower_name.size() - 9, 9, ".gcode.3mf") == 0);
+    if (is_gcode_3mf) {
+      const int plate_arg = !has_plate ? 0 : (plate <= 100000000 ? static_cast<int>(plate) : -1);
+      if (plate_arg < 0) {
+        const std::string detail = "Plate " + std::to_string(plate) + " not found in this file";
+        return send_error_json(req, 404, detail.c_str());
+      }
+      std::vector<uint8_t> gcode;
+      const bamthreemf::GcodeResult r = bamthreemf::extract_gcode(
+          reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), plate_arg, false, &gcode);
+      if (r == bamthreemf::GcodeResult::kZipError) return send_error_json(req, 400, "Invalid 3MF file");
+      if (r == bamthreemf::GcodeResult::kNoGcode) return send_error_json(req, 404, "No gcode found in 3MF file");
+      if (r == bamthreemf::GcodeResult::kPlateNotFound) {
+        const std::string detail = "Plate " + std::to_string(plate) + " not found in this file";
+        return send_error_json(req, 404, detail.c_str());
+      }
+      if (r == bamthreemf::GcodeResult::kTooLarge) return send_error_json(req, 413, "G-code too large");
+      httpd_resp_set_type(req, "text/plain; charset=utf-8");
+      httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+      return httpd_resp_send(req, gcode.empty() ? nullptr : reinterpret_cast<const char *>(gcode.data()), gcode.size());
+    }
+    if (ftype == "gcode") {
+      httpd_resp_set_type(req, "text/plain; charset=utf-8");
+      httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+      return httpd_resp_send(req, bytes.data(), bytes.size());
+    }
+    return send_error_json(req, 400, "Unsupported file type");
   }
   cJSON *row = library_get_visible(req, id, access, &send_err);
   if (row == nullptr) return send_err;
@@ -3032,6 +3219,28 @@ esp_err_t archives_purge_settings_put_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+esp_err_t library_files_slicer_token_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/library/files");
+  int64_t id = 0;
+  if (!(segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "slicer-token")) {
+    return send_error_json(req, 404, "Not Found");
+  }
+  OwnershipAccess access = {};
+  esp_err_t send_err = ESP_OK;
+  if (!ownership_gate(req, "library:read_all", "library:read_own", &access, &send_err)) return send_err;
+  cJSON *row = library_get_visible(req, id, access, &send_err);
+  if (row == nullptr) return send_err;
+  cJSON_Delete(row);
+  char token[128] = "";
+  if (!bam_auth_create_slicer_token("library", id, token, sizeof(token))) {
+    return send_error_json(req, 500, "Could not create token");
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return send_error_json(req, 500, "out of memory");
+  cJSON_AddStringToObject(o, "token", token);
+  return send_api_result(req, o, 200, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -3247,6 +3456,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/library/files/*", HTTP_GET, library_files_get_handler);
   register_uri(s_httpd, "/api/v1/library/files/*", HTTP_PUT, library_files_put_handler);
   register_uri(s_httpd, "/api/v1/library/files/*", HTTP_DELETE, library_files_delete_handler);
+  register_uri(s_httpd, "/api/v1/library/files/*", HTTP_POST, library_files_slicer_token_handler);
 
   // Phase 2c: print queue (list/get/create/patch/delete/cancel/reorder; dispatch deferred).
   register_uri(s_httpd, "/api/v1/queue", HTTP_GET, queue_list_handler);

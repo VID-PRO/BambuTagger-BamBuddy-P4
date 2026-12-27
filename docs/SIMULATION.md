@@ -82,6 +82,13 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   soft vs `purge_stats=true` hard delete), `GET/PUT /api/v1/archives/purge/settings`
   (`archive_auto_purge_*` keys, admin-only `archives:purge`); host disk usage reported by
   library stats.
+- **G-code + slicer tokens** (Phase 2c, details [ARCHIVES.md](ARCHIVES.md) +
+  [LIBRARY.md](LIBRARY.md)): `GET /api/v1/archives/{id}/gcode` (`Metadata/*.gcode` only) and
+  `GET /api/v1/library/files/{id}/gcode` (any `*.gcode`), `?plate=N` / lowest numbered
+  `plate_<n>.gcode` default, `text/plain` responses + 16 MiB cap; `POST .../slicer-token`
+  mints a 5-minute `slicer_download` row bound to `archive:<id>` / `library:<id>`; `GET
+  .../dl/{token}/{filename}` serves the stored bytes without auth headers (multi-use within
+  TTL, wrong resource/expired -> 403).
 - **Print queue** (Phase 2c, details [QUEUE.md](QUEUE.md)): `GET/POST /api/v1/queue` (filters
   `printer_id` incl. `-1`, `target_model`, `status`), `GET/PATCH/DELETE /api/v1/queue/{id}`,
   `POST /{id}/cancel`, `POST /queue/reorder`; create from archives with `quantity`,
@@ -275,6 +282,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   queue 409 guard + cascade, purge preview/execute (last activity, favourites, soft-deleted
   inclusion in stats mode, printing skip, idempotency), purge settings persistence/defaults/
   validation, API-key scopes and SD-missing paths
+- `tests/test_simulator_gcode_slicer.py` - multi-plate gcode selection (`plate_N`, zero-padded,
+  unnumbered fallback, Metadata-only vs any-member, corrupt/oversize/missing-file errors),
+  slicer token TTL/row shape/resource binding/reuse/expiry/prune/single-use helper, archive
+  and library downloads, ownership/API-key permissions and SD-missing paths
 - `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
@@ -288,7 +299,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*`, `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`), `/api/v1/library/folders*`, `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
+| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*`, `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `slicer-token`, `dl`), `/api/v1/library/folders*`, `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
 | Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v15) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |

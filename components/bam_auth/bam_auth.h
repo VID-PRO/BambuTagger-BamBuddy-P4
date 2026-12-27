@@ -94,6 +94,16 @@ bool bam_auth_auth_enabled(void);
 int bam_auth_media_token_access(const char *token, const char *all_perm, const char *own_perm,
                                 int64_t *user_id_out, bool *read_all_out);
 
+// ---- Slicer download tokens (5 minutes, resource-bound "<type>:<id>") ------
+// Mirrors upstream core/auth.py create_slicer_download_token /
+// verify_slicer_download_token (auth_ephemeral_tokens.token_type=
+// 'slicer_download', nonce=resource key). The download routes redeem them with
+// single_use=false so a slicer may retry/resume within the TTL.
+bool bam_auth_create_slicer_token(const char *resource_type, int64_t resource_id, char *token_out,
+                                  size_t token_len);
+bool bam_auth_verify_slicer_token(const char *token, const char *resource_type, int64_t resource_id,
+                                  bool single_use);
+
 // ---- Phase-1c permission gate (mirrors upstream RequireAdminIfAuthEnabled /
 // RequirePermissionIfAuthEnabled / RequireAnyPermissionIfAuthEnabled) -------
 typedef struct {

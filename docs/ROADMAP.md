@@ -147,6 +147,18 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       paths; admin-only `archives:purge` settings persisted under `archive_auto_purge_*` (no
       sweeper loop on the P4); simulator + `tests/test_simulator_archives_tags_purge.py`;
       archive stats/plates/merge/search deferred.
+- [x] **Phase 2c: G-code extraction + slicer download tokens**
+      (`/api/v1/archives/{id}/gcode`, `/api/v1/library/files/{id}/gcode`,
+      `POST .../slicer-token`, `GET .../dl/{token}/{filename}`, `docs/ARCHIVES.md` +
+      `docs/LIBRARY.md`): lowest-numbered `plate_<n>.gcode` default / exact `?plate=N`
+      (zero-padded numbers match, archive route only `Metadata/*.gcode`, library any
+      `*.gcode`), 16 MiB cap (`413 G-code too large`), corrupt zip `400 Invalid 3MF file`,
+      exact missing/unsupported messages; 5-minute resource-bound `slicer_download` tokens in
+      `auth_ephemeral_tokens` (nonce `archive:<id>` / `library:<id>`, pruned on mint,
+      multi-use within TTL, token-only download with 403 on wrong resource/expiry);
+      ownership read gates (`archives:read_all|own`, `library:read_all|own`), API keys
+      `can_read_status`; simulator + `tests/test_simulator_gcode_slicer.py`; slicer upload/slice
+      flows remain deferred.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

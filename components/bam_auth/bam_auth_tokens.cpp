@@ -12,6 +12,7 @@
 
 #include "bam_auth.h"
 
+#include <cstring>
 #include <string>
 
 #include "bam_auth_internal.h"
@@ -260,5 +261,69 @@ int bam_auth_media_token_access(const char *token, const char *all_perm, const c
   }
   return 403;
 }
+
+
+bool bam_auth_create_slicer_token(const char *resource_type, int64_t resource_id, char *token_out,
+                                  size_t token_len) {
+  if (token_out != nullptr && token_len > 0) token_out[0] = '\0';
+  if (!s_initialized || resource_type == nullptr || resource_type[0] == '\0' || token_out == nullptr ||
+      token_len == 0) {
+    return false;
+  }
+  const std::string resource_key = std::string(resource_type) + ":" + std::to_string(resource_id);
+  std::string token;
+  {
+    DbLock lock;
+    const int64_t now = now_utc();
+    // mint_ephemeral_token_locked also prunes expired slicer tokens.
+    if (!mint_ephemeral_token_locked("slicer_download", "", 0, resource_key, now, now + 5 * 60, token)) {
+      return false;
+    }
+  }
+  if (token.size() + 1 > token_len) return false;
+  memcpy(token_out, token.c_str(), token.size() + 1);
+  return true;
+}
+
+bool bam_auth_verify_slicer_token(const char *token, const char *resource_type, int64_t resource_id,
+                                  bool single_use) {
+  if (!s_initialized || token == nullptr || token[0] == '\0' || resource_type == nullptr ||
+      resource_type[0] == '\0') {
+    return false;
+  }
+  const std::string resource_key = std::string(resource_type) + ":" + std::to_string(resource_id);
+  const std::string now_s = format_sqlite_datetime_utc(now_utc());
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return false;
+  if (single_use) {
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "DELETE FROM auth_ephemeral_tokens WHERE token = ?1 AND token_type = 'slicer_download' "
+        "AND nonce = ?2 AND expires_at > ?3;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, token, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, resource_key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, now_s.c_str(), -1, SQLITE_TRANSIENT);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok && sqlite3_changes(db) > 0;
+  }
+  sqlite3_stmt *st = nullptr;
+  const char *sql =
+      "SELECT expires_at FROM auth_ephemeral_tokens WHERE token = ?1 AND token_type = 'slicer_download' "
+      "AND nonce = ?2 LIMIT 1;";
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_text(st, 1, token, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 2, resource_key.c_str(), -1, SQLITE_TRANSIENT);
+  bool valid = false;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    int64_t expires_epoch = 0;
+    if (parse_sqlite_datetime_utc(col_text(st, 0).c_str(), &expires_epoch)) valid = now_utc() < expires_epoch;
+  }
+  sqlite3_finalize(st);
+  return valid;
+}
+
 
 }  // extern "C"

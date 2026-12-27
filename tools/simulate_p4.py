@@ -5909,6 +5909,94 @@ def archives_update(archive_id: int, payload: object) -> tuple[int, object]:
     return archives_get(archive_id)
 
 
+def create_slicer_download_token(resource_type: str, resource_id: int) -> str:
+    """Short-lived (5 min) resource-bound download token (upstream
+    create_slicer_download_token; auth_ephemeral_tokens nonce=<type>:<id>)."""
+    now = _now()
+    token = secrets.token_urlsafe(24)
+    con = db_connect()
+    try:
+        con.execute("DELETE FROM auth_ephemeral_tokens WHERE token_type = 'slicer_download' AND expires_at < ?",
+                    (_utc_from_epoch(now),))
+        con.execute(
+            "INSERT INTO auth_ephemeral_tokens (token, token_type, username, nonce, expires_at, created_at) "
+            "VALUES (?, 'slicer_download', NULL, ?, ?, ?)",
+            (token, f"{resource_type}:{resource_id}", _utc_from_epoch(now + 300), _utc_from_epoch(now)))
+        con.commit()
+    finally:
+        con.close()
+    return token
+
+
+def verify_slicer_download_token(token: str, resource_type: str, resource_id: int,
+                                 single_use: bool = True) -> bool:
+    expected = f"{resource_type}:{resource_id}"
+    now_s = _utc_from_epoch(_now())
+    con = db_connect()
+    try:
+        if single_use:
+            cur = con.execute(
+                "DELETE FROM auth_ephemeral_tokens WHERE token = ? AND token_type = 'slicer_download' "
+                "AND nonce = ? AND expires_at > ?", (token, expected, now_s))
+            con.commit()
+            return cur.rowcount > 0
+        row = con.execute(
+            "SELECT 1 FROM auth_ephemeral_tokens WHERE token = ? AND token_type = 'slicer_download' "
+            "AND nonce = ? AND expires_at > ? LIMIT 1", (token, expected, now_s)).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
+def _gcode_plate_number(name: str) -> int | None:
+    """Plate index encoded in a `...plate_<n>.gcode` member (upstream
+    _plate_number_of: zero-padded plate_01.gcode resolves to 1)."""
+    marker = "plate_"
+    idx = name.rfind(marker)
+    if idx < 0 or not name.endswith(".gcode"):
+        return None
+    digits = name[idx + len(marker):-len(".gcode")]
+    if not digits or len(digits) > 9 or not digits.isdigit():
+        return None
+    return int(digits)
+
+
+def _gcode_from_3mf(content: bytes, plate: int | None, metadata_only: bool) -> tuple[str, bytes]:
+    """Returns (kind, bytes): kind ok / zip_error / no_gcode / plate_missing /
+    too_large. Default plate = lowest numbered plate_N.gcode, else first member."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content))
+        infos = zf.infolist()
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return "zip_error", b""
+    candidates = [i for i in infos
+                  if i.filename.endswith(".gcode") and (not metadata_only or i.filename.startswith("Metadata/"))]
+    if not candidates:
+        return "no_gcode", b""
+    selected = None
+    if plate is not None:
+        for info in candidates:
+            if _gcode_plate_number(info.filename) == plate:
+                selected = info
+                break
+        if selected is None:
+            return "plate_missing", b""
+    else:
+        numbered = [(num, info) for info in candidates
+                    if (num := _gcode_plate_number(info.filename)) is not None]
+        if numbered:
+            numbered.sort(key=lambda pair: (pair[0], pair[1].filename))
+            selected = numbered[0][1]
+        else:
+            selected = candidates[0]
+    if selected.file_size > 16 * 1024 * 1024:
+        return "too_large", b""
+    try:
+        return "ok", zf.read(selected)
+    except Exception:
+        return "zip_error", b""
+
+
 def archives_favorite(archive_id: int) -> tuple[int, object]:
     if not STATE.get("sd_mounted"):
         return 503, {"detail": STORAGE_NOT_READY}
@@ -10470,6 +10558,73 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 self._result(*archive_purge_settings_get())
                 return True
+            if len(segs) == 4 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "dl":
+                archive_id = int(segs[0])
+                if not verify_slicer_download_token(unquote(segs[2]), "archive", archive_id, single_use=False):
+                    self._error(403, "Invalid or expired download token")
+                    return True
+                status, body = archives_get(archive_id)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, body)
+                    else:
+                        self._error(404, "Archive not found")
+                    return True
+                status, res = archives_read_file(archive_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found")
+                    return True
+                safe_name = "".join(ch for ch in (body.get("filename") or "archive.3mf")
+                                    if ord(ch) >= 0x20 and ord(ch) != 0x7F and ch not in '"\\')
+                send_binary(res["bytes"], "application/vnd.ms-package.3dmanufacturing-3dmodel+xml", {
+                    "Content-Disposition": f'attachment; filename="{safe_name}"',
+                    "Cache-Control": "no-store",
+                })
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "gcode":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                plate = None
+                if "plate" in params:
+                    raw_plate = params["plate"]
+                    if not re.match(r"^-?\d{1,18}$", raw_plate or ""):
+                        self._error(422, "Invalid request")
+                        return True
+                    plate = int(raw_plate)
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                status, res = archives_read_file(archive_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found")
+                    return True
+                if plate is not None and plate < 1:
+                    self._error(400, "Plate index must be >= 1")
+                    return True
+                kind, data = _gcode_from_3mf(res["bytes"], plate, True)
+                if kind == "zip_error":
+                    self._error(400, "Invalid 3MF file")
+                    return True
+                if kind == "no_gcode":
+                    self._error(404, "No G-code found. This file hasn't been sliced yet - G-code is only "
+                                     "available after slicing in Bambu Studio.")
+                    return True
+                if kind == "plate_missing":
+                    self._error(404, f"Plate {plate} not found in this archive")
+                    return True
+                if kind == "too_large":
+                    self._error(413, "G-code too large")
+                    return True
+                send_binary(data, "text/plain; charset=utf-8", {"Cache-Control": "no-store"})
+                return True
             if not segs:
                 access = ownership("archives:read_all", "archives:read_own")
                 if access is None:
@@ -10641,6 +10796,16 @@ class Handler(BaseHTTPRequestHandler):
                 if payload is None:
                     return True
                 self._result(*archive_purge_execute(payload))
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "slicer-token":
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                self._result(200, {"token": create_slicer_download_token("archive", archive_id)})
                 return True
             if segs == ["upload"]:
                 res = self._authorize(("archives:create",))
@@ -11449,10 +11614,38 @@ class Handler(BaseHTTPRequestHandler):
             kind = None
             if len(segs) == 1 and segs[0].isdigit() and int(segs[0]) > 0:
                 file_id, kind = int(segs[0]), "get"
-            elif len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] in ("download", "thumbnail"):
+            elif len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] in ("download", "thumbnail",
+                                                                                         "gcode"):
                 file_id, kind = int(segs[0]), segs[1]
+            elif len(segs) == 4 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "dl":
+                file_id, kind = int(segs[0]), "dl"
             if file_id is None:
                 self._error(404, "Not Found")
+                return True
+            if kind == "dl":
+                if not verify_slicer_download_token(unquote(segs[2]), "library", file_id, single_use=False):
+                    self._error(403, "Invalid or expired download token")
+                    return True
+                status, body = library_file_get(file_id)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, body)
+                    else:
+                        self._error(404, "File not found")
+                    return True
+                status, res = library_file_read(file_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found on disk")
+                    return True
+                safe = "".join(ch for ch in (body.get("filename") or "file.3mf")
+                               if ord(ch) >= 0x20 and ord(ch) != 0x7F and ch not in '"\\')
+                send_binary(res["bytes"], "application/octet-stream", {
+                    "Content-Disposition": f'attachment; filename="{safe}"',
+                    "Cache-Control": "no-store",
+                })
                 return True
             if kind == "thumbnail":
                 con = db_connect()
@@ -11494,11 +11687,52 @@ class Handler(BaseHTTPRequestHandler):
                 if access is None:
                     return True
                 caller, read_all = access
+            plate = None
+            if kind == "gcode" and "plate" in params:
+                raw_plate = params["plate"]
+                if not re.match(r"^-?\d{1,18}$", raw_plate or ""):
+                    self._error(422, "Invalid request")
+                    return True
+                plate = int(raw_plate)
             body = visible(file_id, caller, read_all)
             if body is None:
                 return True
             if kind == "get":
                 self._result(200, body)
+                return True
+            if kind == "gcode":
+                status, res = library_file_read(file_id, False)
+                if status != 200:
+                    if status == 503:
+                        self._result(status, res)
+                    else:
+                        self._error(404, "File not found on disk")
+                    return True
+                if plate is not None and plate < 1:
+                    self._error(400, "Plate index must be >= 1")
+                    return True
+                ftype = body.get("file_type") or "3mf"
+                fname = (body.get("filename") or "").lower()
+                if ftype in ("3mf", "gcode.3mf") or fname.endswith(".gcode.3mf"):
+                    kindx, data = _gcode_from_3mf(res["bytes"], plate, False)
+                    if kindx == "zip_error":
+                        self._error(400, "Invalid 3MF file")
+                        return True
+                    if kindx == "no_gcode":
+                        self._error(404, "No gcode found in 3MF file")
+                        return True
+                    if kindx == "plate_missing":
+                        self._error(404, f"Plate {plate} not found in this file")
+                        return True
+                    if kindx == "too_large":
+                        self._error(413, "G-code too large")
+                        return True
+                    send_binary(data, "text/plain; charset=utf-8", {"Cache-Control": "no-store"})
+                    return True
+                if ftype == "gcode":
+                    send_binary(res["bytes"], "text/plain; charset=utf-8", {"Cache-Control": "no-store"})
+                    return True
+                self._error(400, "Unsupported file type")
                 return True
             if kind == "thumbnail":
                 if body.get("thumbnail_path") is None:
@@ -11525,6 +11759,16 @@ class Handler(BaseHTTPRequestHandler):
                 "Content-Disposition": f'attachment; filename="{safe}"', "Cache-Control": "no-store"})
             return True
         if method == "POST":
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "slicer-token":
+                file_id = int(segs[0])
+                access = ownership("library:read_all", "library:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                if visible(file_id, caller, read_all) is None:
+                    return True
+                self._result(200, {"token": create_slicer_download_token("library", file_id)})
+                return True
             if segs:
                 self._error(404, "Not Found")
                 return True

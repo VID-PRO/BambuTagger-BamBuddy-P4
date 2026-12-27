@@ -321,4 +321,75 @@ bool parse(const uint8_t *data, size_t len, Metadata *out) {
   return true;
 }
 
+namespace {
+
+// Plate index encoded in a `...plate_<n>.gcode` member, or -1 (upstream
+// `_plate_number_of`: zero-padded `plate_01.gcode` resolves to 1).
+int gcode_plate_number_of(const std::string &name) {
+  const std::string marker = "plate_";
+  const std::string suffix = ".gcode";
+  if (name.size() < marker.size() + suffix.size()) return -1;
+  if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) return -1;
+  const size_t idx = name.rfind(marker);
+  if (idx == std::string::npos) return -1;
+  const size_t start = idx + marker.size();
+  const size_t end = name.size() - suffix.size();
+  if (start >= end || end - start > 9) return -1;
+  long v = 0;
+  for (size_t i = start; i < end; i++) {
+    const char c = name[i];
+    if (c < '0' || c > '9') return -1;
+    v = v * 10 + (c - '0');
+  }
+  return static_cast<int>(v);
+}
+
+}  // namespace
+
+GcodeResult extract_gcode(const uint8_t *data, size_t len, int plate, bool metadata_only,
+                          std::vector<uint8_t> *out) {
+  if (out != nullptr) out->clear();
+  if (data == nullptr || out == nullptr) return GcodeResult::kZipError;
+  ZipIndex index;
+  if (!parse_zip(data, len, index)) return GcodeResult::kZipError;
+  struct Candidate {
+    const std::string *name = nullptr;
+    int plate = -1;
+    const ZipEntry *entry = nullptr;
+  };
+  std::vector<Candidate> candidates;
+  for (const auto &e : index.entries) {
+    const std::string &name = e.first;
+    if (name.size() < 6 || name.compare(name.size() - 6, 6, ".gcode") != 0) continue;
+    if (metadata_only && name.rfind("Metadata/", 0) != 0) continue;
+    candidates.push_back({&name, gcode_plate_number_of(name), &e.second});
+  }
+  if (candidates.empty()) return GcodeResult::kNoGcode;
+  const Candidate *selected = nullptr;
+  if (plate > 0) {
+    for (const auto &c : candidates) {
+      if (c.plate == plate) {
+        selected = &c;
+        break;
+      }
+    }
+    if (selected == nullptr) return GcodeResult::kPlateNotFound;
+  } else {
+    const Candidate *best = nullptr;
+    for (const auto &c : candidates) {
+      if (c.plate < 0) continue;
+      if (best == nullptr || c.plate < best->plate || (c.plate == best->plate && *c.name < *best->name)) {
+        best = &c;
+      }
+    }
+    selected = best != nullptr ? best : &candidates.front();
+  }
+  if (selected->entry->uncomp_size > kMaxGcodeBytes) return GcodeResult::kTooLarge;
+  if (selected->entry->uncomp_size == 0) return GcodeResult::kOk;
+  std::vector<uint8_t> bytes;
+  if (!extract_entry(index, *selected->entry, kMaxGcodeBytes, bytes)) return GcodeResult::kZipError;
+  out->swap(bytes);
+  return GcodeResult::kOk;
+}
+
 }  // namespace bamthreemf

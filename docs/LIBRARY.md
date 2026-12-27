@@ -3,6 +3,7 @@
 Subset of upstream `models/library.py` + `schemas/library.py` + `api/routes/library.py` +
 `api/routes/library_variants.py`: managed 3MF uploads with metadata/thumbnail extraction and
 sliced-output classification (`gcode.3mf`), list/get/update/soft-delete, download, thumbnail,
+G-code extraction, slicer download tokens,
 managed folders (tree, CRUD, ownership/shared access), tags, variant groups, stats, bulk
 move/delete, trash bin + admin purge and queue sources (`library_file_id`). Schema **v15** adds `library_files` (v12),
 `library_folders` (v13), `library_tags` + `library_file_tags` (v14) and `file_variant_groups` +
@@ -23,6 +24,10 @@ the `library_files.variant_*` columns (v15) (30 tables total). Firmware:
 | `DELETE` | `/api/v1/library/files/{id}` | `library:delete_all` / `library:delete_own` | Soft delete to trash (`deleted_at`; bytes/thumbnail stay on disk until a future trash sweep). Own-only mismatch -> `403 You can only delete your own files`. Returns `{"status": "success", "message": "File moved to trash", "trashed": true}` |
 | `GET` | `/api/v1/library/files/{id}/download` | `library:read_all` / `library:read_own` | Raw bytes, `Content-Type: application/octet-stream`, `Content-Disposition: attachment; filename="<name>"`. DB row missing/invisible -> `404 File not found`; bytes missing on disk -> `404 File not found on disk` |
 | `GET` | `/api/v1/library/files/{id}/thumbnail` | media token (`?token=`) or header ownership | Auth disabled: anonymous allowed. Auth enabled with `?token=`: media token resolved to an active local user holding `library:read_all` (all) or `library:read_own` (owner check); invalid/expired/API-key-minted/deactivated -> `401 Valid media token required. Obtain one from POST /api/v1/auth/media-token`; neither permission -> `403 Missing permission: library:read_own or library:read_all`. No token: regular header ownership gate. `image/png`, `Cache-Control: no-cache, must-revalidate`; no thumbnail path -> `404 Thumbnail not found`; invisible row -> `404 File not found` |
+| `GET` | `/api/v1/library/files/{id}/gcode` | `library:read_all` / `library:read_own` | Query `plate` optional signed int (invalid -> `422 Invalid request`). Visible active file (`404 File not found`) and stored bytes (`404 File not found on disk`) are checked first; `plate < 1` -> `400 Plate index must be >= 1`. `file_type` `3mf`/`gcode.3mf` (or filename ending `.gcode.3mf`) reads `*.gcode` members from any ZIP path (not only `Metadata/`): default = lowest numbered `plate_<n>.gcode` else first `.gcode` member, `?plate=N` exact (`404 Plate N not found in this file`); no members -> `404 No gcode found in 3MF file`; unreadable ZIP -> `400 Invalid 3MF file`; entry > 16 MiB -> `413 G-code too large`; success raw G-code `text/plain; charset=utf-8`. Legacy `file_type == "gcode"` serves stored bytes as text/plain; any other type -> `400 Unsupported file type` |
+| `POST` | `/api/v1/library/files/{id}/slicer-token` | `library:read_all` / `library:read_own` | Visible active file (`404 File not found`); returns `{"token"}` stored in `auth_ephemeral_tokens` (`token_type='slicer_download'`, `nonce='library:<id>'`, TTL 300 s; expired slicer tokens pruned on mint) |
+| `GET` | `/api/v1/library/files/{id}/dl/{token}/{filename}` | slicer token only (no auth headers) | Token verified unexpired + bound to `library:<id>` (multi-use within TTL), else `403 Invalid or expired download token` (before file lookup). Missing/trashed file -> `404 File not found`; stored bytes missing -> `404 File not found on disk`. Serves stored upload bytes `Content-Type: application/octet-stream`, `Content-Disposition: attachment; filename="<file.filename>"`, `Cache-Control: no-store`; `{filename}` is cosmetic |
+
 
 API-key scopes: `library:read*` -> `can_read_status`; `library:upload`, `library:update_*`,
 `library:delete_*` -> `can_manage_library` (both `_all` and `_own` names map to the same flag,
@@ -265,7 +270,6 @@ auto-purge loop (settings persist, no periodic task on the P4), variant-group co
 the queue/File Manager print action (the group catalog exists; cross-model queue variants and
 auto-matching on dispatch are deferred), photos, non-3MF file types (`.gcode`, STL, images,
 PDF), `POST /files/extract-zip|combine|add-to-queue`,
-`GET /files/{id}/plates|plate-thumbnail|filament-requirements|gcode`, slicer download tokens
-(`/files/{id}/slicer-token`, `/dl/{token}/{filename}`), browser preview thumbnails, library
-file stdout printing. `project_id`, `project_name`, `source_*`, `photos`,
+`GET /files/{id}/plates|plate-thumbnail|filament-requirements`, browser preview thumbnails,
+library file stdout printing. `project_id`, `project_name`, `source_*`, `photos`,
 `last_printed_at` stay `null`/`[]`/0 until those slices.
