@@ -57,5 +57,8 @@ bool bam_archives_read_file(int64_t archive_id, bool thumbnail, std::string *byt
 // GET /archives/{id}/delete-impact: {
 // related_queue_items, currently_printing } for related print_queue rows.
 cJSON *bam_archives_delete_impact_json(int64_t archive_id, int *status);
+// GET /archives/{id}/duplicates and /similar; owner_user_id 0 = all visible rows.
+cJSON *bam_archives_duplicates_json(int64_t archive_id, int64_t owner_user_id, int *status);
+cJSON *bam_archives_similar_json(int64_t archive_id, int64_t owner_user_id, int64_t limit, int *status);
 }
 #endif

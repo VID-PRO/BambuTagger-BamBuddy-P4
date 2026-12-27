@@ -406,6 +406,12 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   currently-printing count over `print_queue.archive_id`, stored 3MF download under cosmetic
   URL filename with archive filename disposition and 3MF content type, visibility/read scope
   gates and error paths; simulator + `tests/test_simulator_archive_impact_file.py`
+- [x] Archive duplicates + similar (`GET /api/v1/archives/{id}/duplicates`,
+  `/archives/{id}/similar`; schema stays v15 / 30 tables): exact hash matches then
+  name+hash/name-only similar duplicates with newest-first order and 10-row caps, similar
+  list ranked by same print name (100) / same content hash (95) / same filament type (50)
+  deduplicated and limited (`limit` validation), own-only creator filtering for read_own,
+  soft-deleted exclusion; simulator + `tests/test_simulator_archive_similar.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

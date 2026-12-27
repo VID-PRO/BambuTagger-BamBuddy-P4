@@ -322,6 +322,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   unknown ids, non-pending/ownership skips, printer rebind/mismatch/same-printer/null-printer
   resolution clearing, message composition, review-gate and clears_plate pre-check permissions,
   own-only/update-all/API-key gates and SD-missing paths
+- `tests/test_simulator_archive_similar.py` - archive duplicates (exact hash ordering, name+hash
+  similar, soft-deleted exclusion, empty reference) and similar (name/hash/filament score order,
+  dedupe, limits including 0/negative/invalid, metadata shapes), visibility scoping for
+  read_own/read_all, API-key scopes and SD-missing paths
 - `tests/test_simulator_archive_impact_file.py` - archive delete-impact queue counts/printing
   count, soft-deleted/unknown/malformed archives, named file downloads (cosmetic URL names,
   stored filename disposition/content type/bytes, missing disk/segment/archive), ownership and

@@ -243,6 +243,11 @@ loads from SD and talks to the ported API; core jobs survive network loss.
       `docs/ARCHIVES.md`): related queue item / currently-printing counts, cosmetic URL filename
       serving stored 3MF bytes with archive filename disposition, ownership/read-scope gates
       and error paths; simulator + `tests/test_simulator_archive_impact_file.py`.
+- [x] **Phase 2c: archive duplicates + similar** (`GET /api/v1/archives/{id}/duplicates`,
+      `/archives/{id}/similar`, `docs/ARCHIVES.md`): exact content-hash duplicates plus
+      name+hash similar duplicates, similar comparison by print name/hash/filament type with
+      scores, ordering, limits/dedupe, visibility scoping; simulator +
+      `tests/test_simulator_archive_similar.py`.
 - [x] **Phase 2c: print queue core** (`components/bam_queue/`, `/api/v1/queue/*`, contract in
       `docs/QUEUE.md`): list with `printer_id` (`-1` unassigned + matching model jobs),
       `target_model`, comma-separated `status`; create from archives with `quantity`,

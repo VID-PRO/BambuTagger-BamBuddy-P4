@@ -2362,6 +2362,33 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "image/png");
     return httpd_resp_send(req, thumb.empty() ? nullptr : reinterpret_cast<const char *>(thumb.data()), thumb.size());
   }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "duplicates") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    int status = 500;
+    cJSON *resp = bam_archives_duplicates_json(id, access.read_all ? 0 : access.user_id, &status);
+    return send_api_result(req, resp, status, false);
+  }
+  if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "similar") {
+    OwnershipAccess access = {};
+    esp_err_t send_err = ESP_OK;
+    if (!ownership_gate(req, "archives:read_all", "archives:read_own", &access, &send_err)) return send_err;
+    int64_t limit = 10;
+    std::string lv;
+    if (query_value(req, "limit", lv) && !parse_signed_int_str(lv, &limit)) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    cJSON *row = archive_get_visible(req, id, access, nullptr, &send_err);
+    if (row == nullptr) return send_err;
+    cJSON_Delete(row);
+    int status = 500;
+    cJSON *resp = bam_archives_similar_json(id, access.read_all ? 0 : access.user_id, limit, &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && parse_positive_id(segs[0], &id) && segs[1] == "delete-impact") {
     OwnershipAccess access = {};
     esp_err_t send_err = ESP_OK;

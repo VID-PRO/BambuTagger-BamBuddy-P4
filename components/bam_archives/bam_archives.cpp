@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1220,4 +1221,171 @@ cJSON *bam_archives_delete_impact_json(int64_t archive_id, int *status) {
   cJSON_AddNumberToObject(o, "currently_printing", static_cast<double>(printing));
   if (status != nullptr) *status = 200;
   return o;
+}
+
+namespace {
+std::string dup_iso(const std::string &s) {
+  std::string out = s;
+  const size_t sp = out.find(' ');
+  if (sp != std::string::npos) out[sp] = 'T';
+  return out;
+}
+std::string dup_col(sqlite3_stmt *st, int i, bool *has = nullptr) {
+  const bool present = sqlite3_column_type(st, i) != SQLITE_NULL;
+  if (has != nullptr) *has = present;
+  if (!present) return "";
+  const unsigned char *t = sqlite3_column_text(st, i);
+  return t != nullptr ? reinterpret_cast<const char *>(t) : "";
+}
+void dup_add_id(cJSON *arr, int64_t id, const std::string &print_name, bool has_name, const std::string &filename,
+                const std::string &created_at, const char *match_type) {
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) return;
+  cJSON_AddNumberToObject(o, "id", static_cast<double>(id));
+  if (has_name) cJSON_AddStringToObject(o, "print_name", print_name.c_str());
+  else cJSON_AddNullToObject(o, "print_name");
+  cJSON_AddStringToObject(o, "created_at", dup_iso(created_at).c_str());
+  cJSON_AddStringToObject(o, "match_type", match_type);
+  (void)filename;
+  cJSON_AddItemToArray(arr, o);
+}
+}  // namespace
+
+cJSON *bam_archives_duplicates_json(int64_t archive_id, int64_t owner_user_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, "Archive storage not ready", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  std::string ref_hash, ref_name;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT content_hash, print_name FROM print_archives WHERE id = ?1;", -1, &st,
+                           nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to read archive", status);
+    }
+    sqlite3_bind_int64(st, 1, archive_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+      sqlite3_finalize(st);
+      return status_error(404, "Archive not found", status);
+    }
+    ref_hash = dup_col(st, 0);
+    ref_name = dup_col(st, 1);
+    sqlite3_finalize(st);
+  }
+  cJSON *arr = cJSON_CreateArray();
+  std::set<int64_t> seen;
+  const std::string owner_sql = owner_user_id > 0 ? " AND created_by_id = ?" : "";
+  auto run_group = [&](const std::string &where, const std::vector<std::pair<int, std::string>> &binds,
+                       const char *match_type) {
+    const std::string sql = "SELECT id, print_name, created_at FROM print_archives WHERE " + where +
+                            " AND id != ? AND deleted_at IS NULL" + owner_sql +
+                            " ORDER BY created_at DESC LIMIT 10;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return;
+    int idx = 1;
+    for (const auto &b : binds) {
+      if (b.first == 0) sqlite3_bind_text(st, idx, b.second.c_str(), -1, SQLITE_TRANSIENT);
+      else sqlite3_bind_int64(st, idx, std::stoll(b.second));
+      idx++;
+    }
+    sqlite3_bind_int64(st, idx++, archive_id);
+    if (owner_user_id > 0) sqlite3_bind_int64(st, idx, owner_user_id);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const int64_t id = sqlite3_column_int64(st, 0);
+      if (!seen.insert(id).second) continue;
+      bool has_name = false;
+      const std::string nm = dup_col(st, 1, &has_name);
+      dup_add_id(arr, id, nm, has_name, "", dup_col(st, 2), match_type);
+    }
+    sqlite3_finalize(st);
+  };
+  if (!ref_hash.empty()) run_group("content_hash = ?", {{0, ref_hash}}, "exact");
+  if (!ref_name.empty()) {
+    if (!ref_hash.empty()) run_group("print_name LIKE ? AND content_hash = ?", {{0, ref_name}, {0, ref_hash}}, "similar");
+    else run_group("print_name LIKE ?", {{0, ref_name}}, "similar");
+  }
+  cJSON *o = cJSON_CreateObject();
+  if (o == nullptr) { cJSON_Delete(arr); return nullptr; }
+  cJSON_AddItemToObject(o, "duplicates", arr);
+  cJSON_AddNumberToObject(o, "count", static_cast<double>(cJSON_GetArraySize(arr)));
+  if (status != nullptr) *status = 200;
+  return o;
+}
+
+cJSON *bam_archives_similar_json(int64_t archive_id, int64_t owner_user_id, int64_t limit, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, "Archive storage not ready", status);
+  DbLock lock;
+  sqlite3 *db = bam_storage_db();
+  if (db == nullptr) return status_error(503, "Archive storage not ready", status);
+  std::string ref_hash, ref_name, ref_filament;
+  {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT content_hash, print_name, filament_type FROM print_archives WHERE id = ?1;",
+                           -1, &st, nullptr) != SQLITE_OK) {
+      return status_error(500, "Failed to read archive", status);
+    }
+    sqlite3_bind_int64(st, 1, archive_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+      sqlite3_finalize(st);
+      return status_error(404, "Archive not found", status);
+    }
+    ref_hash = dup_col(st, 0);
+    ref_name = dup_col(st, 1);
+    ref_filament = dup_col(st, 2);
+    sqlite3_finalize(st);
+  }
+  cJSON *arr = cJSON_CreateArray();
+  std::set<int64_t> seen;
+  const std::string owner_sql = owner_user_id > 0 ? " AND created_by_id = ?" : "";
+  auto run_group = [&](const std::string &col, const std::string &val, const std::string &op, int score,
+                       const std::string &reason) {
+    const int64_t remaining = limit >= 0 ? limit - cJSON_GetArraySize(arr) : -1;
+    if (limit >= 0 && remaining <= 0) return;
+    const std::string sql = "SELECT id, print_name, filename, status, created_at FROM print_archives WHERE " + col +
+                            op + "? AND id != ? AND deleted_at IS NULL" + owner_sql +
+                            " ORDER BY created_at DESC LIMIT ?;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return;
+    int idx = 1;
+    sqlite3_bind_text(st, idx++, val.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, idx++, archive_id);
+    if (owner_user_id > 0) sqlite3_bind_int64(st, idx++, owner_user_id);
+    sqlite3_bind_int64(st, idx, remaining >= 0 ? remaining : -1);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const int64_t id = sqlite3_column_int64(st, 0);
+      if (!seen.insert(id).second) continue;
+      bool has_name = false;
+      const std::string nm = dup_col(st, 1, &has_name);
+      const std::string fn = dup_col(st, 2);
+      const std::string stt = dup_col(st, 3);
+      const std::string created = dup_col(st, 4);
+      cJSON *entry = cJSON_CreateObject();
+      cJSON *a = cJSON_CreateObject();
+      cJSON_AddNumberToObject(a, "id", static_cast<double>(id));
+      cJSON_AddStringToObject(a, "print_name", (has_name && !nm.empty() ? nm : fn).c_str());
+      cJSON_AddStringToObject(a, "status", stt.c_str());
+      cJSON_AddStringToObject(a, "created_at", dup_iso(created).c_str());
+      cJSON_AddItemToObject(entry, "archive", a);
+      cJSON_AddStringToObject(entry, "match_reason", reason.c_str());
+      cJSON_AddNumberToObject(entry, "match_score", score);
+      cJSON_AddItemToArray(arr, entry);
+    }
+    sqlite3_finalize(st);
+  };
+  if (!ref_name.empty()) run_group("print_name", ref_name, " = ", 100, "Same print name");
+  if (!ref_hash.empty()) run_group("content_hash", ref_hash, " = ", 95, "Same file content");
+  if (!ref_filament.empty()) {
+    run_group("filament_type", ref_filament, " = ", 50, "Same filament type (" + ref_filament + ")");
+  }
+  if (limit < 0) {
+    const int n = cJSON_GetArraySize(arr);
+    const int64_t drop = -limit;
+    for (int i = 0; i < drop && i < n; i++) {
+      cJSON_DeleteItemFromArray(arr, cJSON_GetArraySize(arr) - 1);
+    }
+  }
+  if (status != nullptr) *status = 200;
+  return arr;
 }

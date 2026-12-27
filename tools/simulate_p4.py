@@ -6636,6 +6636,99 @@ def _plates_response(kind: str, owner_id: int, filename: str, content: bytes, ar
     return out
 
 
+def _archive_iso_created(value: object) -> str | None:
+    if value is None:
+        return None
+    return str(value).replace(" ", "T", 1)
+
+
+def archive_duplicates(archive_id: int, owner_user_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        ref = con.execute("SELECT content_hash, print_name FROM print_archives WHERE id = ?", (archive_id,)).fetchone()
+        if ref is None:
+            return 404, {"detail": "Archive not found"}
+        ref_hash, ref_name = ref["content_hash"] or "", ref["print_name"] or ""
+        out: list[dict] = []
+        seen: set[int] = set()
+        owner_sql = " AND created_by_id = ?" if owner_user_id > 0 else ""
+        owner_args = [owner_user_id] if owner_user_id > 0 else []
+
+        def add_group(where: str, args: list, match_type: str) -> None:
+            rows = con.execute(
+                f"SELECT id, print_name, created_at FROM print_archives WHERE {where} AND id != ? "
+                f"AND deleted_at IS NULL{owner_sql} ORDER BY created_at DESC LIMIT 10",
+                (*args, archive_id, *owner_args)).fetchall()
+            for row in rows:
+                iid = int(row["id"])
+                if iid in seen:
+                    continue
+                seen.add(iid)
+                out.append({"id": iid, "print_name": row["print_name"],
+                            "created_at": _archive_iso_created(row["created_at"]), "match_type": match_type})
+
+        if ref_hash:
+            add_group("content_hash = ?", [ref_hash], "exact")
+        if ref_name:
+            if ref_hash:
+                add_group("print_name LIKE ? AND content_hash = ?", [ref_name, ref_hash], "similar")
+            else:
+                add_group("print_name LIKE ?", [ref_name], "similar")
+        return 200, {"duplicates": out, "count": len(out)}
+    finally:
+        con.close()
+
+
+def archive_similar(archive_id: int, owner_user_id: int, limit: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        ref = con.execute(
+            "SELECT content_hash, print_name, filament_type FROM print_archives WHERE id = ?",
+            (archive_id,)).fetchone()
+        if ref is None:
+            return 404, {"detail": "Archive not found"}
+        ref_hash, ref_name, ref_filament = (ref["content_hash"] or "", ref["print_name"] or "",
+                                            ref["filament_type"] or "")
+        out: list[dict] = []
+        seen: set[int] = set()
+        owner_sql = " AND created_by_id = ?" if owner_user_id > 0 else ""
+        owner_args = [owner_user_id] if owner_user_id > 0 else []
+
+        def add_group(col: str, value: str, score: int, reason: str) -> None:
+            remaining = limit - len(out) if limit >= 0 else -1
+            if limit >= 0 and remaining <= 0:
+                return
+            rows = con.execute(
+                f"SELECT id, print_name, filename, status, created_at FROM print_archives WHERE {col} = ? "
+                f"AND id != ? AND deleted_at IS NULL{owner_sql} ORDER BY created_at DESC LIMIT ?",
+                (value, archive_id, *owner_args, remaining if remaining >= 0 else -1)).fetchall()
+            for row in rows:
+                iid = int(row["id"])
+                if iid in seen:
+                    continue
+                seen.add(iid)
+                out.append({"archive": {
+                    "id": iid, "print_name": row["print_name"] or row["filename"],
+                    "status": row["status"], "created_at": _archive_iso_created(row["created_at"]),
+                }, "match_reason": reason, "match_score": score})
+
+        if ref_name:
+            add_group("print_name", ref_name, 100, "Same print name")
+        if ref_hash:
+            add_group("content_hash", ref_hash, 95, "Same file content")
+        if ref_filament:
+            add_group("filament_type", ref_filament, 50, f"Same filament type ({ref_filament})")
+        if limit < 0:
+            out = out[:limit]
+        return 200, out
+    finally:
+        con.close()
+
+
 def create_slicer_download_token(resource_type: str, resource_id: int) -> str:
     """Short-lived (5 min) resource-bound download token (upstream
     create_slicer_download_token; auth_ephemeral_tokens nonce=<type>:<id>)."""
@@ -12060,6 +12153,26 @@ class Handler(BaseHTTPRequestHandler):
                     "mixed_filaments": req["mixed_filaments"],
                     "variable_layer_height": req["variable_layer_height"],
                 })
+                return True
+            if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] in ("duplicates", "similar"):
+                archive_id = int(segs[0])
+                access = ownership("archives:read_all", "archives:read_own")
+                if access is None:
+                    return True
+                caller, read_all = access
+                limit = 10
+                if segs[1] == "similar" and "limit" in params:
+                    if not re.match(r"^-?\d{1,18}$", params["limit"] or ""):
+                        self._error(422, "Invalid request")
+                        return True
+                    limit = int(params["limit"])
+                if visible_archive(archive_id, caller, read_all) is None:
+                    return True
+                owner = 0 if read_all else (int(caller.get("user_id") or 0) if caller.get("has_user") else 0)
+                if segs[1] == "duplicates":
+                    self._result(*archive_duplicates(archive_id, owner))
+                else:
+                    self._result(*archive_similar(archive_id, owner, limit))
                 return True
             if len(segs) == 2 and segs[0].isdigit() and int(segs[0]) > 0 and segs[1] == "delete-impact":
                 archive_id = int(segs[0])
