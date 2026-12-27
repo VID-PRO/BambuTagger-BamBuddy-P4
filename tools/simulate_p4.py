@@ -8521,6 +8521,134 @@ def failure_analysis(days: int | None, date_from: str | None, date_to: str | Non
     }
 
 
+def archives_stats(date_from: str | None, date_to: str | None, has_created_by: bool,
+                   created_by_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    where = ["status != 'running'"]
+    args: list[object] = []
+    if date_from:
+        dt = _parse_date_only(date_from)
+        if dt is None:
+            return 422, {"detail": "Invalid request"}
+        where.append("created_at >= ?")
+        args.append(dt.strftime("%Y-%m-%d 00:00:00"))
+    if date_to:
+        dt = _parse_date_only(date_to)
+        if dt is None:
+            return 422, {"detail": "Invalid request"}
+        end = dt + datetime.timedelta(days=1) - datetime.timedelta(seconds=1)
+        where.append("created_at <= ?")
+        args.append(end.strftime("%Y-%m-%d %H:%M:%S"))
+    if has_created_by:
+        if created_by_id == -1:
+            where.append("created_by_id IS NULL")
+        else:
+            where.append("created_by_id = ?")
+            args.append(created_by_id)
+    clause = " AND ".join(where)
+    con = db_connect()
+    try:
+        def count(extra: str = "") -> int:
+            q = f"SELECT COUNT(*) FROM print_log_entries WHERE {clause}" + (f" AND {extra}" if extra else "")
+            return int(con.execute(q, args).fetchone()[0])
+        total_prints = count()
+        successful = count("status = 'completed'")
+        failed = count("status IN ('failed', 'aborted')")
+        cancelled = count("status IN ('stopped', 'cancelled', 'skipped')")
+        time_rows = con.execute(f"SELECT duration_seconds, started_at, completed_at FROM print_log_entries "
+                                f"WHERE {clause}", args).fetchall()
+        total_seconds = 0
+        for r in time_rows:
+            if r["duration_seconds"] is not None:
+                total_seconds += int(r["duration_seconds"])
+            elif r["started_at"] and r["completed_at"]:
+                st_dt = _export_parse_sql_ts(r["started_at"])
+                co_dt = _export_parse_sql_ts(r["completed_at"])
+                if st_dt and co_dt:
+                    elapsed = (co_dt - st_dt).total_seconds()
+                    if elapsed > 0:
+                        total_seconds += int(elapsed)
+        total_time = total_seconds / 3600
+        total_filament = float(con.execute(
+            f"SELECT COALESCE(SUM(filament_used_grams), 0) FROM print_log_entries WHERE {clause}",
+            args).fetchone()[0] or 0)
+        total_cost = float(con.execute(
+            f"SELECT COALESCE(SUM(cost), 0) FROM print_log_entries WHERE {clause}", args).fetchone()[0] or 0)
+        total_wear = float(con.execute(
+            f"SELECT COALESCE(SUM(wear_cost), 0) FROM print_log_entries WHERE {clause}",
+            args).fetchone()[0] or 0)
+        prints_by_filament: dict[str, int] = {}
+        for r in con.execute(f"SELECT filament_type FROM print_log_entries WHERE {clause} "
+                             "AND filament_type IS NOT NULL", args).fetchall():
+            for ftype in str(r["filament_type"]).split(","):
+                ftype = ftype.strip()
+                if ftype:
+                    prints_by_filament[ftype] = prints_by_filament.get(ftype, 0) + 1
+        prints_by_printer: dict[str, int] = {}
+        for r in con.execute(f"SELECT printer_id, COUNT(*) AS c FROM print_log_entries WHERE {clause} "
+                             "GROUP BY printer_id", args).fetchall():
+            prints_by_printer[str(r["printer_id"])] = int(r["c"])
+        printer_names: dict[str, str] = {}
+        for r in con.execute(
+                f"SELECT printer_id, printer_name FROM print_log_entries WHERE {clause} "
+                "AND printer_id IS NOT NULL AND printer_name IS NOT NULL AND id IN ("
+                f"SELECT MAX(id) FROM print_log_entries WHERE {clause} AND printer_id IS NOT NULL "
+                "AND printer_name IS NOT NULL GROUP BY printer_id)", [*args, *args]).fetchall():
+            printer_names[str(r["printer_id"])] = r["printer_name"]
+        acc_where = (clause.replace("created_at", "e.created_at")
+                     .replace("created_by_id", "e.created_by_id")
+                     .replace("status != 'running'", "e.status != 'running'"))
+        accuracy_rows = con.execute(
+            "SELECT e.duration_seconds, e.started_at, e.completed_at, e.printer_id, e.plate_id, "
+            "a.print_time_seconds, e.duration_unmeasured FROM print_log_entries e "
+            f"JOIN print_archives a ON a.id = e.archive_id WHERE e.status = 'completed' AND "
+            f"(e.duration_unmeasured IS NULL OR e.duration_unmeasured != 1) AND {acc_where}", args).fetchall()
+        accs: list[float] = []
+        per_printer: dict[str, list[float]] = {}
+        for r in accuracy_rows:
+            estimate = r["print_time_seconds"]
+            actual = r["duration_seconds"]
+            if not actual and r["started_at"] and r["completed_at"]:
+                st_dt = _export_parse_sql_ts(r["started_at"])
+                co_dt = _export_parse_sql_ts(r["completed_at"])
+                elapsed = (co_dt - st_dt).total_seconds() if st_dt and co_dt else 0
+                actual = int(elapsed) if elapsed > 0 else None
+            if not actual or not estimate:
+                continue
+            accuracy = (estimate / actual) * 100
+            if accuracy < 50.0 or accuracy > 200.0:
+                continue
+            accs.append(accuracy)
+            key = str(r["printer_id"]) if r["printer_id"] else "unknown"
+            per_printer.setdefault(key, []).append(accuracy)
+        avg_acc = round(sum(accs) / len(accs), 1) if accs else None
+        acc_by_printer = {k: round(sum(v) / len(v), 1) for k, v in per_printer.items()}
+        mode = _setting_get(con, "energy_tracking_mode") or "total"
+        if mode == "total":
+            energy_kwh = 0.0
+            energy_cost = 0.0
+        else:
+            energy_kwh = float(con.execute(
+                f"SELECT COALESCE(SUM(energy_kwh), 0) FROM print_log_entries WHERE {clause}",
+                args).fetchone()[0] or 0)
+            energy_cost = float(con.execute(
+                f"SELECT COALESCE(SUM(energy_cost), 0) FROM print_log_entries WHERE {clause}",
+                args).fetchone()[0] or 0)
+    finally:
+        con.close()
+    return 200, {
+        "total_prints": total_prints, "successful_prints": successful, "failed_prints": failed,
+        "cancelled_prints": cancelled, "total_print_time_hours": round(total_time, 1),
+        "total_filament_grams": round(total_filament, 1), "total_cost": round(total_cost, 2),
+        "prints_by_filament_type": prints_by_filament, "prints_by_printer": prints_by_printer,
+        "printer_names": printer_names, "average_time_accuracy": avg_acc,
+        "time_accuracy_by_printer": acc_by_printer if acc_by_printer else None,
+        "total_energy_kwh": round(energy_kwh, 3), "total_energy_cost": round(energy_cost, 3),
+        "total_wear_cost": round(total_wear, 2), "energy_data_warming_up": False,
+    }
+
+
 def archives_stats_export(format_: str | None, days: int, has_printer: bool, printer_id: int | None,
                           has_project: bool, project_id: int | None, has_created_by: bool,
                           created_by_id: int | None) -> tuple[int, object]:
@@ -13835,6 +13963,31 @@ class Handler(BaseHTTPRequestHandler):
                 owner = None if read_all else (archive_user(caller) or -1)
                 self._result(*archives_search(q, has_printer, printer_id, has_project, project_id, status_filter,
                                               owner, limit, offset))
+                return True
+            if segs == ["stats"]:
+                res = self._authorize(("stats:read",))
+                if not res["allowed"]:
+                    gate_failure(res)
+                    return True
+                if "tz" in params and len(params["tz"]) > 64:
+                    self._error(422, "Invalid request")
+                    return True
+                for key in ("date_from", "date_to"):
+                    if key in params and _parse_date_only(params[key]) is None:
+                        self._error(422, "Invalid request")
+                        return True
+                try:
+                    has_cb = "created_by_id" in params
+                    created_by_id = int(params["created_by_id"]) if has_cb else None
+                except ValueError:
+                    self._error(422, "Invalid request")
+                    return True
+                if has_cb:
+                    perm = self._authorize(("stats:filter_by_user",))
+                    if not perm["allowed"]:
+                        self._error(403, "Permission stats:filter_by_user required")
+                        return True
+                self._result(*archives_stats(params.get("date_from"), params.get("date_to"), has_cb, created_by_id))
                 return True
             if segs == ["stats", "export"]:
                 res = self._authorize(("stats:read",))

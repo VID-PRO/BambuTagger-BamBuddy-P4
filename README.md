@@ -522,6 +522,10 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
 - [x] Stats CSV export (`GET /api/v1/archives/stats/export`): failure-analysis summary with
   reason/filament/printer/weekly-trend sections, `stats:read` + `stats:filter_by_user`
   gates, xlsx stub error; simulator + `tests/test_simulator_stats_export.py`
+- [x] Archive quick stats (`GET /api/v1/archives/stats`): per-run counts, time/filament/
+  cost/wear totals, filament/printer breakdowns + historic printer names, time accuracy,
+  per-print vs total energy mode, date/created_by filters and stats gates; simulator +
+  `tests/test_simulator_archive_stats.py`
 - [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
   advanced-auth mode, `user_totp.secret` encryption
 - [ ] Phase 2c rest: MQTT/FTPS printer connectivity and live telemetry (`printer_status`,

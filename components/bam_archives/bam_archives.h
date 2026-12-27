@@ -135,6 +135,10 @@ cJSON *bam_archives_stats_export_csv_json(const char *format, int64_t days, bool
                                           bool has_project, int64_t project_id, bool has_created_by,
                                           int64_t created_by_id, std::string *csv_out, std::string *filename_out,
                                           int *status);
+// GET /archives/stats: Quick Stats aggregated over print_log_entries (per-print
+// energy mode; total mode has no smart plugs on the P4 -> 0 kWh/cost).
+cJSON *bam_archives_stats_json(bool has_from, const char *date_from, bool has_to, const char *date_to,
+                               bool has_created_by, int64_t created_by_id, int *status);
 // GET /archives/export?format=csv|xlsx: one row per active archive (no print-log
 // runs on the P4; run_id/plate_id/project_name/energy_* fields stay null) with
 // upstream field whitelist/labels, formula-safe CSV and order created_at DESC.

@@ -2836,6 +2836,47 @@ esp_err_t archives_get_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "ETag", etag);
     return httpd_resp_send(req, bytes.data(), bytes.size());
   }
+  if (segs.size() == 1 && segs[0] == "stats") {
+    static const char *const perms[] = {"stats:read"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+    std::string tz_raw;
+    if (query_value(req, "tz", tz_raw) && url_decode_path(tz_raw).size() > 64) {
+      return send_error_json(req, 422, "Invalid request");
+    }
+    bool has_cb = false;
+    int64_t created_by_id = 0;
+    std::string cb_raw;
+    if (query_value(req, "created_by_id", cb_raw)) {
+      has_cb = true;
+      std::string v = bamauth::trim_copy(cb_raw);
+      if (!v.empty() && v[0] == '+') v.erase(0, 1);
+      if (!parse_signed_int_str(v, &created_by_id)) return send_error_json(req, 422, "Invalid request");
+    }
+    if (has_cb) {
+      const char *fperms[] = {"stats:filter_by_user"};
+      bam_auth_caller_t caller = {};
+      int st = 0;
+      bool www = false;
+      char detail[128] = "";
+      const std::string authz = get_header(req, "Authorization");
+      const std::string api_key = get_header(req, "X-API-Key");
+      if (!bam_auth_authorize(authz.c_str(), api_key.c_str(), fperms, 1, false, false, &caller, &st, &www, detail,
+                              sizeof(detail))) {
+        if (st == 403) return send_error_json(req, 403, "Permission stats:filter_by_user required");
+        return send_auth_failure(req, st, detail[0] != '\0' ? detail : "Forbidden", www);
+      }
+    }
+    std::string df_raw, dt_raw;
+    const bool has_df = query_value(req, "date_from", df_raw);
+    const bool has_dt = query_value(req, "date_to", dt_raw);
+    const std::string date_from = has_df ? url_decode_path(df_raw) : "";
+    const std::string date_to = has_dt ? url_decode_path(dt_raw) : "";
+    int status = 500;
+    cJSON *resp = bam_archives_stats_json(has_df, date_from.c_str(), has_dt, date_to.c_str(), has_cb, created_by_id,
+                                          &status);
+    return send_api_result(req, resp, status, false);
+  }
   if (segs.size() == 2 && segs[0] == "stats" && segs[1] == "export") {
     static const char *const perms[] = {"stats:read"};
     esp_err_t send_err = ESP_OK;

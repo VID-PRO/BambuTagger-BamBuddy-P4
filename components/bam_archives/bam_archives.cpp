@@ -2691,6 +2691,296 @@ cJSON *bam_archives_stats_export_csv_json(const char *format, int64_t days, bool
   return nullptr;
 }
 
+cJSON *bam_archives_stats_json(bool has_from, const char *date_from, bool has_to, const char *date_to,
+                               bool has_created_by, int64_t created_by_id, int *status) {
+  if (status != nullptr) *status = 500;
+  if (!s_initialized) return status_error(503, kStorageNotReadyDetail, status);
+  struct Bind {
+    bool is_int;
+    int64_t i;
+    std::string s;
+  };
+  std::string where = "status != 'running'";
+  std::vector<Bind> binds;
+  if (has_from && date_from != nullptr && date_from[0] != '\0') {
+    std::string from_sql;
+    if (std::string(date_from).size() != 10 || !prints_day_bounds(date_from, false, &from_sql)) {
+      return status_error(422, "Invalid request", status);
+    }
+    where += " AND created_at >= ?";
+    binds.push_back({false, 0, from_sql});
+  }
+  if (has_to && date_to != nullptr && date_to[0] != '\0') {
+    std::string to_sql;
+    if (std::string(date_to).size() != 10 || !prints_day_bounds(date_to, true, &to_sql)) {
+      return status_error(422, "Invalid request", status);
+    }
+    where += " AND created_at <= ?";
+    binds.push_back({false, 0, to_sql});
+  }
+  if (has_created_by) {
+    if (created_by_id == -1) where += " AND created_by_id IS NULL";
+    else {
+      where += " AND created_by_id = ?";
+      binds.push_back({true, created_by_id, ""});
+    }
+  }
+  cJSON *root = cJSON_CreateObject();
+  if (root == nullptr) return nullptr;
+  {
+    DbLock lock;
+    sqlite3 *db = bam_storage_db();
+    if (db == nullptr) {
+      cJSON_Delete(root);
+      return status_error(503, kStorageNotReadyDetail, status);
+    }
+    auto bind_all = [&binds](sqlite3_stmt *st, int start) {
+      for (size_t i = 0; i < binds.size(); i++) {
+        const int idx = static_cast<int>(i) + start;
+        if (binds[i].is_int) sqlite3_bind_int64(st, idx, binds[i].i);
+        else sqlite3_bind_text(st, idx, binds[i].s.c_str(), static_cast<int>(binds[i].s.size()), SQLITE_TRANSIENT);
+      }
+    };
+    auto count = [&](const char *extra) -> int64_t {
+      const std::string sql = "SELECT COUNT(*) FROM print_log_entries WHERE " + where +
+                              (extra[0] != '\0' ? std::string(" AND ") + extra : std::string()) + ";";
+      sqlite3_stmt *st = nullptr;
+      int64_t n = 0;
+      if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        bind_all(st, 1);
+        if (sqlite3_step(st) == SQLITE_ROW) n = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+      }
+      return n;
+    };
+    const int64_t total_prints = count("");
+    const int64_t successful = count("status = 'completed'");
+    const int64_t failed = count("status IN ('failed', 'aborted')");
+    const int64_t cancelled = count("status IN ('stopped', 'cancelled', 'skipped')");
+    int64_t total_seconds = 0;
+    {
+      const std::string sql = "SELECT duration_seconds, started_at, completed_at FROM print_log_entries WHERE " + where + ";";
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        bind_all(st, 1);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+          if (sqlite3_column_type(st, 0) != SQLITE_NULL) {
+            total_seconds += sqlite3_column_int64(st, 0);
+          } else if (sqlite3_column_type(st, 1) != SQLITE_NULL && sqlite3_column_type(st, 2) != SQLITE_NULL) {
+            auto get_text = [st](int i) {
+              const unsigned char *t = sqlite3_column_text(st, i);
+              return std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, i)));
+            };
+            int64_t s_sec = 0, c_sec = 0;
+            bool ht = false;
+            if (export_parse_datetime(get_text(1), &ht, &s_sec) && export_parse_datetime(get_text(2), &ht, &c_sec) &&
+                c_sec > s_sec) {
+              total_seconds += c_sec - s_sec;
+            }
+          }
+        }
+        sqlite3_finalize(st);
+      }
+    }
+    auto sum_col = [&](const char *col) -> double {
+      const std::string sql = std::string("SELECT COALESCE(SUM(") + col + "), 0) FROM print_log_entries WHERE " + where + ";";
+      sqlite3_stmt *st = nullptr;
+      double v = 0.0;
+      if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        bind_all(st, 1);
+        if (sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_double(st, 0);
+        sqlite3_finalize(st);
+      }
+      return v;
+    };
+    const double total_filament = sum_col("filament_used_grams");
+    const double total_cost = sum_col("cost");
+    const double total_wear = sum_col("wear_cost");
+    cJSON *by_fil = cJSON_CreateObject();
+    std::vector<std::pair<std::string, int>> fil_counts;
+    {
+      const std::string sql = "SELECT filament_type FROM print_log_entries WHERE " + where +
+                              " AND filament_type IS NOT NULL;";
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        bind_all(st, 1);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+          const unsigned char *t = sqlite3_column_text(st, 0);
+          const std::string raw(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 0)));
+          size_t pos = 0;
+          while (pos <= raw.size()) {
+            const size_t comma = raw.find(',', pos);
+            std::string tok = trim_copy(raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+            if (!tok.empty()) {
+              bool found = false;
+              for (auto &kv : fil_counts) {
+                if (kv.first == tok) {
+                  kv.second++;
+                  found = true;
+                  break;
+                }
+              }
+              if (!found) fil_counts.push_back({tok, 1});
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+          }
+        }
+        sqlite3_finalize(st);
+      }
+    }
+    for (const auto &kv : fil_counts) cJSON_AddNumberToObject(by_fil, kv.first.c_str(), kv.second);
+    cJSON_AddItemToObject(root, "prints_by_filament_type", by_fil);
+    cJSON *by_printer = cJSON_CreateObject();
+    {
+      const std::string sql = "SELECT printer_id, COUNT(*) FROM print_log_entries WHERE " + where +
+                              " GROUP BY printer_id;";
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        bind_all(st, 1);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+          std::string key = "None";
+          if (sqlite3_column_type(st, 0) != SQLITE_NULL) key = std::to_string(sqlite3_column_int64(st, 0));
+          cJSON_AddNumberToObject(by_printer, key.c_str(), static_cast<double>(sqlite3_column_int64(st, 1)));
+        }
+        sqlite3_finalize(st);
+      }
+    }
+    cJSON_AddItemToObject(root, "prints_by_printer", by_printer);
+    cJSON *printer_names = cJSON_CreateObject();
+    {
+      const std::string sql = "SELECT printer_id, printer_name FROM print_log_entries WHERE " + where +
+                              " AND printer_id IS NOT NULL AND printer_name IS NOT NULL AND id IN ("
+                              "SELECT MAX(id) FROM print_log_entries WHERE " + where +
+                              " AND printer_id IS NOT NULL AND printer_name IS NOT NULL GROUP BY printer_id);";
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        bind_all(st, 1);
+        bind_all(st, static_cast<int>(binds.size()) + 1);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+          const std::string pid = std::to_string(sqlite3_column_int64(st, 0));
+          const unsigned char *t = sqlite3_column_text(st, 1);
+          const std::string nm(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, 1)));
+          cJSON_AddStringToObject(printer_names, pid.c_str(), nm.c_str());
+        }
+        sqlite3_finalize(st);
+      }
+    }
+    cJSON_AddItemToObject(root, "printer_names", printer_names);
+    // Accuracy over completed, not-unmeasured runs with archive print_time_seconds (no plate estimates on P4).
+    std::vector<double> accs;
+    std::vector<std::pair<std::string, std::vector<double>>> per_printer_acc;
+    {
+      std::string ewhere = where;
+      for (const char *tok : {"created_at", "created_by_id"}) {
+        size_t p = 0;
+        const std::string from = tok;
+        const std::string to = std::string("e.") + tok;
+        while ((p = ewhere.find(from, p)) != std::string::npos) {
+          ewhere.replace(p, from.size(), to);
+          p += to.size();
+        }
+      }
+      size_t p = 0;
+      while ((p = ewhere.find("status != 'running'", p)) != std::string::npos) {
+        ewhere.replace(p, 19, "e.status != 'running'");
+        p += 21;
+      }
+      const std::string sql =
+          "SELECT e.duration_seconds, e.started_at, e.completed_at, e.printer_id, a.print_time_seconds "
+          "FROM print_log_entries e JOIN print_archives a ON a.id = e.archive_id "
+          "WHERE e.status = 'completed' AND (e.duration_unmeasured IS NULL OR e.duration_unmeasured != 1) AND " +
+          ewhere + ";";
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        bind_all(st, 1);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+          bool has_est = sqlite3_column_type(st, 4) != SQLITE_NULL;
+          const double est = sqlite3_column_double(st, 4);
+          double actual = 0.0;
+          bool has_actual = false;
+          if (sqlite3_column_type(st, 0) != SQLITE_NULL && sqlite3_column_double(st, 0) != 0.0) {
+            actual = sqlite3_column_double(st, 0);
+            has_actual = true;
+          } else if (sqlite3_column_type(st, 1) != SQLITE_NULL && sqlite3_column_type(st, 2) != SQLITE_NULL) {
+            auto gt = [st](int i) {
+              const unsigned char *t = sqlite3_column_text(st, i);
+              return std::string(reinterpret_cast<const char *>(t), static_cast<size_t>(sqlite3_column_bytes(st, i)));
+            };
+            int64_t s_sec = 0, c_sec = 0;
+            bool ht = false;
+            if (export_parse_datetime(gt(1), &ht, &s_sec) && export_parse_datetime(gt(2), &ht, &c_sec) &&
+                c_sec > s_sec) {
+              actual = static_cast<double>(c_sec - s_sec);
+              has_actual = true;
+            }
+          }
+          if (!has_actual || actual <= 0 || !has_est || est <= 0) continue;
+          const double accuracy = est / actual * 100.0;
+          if (accuracy < 50.0 || accuracy > 200.0) continue;
+          accs.push_back(accuracy);
+          const std::string key =
+              sqlite3_column_type(st, 3) != SQLITE_NULL && sqlite3_column_int64(st, 3) != 0
+                  ? std::to_string(sqlite3_column_int64(st, 3))
+                  : "unknown";
+          bool found = false;
+          for (auto &kv : per_printer_acc) {
+            if (kv.first == key) {
+              kv.second.push_back(accuracy);
+              found = true;
+              break;
+            }
+          }
+          if (!found) per_printer_acc.push_back({key, {accuracy}});
+        }
+        sqlite3_finalize(st);
+      }
+    }
+    if (!accs.empty()) {
+      double sum = 0.0;
+      for (double v : accs) sum += v;
+      cJSON_AddNumberToObject(root, "average_time_accuracy",
+                              std::nearbyint((sum / static_cast<double>(accs.size())) * 10.0) / 10.0);
+    } else {
+      cJSON_AddNullToObject(root, "average_time_accuracy");
+    }
+    if (per_printer_acc.empty()) {
+      cJSON_AddNullToObject(root, "time_accuracy_by_printer");
+    } else {
+      cJSON *acc_obj = cJSON_CreateObject();
+      for (const auto &kv : per_printer_acc) {
+        double sum = 0.0;
+        for (double v : kv.second) sum += v;
+        cJSON_AddNumberToObject(acc_obj, kv.first.c_str(),
+                                std::nearbyint((sum / static_cast<double>(kv.second.size())) * 10.0) / 10.0);
+      }
+      cJSON_AddItemToObject(root, "time_accuracy_by_printer", acc_obj);
+    }
+    std::string mode;
+    if (!setting_get_locked("energy_tracking_mode", mode) || mode.empty()) mode = "total";
+    double energy_kwh = 0.0, energy_cost = 0.0;
+    if (mode != "total") {
+      energy_kwh = sum_col("energy_kwh");
+      energy_cost = sum_col("energy_cost");
+    }
+    cJSON_AddNumberToObject(root, "total_prints", static_cast<double>(total_prints));
+    cJSON_AddNumberToObject(root, "successful_prints", static_cast<double>(successful));
+    cJSON_AddNumberToObject(root, "failed_prints", static_cast<double>(failed));
+    cJSON_AddNumberToObject(root, "cancelled_prints", static_cast<double>(cancelled));
+    cJSON_AddNumberToObject(root, "total_print_time_hours",
+                            std::nearbyint((static_cast<double>(total_seconds) / 3600.0) * 10.0) / 10.0);
+    cJSON_AddNumberToObject(root, "total_filament_grams",
+                            std::nearbyint(total_filament * 10.0) / 10.0);
+    cJSON_AddNumberToObject(root, "total_cost", std::nearbyint(total_cost * 100.0) / 100.0);
+    cJSON_AddNumberToObject(root, "total_energy_kwh", std::nearbyint(energy_kwh * 1000.0) / 1000.0);
+    cJSON_AddNumberToObject(root, "total_energy_cost", std::nearbyint(energy_cost * 1000.0) / 1000.0);
+    cJSON_AddNumberToObject(root, "total_wear_cost", std::nearbyint(total_wear * 100.0) / 100.0);
+    cJSON_AddBoolToObject(root, "energy_data_warming_up", false);
+  }
+  if (status != nullptr) *status = 200;
+  return root;
+}
+
 cJSON *bam_print_log_list_json(const char *search, bool has_printer, int64_t printer_id,
                                const char *created_by_username, const char *status_filter, const char *date_from,
                                const char *date_to, int limit, int offset, const char *sort_by,
