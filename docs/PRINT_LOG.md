@@ -9,7 +9,8 @@ schema **v23** adds `projects` + `project_bom_items`, and schema **v24** adds th
 tables `cost_centers`, `cost_center_members`, `user_wallets`, `wallet_transactions`,
 `budget_reservations`, schema **v25** adds `library_files.fs_modified_at` for external
 library file mtimes, schema **v26** adds `user_otp_codes` and schema **v27** adds the
-notification provider/log/template/user-preference tables (47 tables, `docs/STORAGE.md`).
+notification provider/log/template/user-preference tables and schema **v28** adds OIDC
+providers/links + long-lived tokens (50 tables, `docs/STORAGE.md`).
 Firmware logic lives in `components/bam_archives/` (`bam_print_log_*` helpers) and
 `main/http_api.cpp`; simulator functions mirror them in `tools/simulate_p4.py`.
 Tests: `tests/test_simulator_print_log.py`.

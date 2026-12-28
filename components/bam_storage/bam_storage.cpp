@@ -36,6 +36,7 @@ struct SettingDef {
 
 const char *const kEnergyTrackingModes[] = {"total", "print", nullptr};
 const char *const kEnergyPriceSources[] = {"fixed", "homeassistant", nullptr};
+const char *const kLdapSecurityModes[] = {"starttls", "ldaps", nullptr};
 
 // Phase-1 subset of upstream AppSettings (backend/app/schemas/settings.py).
 // Values are stored as text in the upstream-compatible `settings` table.
@@ -54,6 +55,16 @@ const SettingDef kSettingDefs[] = {
     {"ams_humidity_good", SettingKind::Int, "40", nullptr, 0, 100, 0},
     {"ams_humidity_fair", SettingKind::Int, "60", nullptr, 0, 100, 0},
     {"language", SettingKind::String, "en", nullptr, 0, 0, 16},
+    {"ldap_enabled", SettingKind::Bool, "false", nullptr, 0, 0, 0},
+    {"ldap_server_url", SettingKind::String, "", nullptr, 0, 0, 500},
+    {"ldap_bind_dn", SettingKind::String, "", nullptr, 0, 0, 255},
+    {"ldap_bind_password", SettingKind::String, "", nullptr, 0, 0, 256},
+    {"ldap_search_base", SettingKind::String, "", nullptr, 0, 0, 255},
+    {"ldap_user_filter", SettingKind::String, "(sAMAccountName={username})", nullptr, 0, 0, 255},
+    {"ldap_security", SettingKind::Enum, "starttls", kLdapSecurityModes, 0, 0, 0},
+    {"ldap_auto_provision", SettingKind::Bool, "false", nullptr, 0, 0, 0},
+    {"ldap_default_group", SettingKind::String, "", nullptr, 0, 0, 100},
+    {"ldap_group_mapping", SettingKind::String, "", nullptr, 0, 0, 2000},
     {nullptr, SettingKind::String, nullptr, nullptr, 0, 0, 0},
 };
 
@@ -381,6 +392,9 @@ cJSON *bam_settings_get_json(void) {
     sqlite3_finalize(stmt);
   }
   xSemaphoreGive(s_mutex);
+  // Write-only secret: the stored LDAP bind password is never returned.
+  cJSON_DeleteItemFromObjectCaseSensitive(obj, "ldap_bind_password");
+  cJSON_AddStringToObject(obj, "ldap_bind_password", "");
   return obj;
 }
 
@@ -409,8 +423,12 @@ bool bam_settings_apply_json(const cJSON *patch, char *error, size_t error_len) 
     if (key == nullptr) continue;
     const SettingDef *def = find_setting_def(key);
     if (def == nullptr) continue;  // partial subset: ignore settings not ported yet
+    if (strcmp(key, "ldap_bind_password") == 0 && cJSON_IsString(item) && item->valuestring != nullptr &&
+        item->valuestring[0] == '\0') {
+      continue;  // empty field keeps the stored password
+    }
 
-    char stored[256];
+    char stored[2048];
     if (!validate_setting_value(*def, item, stored, sizeof(stored), error, error_len)) {
       ok = false;
       break;

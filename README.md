@@ -177,7 +177,11 @@ Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
   limits, email OTP 2FA (`/2fa/email/*`, `method=email` verify, `user_otp_codes`), admin 2FA
   reset clearing both factors, TOTP secret Fernet-compatible encryption at rest
   (`.mfa_encryption_key`, boot migration) and `/auth/encryption-status`; schema v26;
-  simulator + `tests/test_simulator_auth_email.py`; LDAP/OIDC SSO flows remain open
+  simulator + `tests/test_simulator_auth_email.py`;
+  OIDC provider management with encrypted client secrets, LDAP settings/test (directory
+  search/provision + live LDAP/OIDC login flows deferred) and long-lived camera tokens
+  (`bblt_`, hashed, revocable) added in schema v28 / 50 tables; simulator +
+  `tests/test_simulator_oidc_ldap_tokens.py`
 
 ### Phase 2a (printers & core inventory) — done (details: [docs/DOMAIN.md](docs/DOMAIN.md))
 
@@ -609,8 +613,8 @@ batches implemented; library-file sources since the library slice)
   owner scope resolution, `/api/v1/printers` + `/api/v1/printer-locations` filtering and
   write guards, `access_code` visibility, printer-delete cleanup; simulator +
   `tests/test_simulator_printer_scope.py`
-- [x] External library folders + scan (schema v25 adds `library_files.fs_modified_at`; 47 tables
-  since v27 adds `user_otp_codes` + notification tables):
+- [x] External library folders + scan (schema v25 adds `library_files.fs_modified_at`; 50 tables
+  since v28 adds `user_otp_codes` + notification + OIDC/token tables):
   `/api/v1/library/folders/external` validation and `/api/v1/library/folders/{id}/scan`
   recursive sync (thumbnails/metadata, hidden filtering, fs mtimes, cleanup, queue/variant
   release); simulator + `tests/test_simulator_library_external_folders.py`; firmware keeps the
@@ -660,8 +664,10 @@ batches implemented; library-file sources since the library slice)
   index selection with fallbacks to plate_1/thumbnail/any non-small plate PNG,
   invalid-ZIP/not-found errors and media-token gate; simulator +
   `tests/test_simulator_archive_plate_preview.py`
-- [ ] Phase 1e rest: email OTP, forgot/reset password, SMTP, LDAP/OIDC, long-lived tokens,
-  advanced-auth mode, `user_totp.secret` encryption
+- [x] Phase 1e rest: email OTP, forgot/reset password, SMTP, advanced-auth mode,
+  `user_totp.secret` encryption, OIDC provider CRUD (encrypted client secrets),
+  LDAP settings/connection test, long-lived camera tokens; live LDAP search/provision +
+  OIDC/LDAP login flows still deferred
 - [x] Phase 3 software slice: notifications, message templates & background sweepers
   (`docs/NOTIFICATIONS.md`): provider CRUD with write-only secret masking/merge and printer
   scope, test-config/test-all/provider-test, logs list/stats/clear with scope filtering,

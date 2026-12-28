@@ -10,7 +10,7 @@ move/delete, trash bin + admin purge and queue sources (`library_file_id`). Sche
 the `library_files.variant_*` columns (v15) (30 tables total at that slice); schema **v25**
 adds `library_files.fs_modified_at` (external file mtime, no new tables; 43 tables total
 after the later project/finance/auth slices, schema v26 adds `user_otp_codes` and v27 the
-notification tables; 47 tables total). Firmware:
+notification tables and v28 the OIDC/long-lived-token tables; 50 tables total). Firmware:
 `components/bam_library/bam_library.cpp` (reuses `bam_threemf.cpp` from
 `components/bam_archives`) + routes in `main/http_api.cpp`; uploaded files live under
 `/sdcard/bambuddy/library/library_<16 hex>.3mf` (+ `.png` thumbnail). Simulator mirror +

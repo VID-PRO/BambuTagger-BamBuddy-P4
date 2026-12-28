@@ -51,7 +51,7 @@ PSRAM-preferred allocator. Current firmware settings (`cfg` in `bam_storage.cpp`
 - `cache_size_kib=1024` — 1 MiB page cache (PSRAM-preferred), `busy_timeout=5000`
 - `defensive=ON`, mutex-serialized access in `bam_storage.cpp`
 
-Schema created on first open (schema v27, 47 tables, upstream-compatible; see
+Schema created on first open (schema v28, 50 tables, upstream-compatible; see
 `components/bam_storage`, `components/bam_auth` and `components/bam_domain`):
 
 ```sql
@@ -155,6 +155,33 @@ CREATE TABLE IF NOT EXISTS user_email_preferences (
   notify_print_start BOOLEAN NOT NULL DEFAULT 1, notify_print_complete BOOLEAN NOT NULL DEFAULT 1,
   notify_print_failed BOOLEAN NOT NULL DEFAULT 1, notify_print_stopped BOOLEAN NOT NULL DEFAULT 1,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Phase 1e rest: OIDC providers/links + long-lived camera tokens (schema v28)
+CREATE TABLE IF NOT EXISTS oidc_providers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL UNIQUE,
+  issuer_url VARCHAR(500) NOT NULL, client_id VARCHAR(255) NOT NULL,
+  client_secret VARCHAR(512) NOT NULL, scopes VARCHAR(500) NOT NULL DEFAULT 'openid email profile',
+  is_enabled BOOLEAN DEFAULT 1, auto_create_users BOOLEAN DEFAULT 0,
+  auto_link_existing_accounts BOOLEAN DEFAULT 0, email_claim VARCHAR(64) DEFAULT 'email',
+  require_email_verified BOOLEAN DEFAULT 1, group_claim VARCHAR(64) DEFAULT 'groups',
+  group_mapping JSON DEFAULT '{}', icon_url TEXT, icon_data BLOB, icon_content_type VARCHAR(20),
+  icon_etag VARCHAR(64), default_group_id INTEGER, is_autologin BOOLEAN DEFAULT 0,
+  autologin_remember BOOLEAN DEFAULT 0, is_env_managed BOOLEAN DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS user_oidc_links (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  provider_id INTEGER NOT NULL REFERENCES oidc_providers (id) ON DELETE CASCADE,
+  provider_user_id VARCHAR(255), provider_email VARCHAR(255),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (provider_id, provider_user_id), UNIQUE (user_id, provider_id)
+);
+CREATE TABLE IF NOT EXISTS long_lived_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  name VARCHAR(100) NOT NULL, lookup_prefix VARCHAR(8) NOT NULL, secret_hash VARCHAR(255) NOT NULL,
+  scope VARCHAR(32) NOT NULL DEFAULT 'camera_stream', expires_at DATETIME NOT NULL,
+  last_used_at DATETIME, revoked_at DATETIME, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Phase 1e rest: email OTP login codes (schema v26)
@@ -570,7 +597,9 @@ passlib hashes in `backup_codes_json`. SMTP settings/password live in the `setti
 Notification tables (schema v27) seed 44 default templates from
 `components/bam_notifications/notification_defaults.json`; provider configs keep write-only
 secrets masked in API responses. Background sweeper timestamps live in `settings`
-(`library_auto_purge_last_run`, `archive_auto_purge_last_run`).
+(`library_auto_purge_last_run`, `archive_auto_purge_last_run`). OIDC `client_secret` is
+Fernet-encrypted at rest; long-lived camera tokens store only a PBKDF2 hash + 8-char lookup
+prefix; LDAP settings (including write-only `ldap_bind_password`) live in `settings`.
 
 Upstream system groups (**Administrators**, **Operators**, **Viewers**) are seeded from
 `components/bam_auth/default_groups.json`; the permission catalog/categories and the API-key

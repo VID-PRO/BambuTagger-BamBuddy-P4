@@ -584,5 +584,88 @@
       "notify_print_failed": true,
       "notify_print_stopped": true
     }
+  },
+  {
+    "name": "oidc_public_providers_empty",
+    "upstream_route": "GET /api/v1/auth/oidc/providers",
+    "method": "GET",
+    "path": "/api/v1/auth/oidc/providers",
+    "auth": "none",
+    "expect_status": 200,
+    "expect_array_length": 0
+  },
+  {
+    "name": "oidc_all_providers_empty",
+    "upstream_route": "GET /api/v1/auth/oidc/providers/all",
+    "method": "GET",
+    "path": "/api/v1/auth/oidc/providers/all",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_array_length": 0
+  },
+  {
+    "name": "oidc_links_empty",
+    "upstream_route": "GET /api/v1/auth/oidc/links",
+    "method": "GET",
+    "path": "/api/v1/auth/oidc/links",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_array_length": 0
+  },
+  {
+    "name": "long_lived_tokens_empty",
+    "upstream_route": "GET /api/v1/auth/tokens",
+    "method": "GET",
+    "path": "/api/v1/auth/tokens",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_array_length": 0
+  },
+  {
+    "name": "long_lived_tokens_all_empty",
+    "upstream_route": "GET /api/v1/auth/tokens/all",
+    "method": "GET",
+    "path": "/api/v1/auth/tokens/all",
+    "auth": "bearer",
+    "expect_status": 200,
+    "expect_array_length": 0
+  },
+  {
+    "name": "ldap_test_unconfigured",
+    "upstream_route": "POST /api/v1/auth/ldap/test",
+    "method": "POST",
+    "path": "/api/v1/auth/ldap/test",
+    "auth": "bearer",
+    "payload": {},
+    "expect_status": 200,
+    "expect_values": {
+      "success": false,
+      "message": "LDAP server URL is not configured"
+    }
+  },
+  {
+    "name": "ldap_search_disabled",
+    "upstream_route": "GET /api/v1/auth/ldap/search",
+    "method": "GET",
+    "path": "/api/v1/auth/ldap/search?q=al",
+    "auth": "bearer",
+    "expect_status": 400,
+    "expect_values": {
+      "detail": "LDAP is not enabled"
+    }
+  },
+  {
+    "name": "ldap_provision_disabled",
+    "upstream_route": "POST /api/v1/auth/ldap/provision",
+    "method": "POST",
+    "path": "/api/v1/auth/ldap/provision",
+    "auth": "bearer",
+    "payload": {
+      "username": "alice"
+    },
+    "expect_status": 400,
+    "expect_values": {
+      "detail": "LDAP is not enabled"
+    }
   }
 ]

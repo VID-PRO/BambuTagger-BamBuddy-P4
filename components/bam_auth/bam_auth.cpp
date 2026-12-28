@@ -290,8 +290,56 @@ bool create_auth_schema_locked() {
       "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
       "CREATE INDEX IF NOT EXISTS ix_user_otp_codes_user_id ON user_otp_codes (user_id);",
 
-      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '26') "
-      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 26 THEN '26' ELSE value END;",
+      // Phase-1e rest: OIDC providers/links + long-lived camera tokens.
+      "CREATE TABLE IF NOT EXISTS oidc_providers ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+      "name VARCHAR(100) NOT NULL UNIQUE, "
+      "issuer_url VARCHAR(500) NOT NULL, "
+      "client_id VARCHAR(255) NOT NULL, "
+      "client_secret VARCHAR(512) NOT NULL, "
+      "scopes VARCHAR(500) NOT NULL DEFAULT 'openid email profile', "
+      "is_enabled BOOLEAN DEFAULT 1, "
+      "auto_create_users BOOLEAN DEFAULT 0, "
+      "auto_link_existing_accounts BOOLEAN DEFAULT 0, "
+      "email_claim VARCHAR(64) DEFAULT 'email', "
+      "require_email_verified BOOLEAN DEFAULT 1, "
+      "group_claim VARCHAR(64) DEFAULT 'groups', "
+      "group_mapping JSON DEFAULT '{}', "
+      "icon_url TEXT, "
+      "icon_data BLOB, "
+      "icon_content_type VARCHAR(20), "
+      "icon_etag VARCHAR(64), "
+      "default_group_id INTEGER, "
+      "is_autologin BOOLEAN DEFAULT 0, "
+      "autologin_remember BOOLEAN DEFAULT 0, "
+      "is_env_managed BOOLEAN DEFAULT 0, "
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+      "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+      "CREATE TABLE IF NOT EXISTS user_oidc_links ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+      "user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE, "
+      "provider_id INTEGER NOT NULL REFERENCES oidc_providers (id) ON DELETE CASCADE, "
+      "provider_user_id VARCHAR(255), "
+      "provider_email VARCHAR(255), "
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
+      "UNIQUE (provider_id, provider_user_id), "
+      "UNIQUE (user_id, provider_id));",
+      "CREATE TABLE IF NOT EXISTS long_lived_tokens ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+      "user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE, "
+      "name VARCHAR(100) NOT NULL, "
+      "lookup_prefix VARCHAR(8) NOT NULL, "
+      "secret_hash VARCHAR(255) NOT NULL, "
+      "scope VARCHAR(32) NOT NULL DEFAULT 'camera_stream', "
+      "expires_at DATETIME NOT NULL, "
+      "last_used_at DATETIME, "
+      "revoked_at DATETIME, "
+      "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);",
+      "CREATE INDEX IF NOT EXISTS ix_long_lived_tokens_user_id ON long_lived_tokens (user_id);",
+      "CREATE INDEX IF NOT EXISTS ix_long_lived_tokens_lookup_prefix ON long_lived_tokens (lookup_prefix);",
+
+      "INSERT INTO bam_meta (key, value) VALUES ('schema_version', '28') "
+      "ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 28 THEN '28' ELSE value END;",
   };
   for (const char *sql : stmts) {
     if (!exec_sql_locked(sql)) return false;
@@ -419,20 +467,38 @@ cJSON *bam_auth_advanced_status_json(void) {
   bool advanced = false;
   bool smtp_configured = false;
   bool local_login_enabled = true;
+  bool has_autologin = false;
+  int64_t autologin_id = 0;
+  bool autologin_remember = false;
   if (s_initialized) {
     DbLock lock;
     advanced = advanced_auth_enabled_locked();
     std::string host;
     if (setting_get_locked("smtp_host", host)) smtp_configured = !trim_copy(host).empty();
     local_login_enabled = setting_bool_locked("local_login_enabled", true);
+    sqlite3 *db = bam_storage_db();
+    sqlite3_stmt *st = nullptr;
+    if (db != nullptr &&
+        sqlite3_prepare_v2(db,
+                           "SELECT id, autologin_remember FROM oidc_providers WHERE is_autologin = 1 AND "
+                           "is_enabled = 1 ORDER BY id LIMIT 1;",
+                           -1, &st, nullptr) == SQLITE_OK) {
+      if (sqlite3_step(st) == SQLITE_ROW) {
+        has_autologin = true;
+        autologin_id = sqlite3_column_int64(st, 0);
+        autologin_remember = sqlite3_column_int(st, 1) != 0;
+      }
+      sqlite3_finalize(st);
+    }
   }
   cJSON *obj = cJSON_CreateObject();
   if (obj == nullptr) return nullptr;
   cJSON_AddBoolToObject(obj, "advanced_auth_enabled", advanced);
   cJSON_AddBoolToObject(obj, "smtp_configured", smtp_configured);
   cJSON_AddBoolToObject(obj, "local_login_enabled", local_login_enabled);
-  cJSON_AddNullToObject(obj, "autologin_provider_id");
-  cJSON_AddBoolToObject(obj, "autologin_remember", false);
+  if (has_autologin) cJSON_AddNumberToObject(obj, "autologin_provider_id", static_cast<double>(autologin_id));
+  else cJSON_AddNullToObject(obj, "autologin_provider_id");
+  cJSON_AddBoolToObject(obj, "autologin_remember", autologin_remember);
   return obj;
 }
 

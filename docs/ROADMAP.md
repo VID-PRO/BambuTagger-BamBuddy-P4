@@ -77,8 +77,17 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
       10-minute codes (`user_otp_codes`, schema v26 / 43 tables), admin 2FA reset clearing both
       factors, TOTP secret Fernet-compatible encryption at rest (`.mfa_encryption_key`, boot
       migration) and `/auth/encryption-status`; simulator parity + `tests/test_simulator_auth_email.py`
-- [ ] Auth/identity follow-ups still open: LDAP/OIDC providers and SSO flows, long-lived
-      camera tokens, background auth/token pruning tasks.
+- [x] **OIDC provider management, LDAP settings/test & long-lived camera tokens**
+      (schema v28 / 50 tables, `docs/AUTH.md`): OIDC provider CRUD (public/all listings,
+      encrypted `client_secret` via Fernet, scopes/claim/group-mapping validation, at most one
+      enabled autologin provider, links list/remove, deferred authorize/callback/exchange 503),
+      LDAP settings keys in `/api/v1/settings` (bind password write-only) + `/auth/ldap/test`
+      TCP connectivity probe + explicit deferred search/provision, long-lived camera tokens
+      (`POST/GET /auth/tokens`, `/tokens/all`, `DELETE /auth/tokens/{id}`, `bblt_<prefix>_<secret>`,
+      PBKDF2-hashed, 365-day cap, scopes camera_stream/camwall/overlay, verify helper) in
+      firmware + simulator; `tests/test_simulator_oidc_ldap_tokens.py`
+- [ ] Auth/identity follow-ups still open: LDAP directory search/provision + LDAP/OIDC login
+      flows (need live directory/IdP), notification HTTP transports on P4/live dispatch.
  from `upstream/routes.json` and an API conformance
       harness against upstream fixtures (simulator covers health/settings/auth/admin APIs).
 - [ ] Native host-side C++ tests for storage/auth logic (current host tests cover the Python
@@ -682,7 +691,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
 ## Next immediate steps
 
 1. Flash and verify the Phase-2c-slice firmware on the board: SD mount (GPIO45), Ethernet IP101 link
-   (address 1, reset 51), SQLite DB creation on SD (schema v27 / 47 tables), settings + auth
+   (address 1, reset 51), SQLite DB creation on SD (schema v28 / 50 tables), settings + auth
    persistence across reboot, PBKDF2 login/API-key/TOTP timing, permission gate with real JWTs,
    domain CRUD (printers/spools/filaments/assignments/printer locations), 3MF archive upload +
    thumbnail serving, queue create/PATCH/reorder over HTTP, library upload/list/PUT/trash and

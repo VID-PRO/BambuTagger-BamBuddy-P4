@@ -125,6 +125,16 @@ SETTINGS_SPEC: dict[str, tuple] = {
     "ams_humidity_good": ("int", 40, 0, 100),
     "ams_humidity_fair": ("int", 60, 0, 100),
     "language": ("string", "en", 16),
+    "ldap_enabled": ("bool", False),
+    "ldap_server_url": ("string", "", 500),
+    "ldap_bind_dn": ("string", "", 255),
+    "ldap_bind_password": ("string", "", 256),
+    "ldap_search_base": ("string", "", 255),
+    "ldap_user_filter": ("string", "(sAMAccountName={username})", 255),
+    "ldap_security": ("enum", "starttls", ["starttls", "ldaps"]),
+    "ldap_auto_provision": ("bool", False),
+    "ldap_default_group": ("string", "", 100),
+    "ldap_group_mapping": ("string", "", 2000),
 }
 
 SETTINGS_SCHEMA = """
@@ -948,6 +958,58 @@ CREATE TABLE IF NOT EXISTS user_email_preferences (
 );
 INSERT INTO bam_meta (key, value) VALUES ('schema_version', '27')
   ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 27 THEN '27' ELSE value END;
+-- Phase 1e rest: OIDC providers/links + long-lived camera tokens, schema_version -> '28'
+CREATE TABLE IF NOT EXISTS oidc_providers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(100) NOT NULL UNIQUE,
+  issuer_url VARCHAR(500) NOT NULL,
+  client_id VARCHAR(255) NOT NULL,
+  client_secret VARCHAR(512) NOT NULL,
+  scopes VARCHAR(500) NOT NULL DEFAULT 'openid email profile',
+  is_enabled BOOLEAN DEFAULT 1,
+  auto_create_users BOOLEAN DEFAULT 0,
+  auto_link_existing_accounts BOOLEAN DEFAULT 0,
+  email_claim VARCHAR(64) DEFAULT 'email',
+  require_email_verified BOOLEAN DEFAULT 1,
+  group_claim VARCHAR(64) DEFAULT 'groups',
+  group_mapping JSON DEFAULT '{}',
+  icon_url TEXT,
+  icon_data BLOB,
+  icon_content_type VARCHAR(20),
+  icon_etag VARCHAR(64),
+  default_group_id INTEGER,
+  is_autologin BOOLEAN DEFAULT 0,
+  autologin_remember BOOLEAN DEFAULT 0,
+  is_env_managed BOOLEAN DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS user_oidc_links (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  provider_id INTEGER NOT NULL REFERENCES oidc_providers (id) ON DELETE CASCADE,
+  provider_user_id VARCHAR(255),
+  provider_email VARCHAR(255),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (provider_id, provider_user_id),
+  UNIQUE (user_id, provider_id)
+);
+CREATE TABLE IF NOT EXISTS long_lived_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  name VARCHAR(100) NOT NULL,
+  lookup_prefix VARCHAR(8) NOT NULL,
+  secret_hash VARCHAR(255) NOT NULL,
+  scope VARCHAR(32) NOT NULL DEFAULT 'camera_stream',
+  expires_at DATETIME NOT NULL,
+  last_used_at DATETIME,
+  revoked_at DATETIME,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_long_lived_tokens_user_id ON long_lived_tokens (user_id);
+CREATE INDEX IF NOT EXISTS ix_long_lived_tokens_lookup_prefix ON long_lived_tokens (lookup_prefix);
+INSERT INTO bam_meta (key, value) VALUES ('schema_version', '28')
+  ON CONFLICT(key) DO UPDATE SET value = CASE WHEN CAST(value AS INTEGER) < 28 THEN '28' ELSE value END;
 """
 
 STATE: dict[str, object] = {}
@@ -1495,12 +1557,20 @@ def auth_advanced_status() -> dict:
         return defaults
     con = db_connect()
     try:
+        auto = None
+        try:
+            auto = con.execute(
+                "SELECT id, autologin_remember FROM oidc_providers "
+                "WHERE is_autologin = 1 AND is_enabled = 1 ORDER BY id LIMIT 1"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            auto = None
         return {
             "advanced_auth_enabled": _setting_bool(con, "advanced_auth_enabled", False),
             "smtp_configured": get_smtp_settings(con) is not None,
             "local_login_enabled": _setting_bool(con, "local_login_enabled", True),
-            "autologin_provider_id": None,
-            "autologin_remember": False,
+            "autologin_provider_id": int(auto["id"]) if auto is not None else None,
+            "autologin_remember": bool(auto["autologin_remember"]) if auto is not None else False,
         }
     finally:
         con.close()
@@ -19679,6 +19749,8 @@ def get_settings() -> dict[str, object]:
         pass
     finally:
         con.close()
+    # Write-only secret: never return the stored LDAP bind password.
+    out["ldap_bind_password"] = ""
     return out
 
 
@@ -19725,6 +19797,8 @@ def apply_settings(patch: object) -> str | None:
     for key, value in patch.items():
         if key not in SETTINGS_SPEC:
             continue  # partial Phase-1 subset: ignore not-yet-ported settings
+        if key == "ldap_bind_password" and value == "":
+            continue  # empty field keeps the stored password
         stored, err = validate_setting(key, value)
         if err:
             return err
@@ -21466,6 +21540,576 @@ def _sweeper_loop() -> None:
             pass
 
 
+# ---- Phase 1e rest: OIDC providers, LDAP test & long-lived tokens ----------
+
+OIDC_DEFAULT_SCOPES = "openid email profile"
+LLT_SCOPES = ("camera_stream", "camwall", "overlay")
+LLT_MAX_DAYS = 365
+LLT_TOKEN_PREFIX = "bblt_"
+LLT_LOOKUP_LEN = 8
+LLT_SECRET_LEN = 32
+
+
+def _oidc_https_error(url: object, label: str) -> str | None:
+    if not isinstance(url, str) or not url.strip():
+        return f"{label} is required"
+    parsed = urlparse(url.strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        return f"{label} must start with https://"
+    host = parsed.hostname.lower()
+    if host == "localhost" or host.endswith(".localhost") or host.startswith("127."):
+        return f"{label} must not point to a private or local address"
+    try:
+        import ipaddress
+        addr = ipaddress.ip_address(host)
+        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast:
+            return f"{label} must not point to a private or local address"
+    except ValueError:
+        pass
+    return None
+
+
+def _oidc_claim_valid(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 64 and re.fullmatch(r"[A-Za-z0-9_.:/-]+", value) is not None
+
+
+def _oidc_row_json(row: sqlite3.Row, public: bool = False) -> dict:
+    has_icon = row["icon_content_type"] is not None
+    if public:
+        return {"id": int(row["id"]), "name": row["name"], "has_icon": has_icon,
+                "is_autologin": bool(row["is_autologin"])}
+    try:
+        mapping = json.loads(row["group_mapping"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        mapping = {}
+    if not isinstance(mapping, dict):
+        mapping = {}
+    return {
+        "id": int(row["id"]), "name": row["name"], "issuer_url": row["issuer_url"],
+        "client_id": row["client_id"], "scopes": row["scopes"],
+        "is_enabled": bool(row["is_enabled"]), "auto_create_users": bool(row["auto_create_users"]),
+        "auto_link_existing_accounts": bool(row["auto_link_existing_accounts"]),
+        "email_claim": row["email_claim"], "require_email_verified": bool(row["require_email_verified"]),
+        "group_claim": row["group_claim"], "group_mapping": mapping,
+        "icon_url": row["icon_url"], "default_group_id": row["default_group_id"],
+        "is_autologin": bool(row["is_autologin"]), "autologin_remember": bool(row["autologin_remember"]),
+        "is_env_managed": False, "has_icon": has_icon,
+    }
+
+
+def _oidc_validate_groups(con: sqlite3.Connection, values: dict) -> tuple[int, dict] | None:
+    default_group = values.get("default_group_id")
+    if default_group is not None:
+        if not _is_int(default_group):
+            return 422, {"detail": "Invalid request"}
+        if con.execute("SELECT 1 FROM groups WHERE id = ?", (int(default_group),)).fetchone() is None:
+            return 422, {"detail": "default_group_id references a non-existent group"}
+    mapping = values.get("group_mapping")
+    if mapping is not None:
+        if not isinstance(mapping, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in mapping.items()):
+            return 422, {"detail": "Invalid request"}
+        if mapping:
+            names = sorted(set(mapping.values()))
+            marks = ",".join("?" for _ in names)
+            found = {r["name"] for r in con.execute(f"SELECT name FROM groups WHERE name IN ({marks})", names)}
+            missing = sorted(set(names) - found)
+            if missing:
+                return 422, {"detail": "group_mapping references non-existent groups: " + ", ".join(missing)}
+    return None
+
+
+def _oidc_parse(payload: object, con: sqlite3.Connection, existing: dict | None = None) -> tuple[dict | None, tuple[int, dict] | None]:
+    if not isinstance(payload, dict):
+        return None, (422, {"detail": "Invalid request"})
+    partial = existing is not None
+    values: dict[str, object] = {}
+    def req_str(key: str, max_len: int, required_create: bool = True) -> tuple[str | None, tuple[int, dict] | None]:
+        if key in payload and payload[key] is not None:
+            val = payload[key]
+            if not isinstance(val, str) or not (1 <= len(val) <= max_len):
+                return None, (422, {"detail": "Invalid request"})
+            return val, None
+        if not partial and required_create:
+            return None, (422, {"detail": "Invalid request"})
+        if existing is not None:
+            return existing.get(key), None
+        return None, None
+    name, err = req_str("name", 100)
+    if err: return None, err
+    if name is not None:
+        values["name"] = name
+    issuer, err = req_str("issuer_url", 500)
+    if err: return None, err
+    if "issuer_url" in payload or issuer is not None:
+        if issuer is not None and not partial:
+            problem = _oidc_https_error(issuer, "issuer_url")
+            if problem: return None, (422, {"detail": problem})
+            values["issuer_url"] = issuer.rstrip("/")
+        elif "issuer_url" in payload and payload["issuer_url"] is not None:
+            problem = _oidc_https_error(issuer, "issuer_url")
+            if problem: return None, (422, {"detail": problem})
+            values["issuer_url"] = str(issuer).rstrip("/")
+    client_id, err = req_str("client_id", 256)
+    if err: return None, err
+    if client_id is not None:
+        values["client_id"] = client_id
+    if "client_secret" in payload and payload["client_secret"] is not None:
+        secret = payload["client_secret"]
+        if not isinstance(secret, str) or not (1 <= len(secret) <= 512):
+            return None, (422, {"detail": "Invalid request"})
+        values["client_secret"] = mfa_encrypt(secret)
+    elif not partial:
+        return None, (422, {"detail": "Invalid request"})
+    if "scopes" in payload and payload["scopes"] is not None:
+        scopes = payload["scopes"]
+        if not isinstance(scopes, str) or len(scopes) > 256 or "openid" not in scopes.split():
+            return None, (422, {"detail": "scopes must include 'openid'"})
+        values["scopes"] = scopes
+    elif not partial:
+        values["scopes"] = OIDC_DEFAULT_SCOPES
+    for key, default in (("is_enabled", True), ("auto_create_users", False),
+                         ("auto_link_existing_accounts", False), ("require_email_verified", True),
+                         ("is_autologin", False), ("autologin_remember", False)):
+        if key in payload and payload[key] is not None:
+            if not isinstance(payload[key], bool):
+                return None, (422, {"detail": "Invalid request"})
+            values[key] = payload[key]
+        elif not partial:
+            values[key] = default
+    if "email_claim" in payload and payload["email_claim"] is not None:
+        if not _oidc_claim_valid(payload["email_claim"]):
+            return None, (422, {"detail": "Invalid request"})
+        values["email_claim"] = payload["email_claim"]
+    elif not partial:
+        values["email_claim"] = "email"
+    if "group_claim" in payload and payload["group_claim"] is not None:
+        if not _oidc_claim_valid(payload["group_claim"]):
+            return None, (422, {"detail": "Invalid request"})
+        values["group_claim"] = payload["group_claim"]
+    elif not partial:
+        values["group_claim"] = "groups"
+    if "group_mapping" in payload and payload["group_mapping"] is not None:
+        if not isinstance(payload["group_mapping"], dict):
+            return None, (422, {"detail": "Invalid request"})
+        values["group_mapping"] = payload["group_mapping"]
+    elif not partial:
+        values["group_mapping"] = {}
+    if "icon_url" in payload:
+        icon_url = payload["icon_url"]
+        if icon_url is None:
+            values["icon_url"] = None
+        else:
+            problem = _oidc_https_error(icon_url, "icon URL")
+            if problem: return None, (422, {"detail": problem})
+            values["icon_url"] = icon_url
+    elif not partial:
+        values["icon_url"] = None
+    if "default_group_id" in payload:
+        dg = payload["default_group_id"]
+        if dg is not None and not _is_int(dg):
+            return None, (422, {"detail": "Invalid request"})
+        values["default_group_id"] = int(dg) if dg is not None else None
+    elif not partial:
+        values["default_group_id"] = None
+    effective_auto_link = values.get("auto_link_existing_accounts", existing.get("auto_link_existing_accounts") if existing else False)
+    effective_email_claim = values.get("email_claim", existing.get("email_claim") if existing else "email")
+    effective_verified = values.get("require_email_verified", existing.get("require_email_verified") if existing else True)
+    if effective_auto_link and effective_email_claim == "email" and not effective_verified:
+        return None, (422, {"detail": "auto_link_existing_accounts with the email claim requires require_email_verified=true"})
+    group_err = _oidc_validate_groups(con, values)
+    if group_err:
+        return None, group_err
+    return values, None
+
+
+def _oidc_get_row(con: sqlite3.Connection, provider_id: int) -> sqlite3.Row | None:
+    return con.execute("SELECT * FROM oidc_providers WHERE id = ?", (provider_id,)).fetchone()
+
+
+def oidc_public_providers() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute("SELECT * FROM oidc_providers WHERE is_enabled = 1 ORDER BY id").fetchall()
+        return 200, [_oidc_row_json(r, public=True) for r in rows]
+    finally:
+        con.close()
+
+
+def oidc_all_providers() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute("SELECT * FROM oidc_providers ORDER BY id").fetchall()
+        return 200, [_oidc_row_json(r) for r in rows]
+    finally:
+        con.close()
+
+
+def oidc_provider_create(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        values, err = _oidc_parse(payload, con)
+        if err:
+            return err
+        try:
+            cur = con.execute(
+                "INSERT INTO oidc_providers (name, issuer_url, client_id, client_secret, scopes, is_enabled, "
+                "auto_create_users, auto_link_existing_accounts, email_claim, require_email_verified, group_claim, "
+                "group_mapping, icon_url, default_group_id, is_autologin, autologin_remember, is_env_managed, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, "
+                "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                (values["name"], values["issuer_url"], values["client_id"], values["client_secret"],
+                 values["scopes"], 1 if values["is_enabled"] else 0, 1 if values["auto_create_users"] else 0,
+                 1 if values["auto_link_existing_accounts"] else 0, values["email_claim"],
+                 1 if values["require_email_verified"] else 0, values["group_claim"],
+                 json.dumps(values["group_mapping"], separators=(",", ":")), values["icon_url"],
+                 values["default_group_id"], 1 if values["is_autologin"] else 0,
+                 1 if values["autologin_remember"] else 0),
+            )
+            pid = int(cur.lastrowid)
+            if values["is_autologin"]:
+                con.execute("UPDATE oidc_providers SET is_autologin = 0 WHERE id != ?", (pid,))
+            con.commit()
+        except sqlite3.IntegrityError:
+            return 409, {"detail": "An OIDC provider with this name already exists"}
+        return 201, _oidc_row_json(_oidc_get_row(con, pid))
+    finally:
+        con.close()
+
+
+def oidc_provider_update(provider_id: int, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _oidc_get_row(con, provider_id)
+        if row is None:
+            return 404, {"detail": "Provider not found"}
+        existing = _oidc_row_json(row)
+        values, err = _oidc_parse(payload, con, existing)
+        if err:
+            return err
+        if values:
+            sets = ", ".join(f"{key} = ?" for key in values)
+            args: list[object] = []
+            for key, val in values.items():
+                if key == "group_mapping":
+                    val = json.dumps(val, separators=(",", ":"))
+                elif isinstance(val, bool):
+                    val = 1 if val else 0
+                args.append(val)
+            args.append(provider_id)
+            try:
+                con.execute(f"UPDATE oidc_providers SET {sets}, updated_at = CURRENT_TIMESTAMP WHERE id = ?", args)
+                if values.get("is_autologin"):
+                    con.execute("UPDATE oidc_providers SET is_autologin = 0 WHERE id != ?", (provider_id,))
+                con.commit()
+            except sqlite3.IntegrityError:
+                return 409, {"detail": "An OIDC provider with this name already exists"}
+        return 200, _oidc_row_json(_oidc_get_row(con, provider_id))
+    finally:
+        con.close()
+
+
+def oidc_provider_delete(provider_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = _oidc_get_row(con, provider_id)
+        if row is None:
+            return 404, {"detail": "Provider not found"}
+        con.execute("DELETE FROM user_oidc_links WHERE provider_id = ?", (provider_id,))
+        con.execute("DELETE FROM oidc_providers WHERE id = ?", (provider_id,))
+        con.commit()
+        return 200, {"message": "Provider deleted successfully"}
+    finally:
+        con.close()
+
+
+def oidc_links_list(user: dict) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        rows = con.execute(
+            "SELECT l.id, l.provider_id, p.name AS provider_name, l.provider_email, l.created_at "
+            "FROM user_oidc_links l LEFT JOIN oidc_providers p ON p.id = l.provider_id "
+            "WHERE l.user_id = ? ORDER BY l.id", (user["id"],)
+        ).fetchall()
+        return 200, [{"id": int(r["id"]), "provider_id": int(r["provider_id"]),
+                      "provider_name": r["provider_name"] or "<deleted>",
+                      "provider_email": r["provider_email"], "created_at": _iso(r["created_at"])} for r in rows]
+    finally:
+        con.close()
+
+
+def oidc_link_remove(user: dict, provider_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT id FROM user_oidc_links WHERE user_id = ? AND provider_id = ?",
+                          (user["id"], provider_id)).fetchone()
+        if row is None:
+            return 404, {"detail": "OIDC link not found"}
+        if user.get("auth_source") == "oidc" and not user.get("password_hash"):
+            count = int(con.execute("SELECT COUNT(*) FROM user_oidc_links WHERE user_id = ?",
+                                    (user["id"],)).fetchone()[0])
+            if count <= 1:
+                return 400, {"detail": "This is the only way this account can sign in; it can't be unlinked"}
+        con.execute("DELETE FROM user_oidc_links WHERE id = ?", (int(row["id"]),))
+        con.commit()
+        return 200, {"message": "OIDC link removed"}
+    finally:
+        con.close()
+
+
+def auth_ldap_test(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if payload is not None and not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    form = payload if isinstance(payload, dict) else {}
+    fields = ("ldap_server_url", "ldap_bind_dn", "ldap_bind_password", "ldap_search_base",
+              "ldap_user_filter", "ldap_security")
+    for key, val in form.items():
+        if key in fields and val is not None and not isinstance(val, str):
+            return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        stored = {key: (_setting_get(con, key) or "") for key in fields}
+    finally:
+        con.close()
+    stored.setdefault("ldap_security", "starttls")
+    merged = {"ldap_server_url": stored.get("ldap_server_url", ""),
+              "ldap_bind_dn": stored.get("ldap_bind_dn", ""),
+              "ldap_bind_password": stored.get("ldap_bind_password", ""),
+              "ldap_search_base": stored.get("ldap_search_base", ""),
+              "ldap_user_filter": stored.get("ldap_user_filter", "(sAMAccountName={username})"),
+              "ldap_security": stored.get("ldap_security") or "starttls"}
+    for key in fields:
+        if key in form and form[key] is not None:
+            merged[key] = form[key]
+    incoming_password = form.get("ldap_bind_password")
+    if not isinstance(incoming_password, str) or not incoming_password:
+        if stored.get("ldap_bind_password"):
+            moved = []
+            if merged["ldap_server_url"] != stored.get("ldap_server_url", ""):
+                moved.append("ldap_server_url")
+            if (merged["ldap_security"] or "starttls") != (stored.get("ldap_security") or "starttls"):
+                moved.append("ldap_security")
+            if moved:
+                return 200, {"success": False,
+                             "message": "Enter the LDAP bind password again: " + ", ".join(moved) + " changed"}
+            merged["ldap_bind_password"] = stored["ldap_bind_password"]
+        else:
+            merged["ldap_bind_password"] = ""
+    url = str(merged.get("ldap_server_url") or "").strip()
+    if not url:
+        return 200, {"success": False, "message": "LDAP server URL is not configured"}
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if scheme not in ("ldap", "ldaps") or not host:
+        return 200, {"success": False, "message": "Invalid LDAP server URL"}
+    try:
+        port = parsed.port or (636 if scheme == "ldaps" or str(merged.get("ldap_security")) == "ldaps" else 389)
+    except ValueError:
+        return 200, {"success": False, "message": "Invalid LDAP server URL"}
+    try:
+        with socket.create_connection((host, port), timeout=3):
+            return 200, {"success": True, "message": "LDAP connection successful"}
+    except OSError:
+        return 200, {"success": False, "message": "LDAP connection failed"}
+
+
+def auth_ldap_search(q: str) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if len((q or "").strip()) < 2:
+        return 400, {"detail": "Query must be at least 2 characters"}
+    con = db_connect()
+    try:
+        enabled = _setting_bool(con, "ldap_enabled", False)
+        url = (_setting_get(con, "ldap_server_url") or "").strip()
+    finally:
+        con.close()
+    if not enabled:
+        return 400, {"detail": "LDAP is not enabled"}
+    if not url:
+        return 400, {"detail": "LDAP server URL is not configured"}
+    return 503, {"detail": "LDAP directory search is not implemented on this device yet"}
+
+
+def auth_ldap_provision(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict) or not isinstance(payload.get("username"), str) \
+            or not payload["username"].strip() or len(payload["username"]) > 150:
+        return 422, {"detail": "Invalid request"}
+    con = db_connect()
+    try:
+        enabled = _setting_bool(con, "ldap_enabled", False)
+        url = (_setting_get(con, "ldap_server_url") or "").strip()
+    finally:
+        con.close()
+    if not enabled:
+        return 400, {"detail": "LDAP is not enabled"}
+    if not url:
+        return 400, {"detail": "LDAP server URL is not configured"}
+    return 503, {"detail": "LDAP directory provisioning is not implemented on this device yet"}
+
+
+def _long_lived_token_json(row: sqlite3.Row, plaintext: str | None = None) -> dict:
+    out = {
+        "id": int(row["id"]), "user_id": int(row["user_id"]), "name": row["name"],
+        "scope": row["scope"], "lookup_prefix": row["lookup_prefix"],
+        "created_at": _iso(row["created_at"]), "expires_at": _iso(row["expires_at"]),
+        "last_used_at": _iso(row["last_used_at"]),
+    }
+    if plaintext is not None:
+        out["token"] = plaintext
+    return out
+
+
+def long_lived_token_create(caller: dict | None, payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not caller or not caller.get("auth_enabled") or not caller.get("user_id"):
+        return 403, {"detail": "Long-lived tokens require authentication to be enabled"}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Invalid request"}
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return 400, {"detail": "name is required"}
+    if len(name) > 100:
+        return 422, {"detail": "Invalid request"}
+    days = payload.get("expires_in_days")
+    if not _is_int(days) or int(days) <= 0:
+        return 400, {"detail": "expires_in_days must be a positive integer (max 365; #1108: no infinite tokens)"}
+    if int(days) > LLT_MAX_DAYS:
+        return 400, {"detail": f"expires_in_days exceeds policy maximum of {LLT_MAX_DAYS}"}
+    scope = payload.get("scope", "camera_stream")
+    if scope is None:
+        scope = "camera_stream"
+    if scope not in LLT_SCOPES:
+        return 400, {"detail": f"unsupported scope: {scope!r}"}
+    prefix = secrets.token_hex(4)
+    secret_part = secrets.token_urlsafe(48).replace("_", "").replace("-", "")[:LLT_SECRET_LEN]
+    plaintext = f"{LLT_TOKEN_PREFIX}{prefix}_{secret_part}"
+    expires = _utc_from_epoch(_now() + int(days) * 86400)
+    con = db_connect()
+    try:
+        cur = con.execute(
+            "INSERT INTO long_lived_tokens (user_id, name, lookup_prefix, secret_hash, scope, expires_at, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+            (int(caller["user_id"]), name, prefix, password_hash_create(plaintext), scope, expires))
+        con.commit()
+        row = con.execute("SELECT * FROM long_lived_tokens WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+        return 201, _long_lived_token_json(row, plaintext)
+    finally:
+        con.close()
+
+
+def long_lived_tokens_list(caller: dict | None, target_user_id: int | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not caller or not caller.get("auth_enabled") or not caller.get("user_id"):
+        return 403, {"detail": "Long-lived tokens require authentication to be enabled"}
+    uid = int(caller["user_id"])
+    if target_user_id is None or target_user_id == uid:
+        user_filter = uid
+    elif caller.get("is_admin"):
+        user_filter = target_user_id
+    else:
+        return 403, {"detail": "Only admins can list other users' tokens"}
+    con = db_connect()
+    try:
+        rows = con.execute(
+            "SELECT * FROM long_lived_tokens WHERE user_id = ? AND revoked_at IS NULL "
+            "ORDER BY created_at DESC, id DESC", (user_filter,)).fetchall()
+        return 200, [_long_lived_token_json(r) for r in rows]
+    finally:
+        con.close()
+
+
+def long_lived_tokens_list_all(caller: dict | None) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not caller or not caller.get("auth_enabled") or not caller.get("user_id"):
+        return 403, {"detail": "Auth required"}
+    if not caller.get("is_admin"):
+        return 403, {"detail": "Admin only"}
+    con = db_connect()
+    try:
+        rows = con.execute(
+            "SELECT * FROM long_lived_tokens WHERE revoked_at IS NULL ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+        return 200, [_long_lived_token_json(r) for r in rows]
+    finally:
+        con.close()
+
+
+def long_lived_token_revoke(caller: dict | None, token_id: int) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not caller or not caller.get("auth_enabled") or not caller.get("user_id"):
+        return 403, {"detail": "Auth required"}
+    con = db_connect()
+    try:
+        row = con.execute("SELECT * FROM long_lived_tokens WHERE id = ?", (token_id,)).fetchone()
+        if row is None:
+            return 404, {"detail": "Token not found"}
+        if int(row["user_id"]) != int(caller["user_id"]) and not caller.get("is_admin"):
+            return 403, {"detail": "You can only revoke your own tokens"}
+        if row["revoked_at"] is not None:
+            return 404, {"detail": "Token not found or already revoked"}
+        con.execute("UPDATE long_lived_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?", (token_id,))
+        con.commit()
+        return 204, None
+    finally:
+        con.close()
+
+
+def verify_long_lived_token(token: str, scopes: tuple[str, ...] = LLT_SCOPES) -> dict | None:
+    if not isinstance(token, str) or not token.startswith(LLT_TOKEN_PREFIX):
+        return None
+    rest = token[len(LLT_TOKEN_PREFIX):]
+    if rest.find("_") != LLT_LOOKUP_LEN:
+        return None
+    prefix = rest[:LLT_LOOKUP_LEN]
+    if not STATE.get("sd_mounted"):
+        return None
+    con = db_connect()
+    try:
+        marks = ",".join("?" for _ in scopes)
+        rows = con.execute(
+            f"SELECT * FROM long_lived_tokens WHERE lookup_prefix = ? AND scope IN ({marks}) "
+            "AND revoked_at IS NULL", (prefix, *scopes)).fetchall()
+        now_sql = _utc_from_epoch(_now())
+        for row in rows:
+            if str(row["expires_at"] or "") <= now_sql:
+                continue
+            if not password_hash_verify(token, row["secret_hash"]):
+                continue
+            last = row["last_used_at"]
+            if not last or _dt_epoch(last) is None or _now() - int(_dt_epoch(last)) >= 60:
+                con.execute("UPDATE long_lived_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            (int(row["id"]),))
+                con.commit()
+                row = con.execute("SELECT * FROM long_lived_tokens WHERE id = ?", (int(row["id"]),)).fetchone()
+            return dict(row)
+        return None
+    finally:
+        con.close()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "BamBuddy-P4-Sim/0.1"
 
@@ -21788,17 +22432,112 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, auth_ldap_status())
                 return True
             if path == "/api/v1/auth/oidc/providers":
-                self._json(200, [])
+                self._result(*oidc_public_providers())
                 return True
             if path == "/api/v1/auth/oidc/providers/all":
                 res = self._authorize(("settings:read",))
                 if not res["allowed"]:
                     self._send_gate_failure(res)
                     return True
-                self._json(200, [])
+                self._result(*oidc_all_providers())
+                return True
+            if path == "/api/v1/auth/oidc/links":
+                user, err = _require_jwt_user(auth)
+                if err:
+                    self._json(401, {"detail": err[1]}, err[2])
+                    return True
+                self._result(*oidc_links_list(user))
+                return True
+            if path.startswith("/api/v1/auth/oidc/authorize/"):
+                self._error(503, "OIDC login is not implemented on this device yet")
+                return True
+            if path == "/api/v1/auth/oidc/callback":
+                self._error(503, "OIDC login is not implemented on this device yet")
+                return True
+            if path == "/api/v1/auth/ldap/search":
+                res = self._authorize(("users:create",), require_admin=True)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                q = ""
+                for part in urlparse(self.path).query.split("&"):
+                    key, _, value = part.partition("=")
+                    if unquote(key) == "q":
+                        q = unquote(value)
+                self._result(*auth_ldap_search(q))
+                return True
+            if path == "/api/v1/auth/tokens":
+                res = self._authorize(("camera:view",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                target = None
+                for part in urlparse(self.path).query.split("&"):
+                    key, _, value = part.partition("=")
+                    if unquote(key) == "user_id":
+                        if not value.isdigit():
+                            self._error(422, "Invalid request")
+                            return True
+                        target = int(value)
+                self._result(*long_lived_tokens_list(res["caller"], target))
+                return True
+            if path == "/api/v1/auth/tokens/all":
+                res = self._authorize(("camera:view",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*long_lived_tokens_list_all(res["caller"]))
+                return True
+            if path.startswith("/api/v1/auth/oidc/providers/") and path.endswith("/icon"):
+                self._error(404, "No icon")
+                return True
+        if self.command == "PUT":
+            segs = [s for s in path.split("/") if s]
+            if len(segs) == 6 and segs[:4] == ["api", "v1", "auth", "oidc"] and segs[4] == "providers" \
+                    and segs[5].isdigit():
+                res = self._authorize(("settings:update",), require_admin=True)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*oidc_provider_update(int(segs[5]), payload))
                 return True
         if self.command == "DELETE":
             segs = [s for s in path.split("/") if s]
+            if len(segs) == 5 and segs[:4] == ["api", "v1", "auth", "tokens"] and segs[4].isdigit():
+                res = self._authorize(("camera:view",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*long_lived_token_revoke(res["caller"], int(segs[4])))
+                return True
+            if len(segs) == 6 and segs[:4] == ["api", "v1", "auth", "oidc"] and segs[4] == "links" \
+                    and segs[5].isdigit():
+                user, err = _require_jwt_user(auth)
+                if err:
+                    self._json(401, {"detail": err[1]}, err[2])
+                    return True
+                self._result(*oidc_link_remove(user, int(segs[5])))
+                return True
+            if len(segs) == 6 and segs[:4] == ["api", "v1", "auth", "oidc"] and segs[4] == "providers" \
+                    and segs[5].isdigit():
+                res = self._authorize(("settings:update",), require_admin=True)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(*oidc_provider_delete(int(segs[5])))
+                return True
+            if len(segs) == 7 and segs[:4] == ["api", "v1", "auth", "oidc"] and segs[4] == "providers" \
+                    and segs[5].isdigit() and segs[6] == "icon":
+                res = self._authorize(("settings:update",), require_admin=True)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                self._result(204, None)
+                return True
             if len(segs) == 6 and segs[:4] == ["api", "v1", "auth", "2fa"] and segs[4] == "admin" \
                     and segs[5].isdigit():
                 payload: object = {}
@@ -21830,6 +22569,60 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/v1/auth/media-token":
                 status, body, www = auth_media_token(auth, self.headers.get("X-API-Key"))
                 self._json(status, body, www)
+                return True
+            if path == "/api/v1/auth/oidc/providers":
+                res = self._authorize(("settings:update",), require_admin=True)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*oidc_provider_create(payload))
+                return True
+            if path in ("/api/v1/auth/oidc/exchange", "/api/v1/auth/oidc/callback"):
+                self._error(503, "OIDC login is not implemented on this device yet")
+                return True
+            if path == "/api/v1/auth/tokens":
+                res = self._authorize(("camera:view",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*long_lived_token_create(res["caller"], payload))
+                return True
+            if path == "/api/v1/auth/ldap/test":
+                res = self._authorize(("settings:update",), require_admin=True)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    payload_ldap: object = {}
+                else:
+                    payload_ldap, err = self._read_json()
+                    if err:
+                        self._error(400, err)
+                        return True
+                self._result(*auth_ldap_test(payload_ldap))
+                return True
+            if path == "/api/v1/auth/ldap/provision":
+                res = self._authorize(("users:create",), require_admin=True)
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*auth_ldap_provision(payload))
                 return True
             if path == "/api/v1/auth/smtp/test":
                 res = self._authorize(("settings:update",), require_admin=True)
@@ -27436,6 +28229,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_settings_update(self, method: str) -> None:
         path = urlparse(self.path).path
+        if method == "PUT" and path.startswith("/api/v1/auth/") and self._auth_endpoint(path):
+            return
         if path in ("/api/v1/settings", "/api/v1/settings/"):
             res = self._authorize(("settings:update",))
             if not res["allowed"]:

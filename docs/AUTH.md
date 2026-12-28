@@ -249,14 +249,14 @@ with `401 Could not validate credentials`).
   version for the same URI) and URIs longer than 287 bytes (very long usernames after
   percent-encoding) exceed version 12-M, leaving `qr_code_b64` empty. The extra field
   `otpauth_uri` is always returned as a fallback.
-- **SPA compatibility defaults:** `GET /api/v1/auth/advanced-auth/status` reports
+- **SPA compatibility / status:** `GET /api/v1/auth/advanced-auth/status` reports
   `advanced_auth_enabled`, `smtp_configured` (full SMTP settings present), `local_login_enabled`
-  and the OIDC autologin fields (`null`/`false` until the OIDC slice); `GET
-  /api/v1/auth/ldap/status` returns `{ldap_enabled, ldap_configured}` (from
-  `ldap_enabled`/`ldap_server_url`); and `GET /api/v1/auth/oidc/providers` /
-  `/oidc/providers/all` (the latter gated by `settings:read`) still return `[]`.
-- **LDAP / OIDC / WebAuthn** are not implemented (LDAP/OIDC routes other than the status
-  stubs remain unported). Email OTP 2FA is implemented, see the Phase-1e-rest section below.
+  and the active OIDC autologin provider (`autologin_provider_id`, `autologin_remember` from
+  the first enabled provider with `is_autologin=true`); `GET /api/v1/auth/ldap/status` returns
+  `{ldap_enabled, ldap_configured}` (from `ldap_enabled`/`ldap_server_url`).
+- **LDAP/OIDC login flows / WebAuthn** remain deferred (OIDC provider CRUD, links and LDAP
+  settings/test are implemented, see the OIDC/LDAP/tokens section below). Email OTP 2FA is
+  implemented, see the Phase-1e-rest section below.
 - **Admin 2FA reset** (`DELETE /api/v1/auth/2fa/admin/{user_id}`) requires an admin JWT with
   `users:update` (`403` otherwise; API keys are refused by the admin gate) and re-authenticates
   the admin with their own local password in the optional JSON body (`401 Admin password
@@ -328,6 +328,52 @@ Implemented natively in `components/bam_auth/bam_auth_email.cpp` and
   `migration_error_count`. The simulator honours `MFA_ENCRYPTION_KEY` before the key file
   (upstream priority) and uses `cryptography.fernet`; the firmware mirrors the token format
   with mbedTLS.
+
+## Phase 1e rest: OIDC providers, LDAP test & long-lived camera tokens
+
+Implemented in `components/bam_auth/bam_auth_oidc.cpp` (+ LDAP settings keys in
+`components/bam_storage` and the simulator; `tests/test_simulator_oidc_ldap_tokens.py`):
+
+- **OIDC providers** (`GET /api/v1/auth/oidc/providers` public slim list `{id, name, has_icon,
+  is_autologin}` of enabled providers; `GET /auth/oidc/providers/all` gated `settings:read`
+  full list without client_secret; `POST /auth/oidc/providers`, `PUT/DELETE
+  /auth/oidc/providers/{id}` admin + `settings:update`): validates name (unique -> `409`),
+  HTTPS issuer/icon URLs (public hosts only), `scopes` containing `openid`, claim names,
+  `group_mapping`/`default_group_id` against existing groups (`422`), and the auto-link guard
+  (`auto_link_existing_accounts` + `email` claim requires `require_email_verified=true`).
+  `client_secret` is stored Fernet-encrypted (`fernet:` prefix) and never returned; updates
+  without a secret keep the stored one. Setting `is_autologin=true` clears the flag on other
+  providers. `GET /auth/oidc/links` lists the JWT user's linked accounts (`provider_name`
+  `"<deleted>"` for orphans) and `DELETE /auth/oidc/links/{provider_id}` unlinks (refuses the
+  last login path of an OIDC-only account with `400`). Provider icons are not fetched on the
+  device (`has_icon=false`; `GET .../icon` -> `404 No icon`, `DELETE` -> `204`); the login flow
+  endpoints (`/oidc/authorize/{id}`, `/oidc/callback`, `/oidc/exchange`) answer `503 OIDC login
+  is not implemented on this device yet`.
+- **LDAP settings & connection test**: `/api/v1/settings` now exposes `ldap_enabled`,
+  `ldap_server_url`, `ldap_bind_dn`, `ldap_search_base`, `ldap_user_filter`,
+  `ldap_security` (`starttls`/`ldaps`), `ldap_auto_provision`, `ldap_default_group`,
+  `ldap_group_mapping` and write-only `ldap_bind_password` (always returned empty; posting an
+  empty password keeps the stored one). `POST /api/v1/auth/ldap/test` (admin +
+  `settings:update`, optional body overrides saved values) merges form over stored settings,
+  requires re-entering the bind password when `ldap_server_url`/`ldap_security` changes
+  (`200 {"success": false, "message": "Enter the LDAP bind password again: ... changed"}`), and
+  performs a 3-second TCP connectivity probe (`ldap://` port 389, `ldaps://` port 636) answering
+  `{success: true, message: "LDAP connection successful"}` / `LDAP connection failed` /
+  `LDAP server URL is not configured` / `Invalid LDAP server URL`. `GET /auth/ldap/search?q=`
+  (min 2 chars, admin `users:create`) and `POST /auth/ldap/provision` validate
+  enabled/configured state, then return `503 ... not implemented on this device yet` (no LDAP
+  bind/search client or LDAP login on the P4 yet).
+- **Long-lived camera tokens** (`POST/GET /api/v1/auth/tokens`, `GET /auth/tokens/all`,
+  `DELETE /auth/tokens/{id}`, permission `camera:view`; auth must be enabled): body
+  `{name, expires_in_days, scope?}` with positive days `<=365` (no infinite tokens) and scope
+  `camera_stream` (default), `camwall` or `overlay`. Token format
+  `bblt_<8 hex prefix>_<32 alnum>`; only the PBKDF2-SHA256 hash and indexed lookup prefix are
+  stored, plaintext appears once in the create response (`201`). List responses never include
+  the plaintext; own tokens by default, admins may pass `?user_id=` or call `/tokens/all`.
+  Revocation marks `revoked_at` (`204`, idempotent second call -> `404`); owners revoke their own
+  and admins any token. `bam_auth_verify_long_lived_token` / simulator
+  `verify_long_lived_token` check format, scope, revocation, expiry and hash and throttle
+  `last_used_at` updates to once per minute (for future camera stream/snapshot routes).
 
 ## Phase 1e: opaque websocket/media tokens
 
@@ -447,7 +493,7 @@ loss. To keep JWTs, `password_changed_at` and rate limits consistent:
 - Datetimes in SQLite are UTC (`CURRENT_TIMESTAMP` format `YYYY-MM-DD HH:MM:SS`); `/me`
   returns `created_at` with `T` (upstream `isoformat()` style).
 
-## Storage schema (schema v27)
+## Storage schema (schema v28)
 
 `components/bam_auth` creates these upstream-compatible tables (see `docs/STORAGE.md`):
 
@@ -486,10 +532,9 @@ not in the public `/api/v1/settings` subset. Schema v27 adds the Phase-3 notific
 
 ## Not ported yet / known deviations
 
-- **LDAP/OIDC**, long-lived camera-stream tokens, user notification channels, the
-  `/api/v1/ws` endpoint and the remaining media-serving routes (the ws/media token minters and
-  verification helpers are implemented, see Phase 1e above) and the remaining auth sub-routes
-  are deferred to later phases.
+- **LDAP/OIDC login flows** (LDAP bind/search/provision, OIDC authorize/callback/exchange,
+  OIDC icon fetching) and **WebAuthn** remain deferred; live camera/WLED endpoints and
+  notification HTTP transports follow with the hardware connectivity work.
 - `advanced_auth_enabled=true` is rejected by user creation/update/e-mail removal with
   `400 ... not supported yet` / upstream email-required messages; the email-OTP/auto-generated
   password flow is not implemented.

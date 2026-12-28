@@ -339,18 +339,18 @@ esp_err_t auth_ldap_status_get_handler(httpd_req_t *req) {
 }
 
 esp_err_t auth_oidc_public_providers_get_handler(httpd_req_t *req) {
-  cJSON *arr = cJSON_CreateArray();
-  if (arr == nullptr) return send_error_json(req, 500, "out of memory");
-  return send_json_obj(req, arr, 200);
+  int status = 500;
+  cJSON *resp = bam_auth_oidc_public_providers_json(&status);
+  return send_auth_result(req, resp, status, false);
 }
 
 esp_err_t auth_oidc_all_providers_get_handler(httpd_req_t *req) {
   static const char *const perms[] = {"settings:read"};
   esp_err_t send_err = ESP_OK;
   if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
-  cJSON *arr = cJSON_CreateArray();
-  if (arr == nullptr) return send_error_json(req, 500, "out of memory");
-  return send_json_obj(req, arr, 200);
+  int status = 500;
+  cJSON *resp = bam_auth_oidc_all_providers_json(&status);
+  return send_auth_result(req, resp, status, false);
 }
 
 esp_err_t auth_setup_post_handler(httpd_req_t *req) {
@@ -6704,6 +6704,167 @@ esp_err_t user_notifications_preferences_handler(httpd_req_t *req) {
   return send_api_result(req, resp, status, false);
 }
 
+// ---- Phase-1e rest: OIDC providers, LDAP, long-lived tokens ----------------
+
+esp_err_t auth_oidc_provider_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_oidc_provider_create_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_oidc_provider_path_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs =
+      path_segments_after(request_path(req), "/api/v1/auth/oidc/providers");
+  int64_t provider_id = 0;
+  const bool single = segs.size() == 1 && parse_positive_id(segs[0], &provider_id);
+  const bool icon = segs.size() == 2 && parse_positive_id(segs[0], &provider_id) && segs[1] == "icon";
+  if (req->method == HTTP_GET) {
+    if (icon) return send_error_json(req, 404, "No icon");
+    return send_error_json(req, 404, "Not Found");
+  }
+  if (req->method == HTTP_DELETE && icon) {
+    static const char *const perms[] = {"settings:update"};
+    esp_err_t send_err = ESP_OK;
+    if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+    return send_auth_result(req, nullptr, 204, false);
+  }
+  if (!single) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = nullptr;
+  if (req->method == HTTP_PUT) {
+    cJSON *doc = nullptr;
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+    resp = bam_auth_oidc_provider_update_json(provider_id, doc, &status);
+    cJSON_Delete(doc);
+  } else {
+    resp = bam_auth_oidc_provider_delete_json(provider_id, &status);
+  }
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_oidc_links_get_handler(httpd_req_t *req) {
+  const std::string auth = get_header(req, "Authorization");
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_oidc_links_json(auth.c_str(), &status, &www);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_oidc_link_delete_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/auth/oidc/links");
+  int64_t provider_id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &provider_id))) return send_error_json(req, 404, "Not Found");
+  const std::string auth = get_header(req, "Authorization");
+  int status = 500;
+  bool www = false;
+  cJSON *resp = bam_auth_oidc_link_remove_json(auth.c_str(), provider_id, &status, &www);
+  return send_auth_result(req, resp, status, www);
+}
+
+esp_err_t auth_oidc_deferred_handler(httpd_req_t *req) {
+  (void)req;
+  return send_error_json(req, 503, "OIDC login is not implemented on this device yet");
+}
+
+esp_err_t auth_ldap_test_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (req->content_len > 0) {
+    if (!read_json_object(req, &doc, &send_err)) return send_err;
+  }
+  int status = 500;
+  cJSON *resp = bam_auth_ldap_test_json(doc, &status);
+  if (doc != nullptr) cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_ldap_search_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"users:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  std::string q;
+  query_value(req, "q", q);
+  int status = 500;
+  cJSON *resp = bam_auth_ldap_search_json(q.c_str(), &status);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_ldap_provision_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"users:create"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, true, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_ldap_provision_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_tokens_create_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"camera:view"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_tokens_create_json(&caller, doc, &status);
+  cJSON_Delete(doc);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_tokens_list_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"camera:view"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  std::string v;
+  bool has_user = false;
+  int64_t user_id = 0;
+  if (query_value(req, "user_id", v)) {
+    if (!parse_positive_id(v, &user_id)) return send_error_json(req, 422, "Invalid request");
+    has_user = true;
+  }
+  int status = 500;
+  cJSON *resp = bam_auth_tokens_list_json(&caller, has_user, user_id, &status);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_tokens_all_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"camera:view"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_tokens_all_json(&caller, &status);
+  return send_auth_result(req, resp, status, false);
+}
+
+esp_err_t auth_token_revoke_handler(httpd_req_t *req) {
+  const std::vector<std::string> segs = path_segments_after(request_path(req), "/api/v1/auth/tokens");
+  int64_t token_id = 0;
+  if (!(segs.size() == 1 && parse_positive_id(segs[0], &token_id))) return send_error_json(req, 404, "Not Found");
+  static const char *const perms[] = {"camera:view"};
+  bam_auth_caller_t caller = {};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, &caller, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_auth_token_revoke_json(&caller, token_id, &status);
+  return send_auth_result(req, resp, status, false);
+}
+
 esp_err_t register_uri(httpd_handle_t h, const char *uri, httpd_method_t method,
                        esp_err_t (*handler)(httpd_req_t *)) {
   httpd_uri_t u = {};
@@ -6855,7 +7016,7 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   cfg.server_port = BAM_HTTP_PORT;
   cfg.stack_size = 16384;  // auth handlers hash passwords (PBKDF2) and parse JSON
   cfg.lru_purge_enable = true;
-  cfg.max_uri_handlers = 300;  // 230+ routes incl. exact + wildcard aliases
+  cfg.max_uri_handlers = 340;  // 250+ routes incl. exact + wildcard aliases
   cfg.max_open_sockets = 10;  // HTTP + up to 8 realtime /api/v1/ws clients
   esp_err_t err = httpd_start(&s_httpd, &cfg);
   if (err != ESP_OK) {
@@ -7185,6 +7346,24 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
                user_notifications_preferences_handler);
   register_uri(s_httpd, "/api/v1/user-notifications/preferences", HTTP_PUT,
                user_notifications_preferences_handler);
+
+  // Phase-1e rest: OIDC, LDAP and long-lived tokens.
+  register_uri(s_httpd, "/api/v1/auth/oidc/providers", HTTP_POST, auth_oidc_provider_create_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/providers/*", HTTP_PUT, auth_oidc_provider_path_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/providers/*", HTTP_DELETE, auth_oidc_provider_path_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/providers/*", HTTP_GET, auth_oidc_provider_path_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/links", HTTP_GET, auth_oidc_links_get_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/links/*", HTTP_DELETE, auth_oidc_link_delete_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/authorize/*", HTTP_GET, auth_oidc_deferred_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/callback", HTTP_GET, auth_oidc_deferred_handler);
+  register_uri(s_httpd, "/api/v1/auth/oidc/exchange", HTTP_POST, auth_oidc_deferred_handler);
+  register_uri(s_httpd, "/api/v1/auth/ldap/test", HTTP_POST, auth_ldap_test_handler);
+  register_uri(s_httpd, "/api/v1/auth/ldap/search", HTTP_GET, auth_ldap_search_handler);
+  register_uri(s_httpd, "/api/v1/auth/ldap/provision", HTTP_POST, auth_ldap_provision_handler);
+  register_uri(s_httpd, "/api/v1/auth/tokens", HTTP_GET, auth_tokens_list_handler);
+  register_uri(s_httpd, "/api/v1/auth/tokens", HTTP_POST, auth_tokens_create_handler);
+  register_uri(s_httpd, "/api/v1/auth/tokens/all", HTTP_GET, auth_tokens_all_handler);
+  register_uri(s_httpd, "/api/v1/auth/tokens/*", HTTP_DELETE, auth_token_revoke_handler);
 
   register_uri(s_httpd, "/*", HTTP_GET, static_fallback_handler);
 

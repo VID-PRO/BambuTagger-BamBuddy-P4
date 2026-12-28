@@ -90,6 +90,21 @@ bool bam_auth_send_email_config(const char *smtp_host, int smtp_port, const char
 // Prunes expired auth tokens/rate-limit events/OTP codes (background sweeper).
 void bam_auth_sweep_prune(void);
 
+// ---- Phase-1e rest: OIDC providers, LDAP test/search, long-lived tokens ----
+cJSON *bam_auth_oidc_public_providers_json(int *status);
+cJSON *bam_auth_oidc_all_providers_json(int *status);
+cJSON *bam_auth_oidc_provider_create_json(const cJSON *body, int *status);
+cJSON *bam_auth_oidc_provider_update_json(int64_t provider_id, const cJSON *body, int *status);
+cJSON *bam_auth_oidc_provider_delete_json(int64_t provider_id, int *status);
+cJSON *bam_auth_oidc_links_json(const char *authorization, int *status, bool *www_auth);
+cJSON *bam_auth_oidc_link_remove_json(const char *authorization, int64_t provider_id, int *status, bool *www_auth);
+cJSON *bam_auth_ldap_test_json(const cJSON *body, int *status);
+cJSON *bam_auth_ldap_search_json(const char *q, int *status);
+cJSON *bam_auth_ldap_provision_json(const cJSON *body, int *status);
+// Verifies an unrevoked, unexpired bblt_ token with one of the accepted scopes.
+bool bam_auth_verify_long_lived_token(const char *token, const char *const *scopes, size_t scope_count,
+                                      int64_t *user_id_out);
+
 // GET /api/v1/auth/me. `authorization` is the raw header value ("Bearer ..."),
 // `x_api_key` the optional X-API-Key header.
 cJSON *bam_auth_me_json(const char *authorization, const char *x_api_key, int *status, bool *www_auth);
@@ -166,6 +181,12 @@ bool bam_auth_authorize(const char *authorization, const char *x_api_key,
                         bool require_any, bool require_admin,
                         bam_auth_caller_t *caller, int *status, bool *www_auth,
                         char *detail, size_t detail_len);
+
+// Long-lived camera tokens (user-owned bblt_ tokens; see services/long_lived_tokens.py).
+cJSON *bam_auth_tokens_create_json(const bam_auth_caller_t *caller, const cJSON *body, int *status);
+cJSON *bam_auth_tokens_list_json(const bam_auth_caller_t *caller, bool has_user_id, int64_t user_id, int *status);
+cJSON *bam_auth_tokens_all_json(const bam_auth_caller_t *caller, int *status);
+cJSON *bam_auth_token_revoke_json(const bam_auth_caller_t *caller, int64_t token_id, int *status);
 
 // ---- /api/v1/api-keys (gated by api_keys:* permissions) --------------------
 // Return a new cJSON body plus *status (200/201/204 error). A 204 result has a

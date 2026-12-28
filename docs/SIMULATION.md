@@ -73,7 +73,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
 `hmac`, `struct`); no packages to install. It mirrors the firmware contract:
 
 - `GET /api/health` — same JSON schema as `main/http_api.cpp` (`status`, `service`, `board`,
-  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v27 / 47 tables,
+  `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v28 / 50 tables,
   `network`, `uptime_ms`)
 - `GET/PUT/PATCH /api/v1/settings` — SQLite-backed settings subset, **permission-gated when
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
@@ -91,6 +91,14 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   response carries `qr_code_b64` as base64 of an 8-bit grayscale PNG (6 px/module, 2-module
   quiet zone, native byte-mode ECC-M QR versions 1..12) plus the extra `otpauth_uri` field;
   `qr_code_b64` is empty only when the URI exceeds 287 bytes.
+- **OIDC providers, LDAP test & long-lived tokens** (Phase 1e rest): `GET/POST
+  /api/v1/auth/oidc/providers`, `GET /auth/oidc/providers/all`, `PUT/DELETE
+  /auth/oidc/providers/{id}`, `GET /auth/oidc/links`, `DELETE /auth/oidc/links/{provider_id}`,
+  OIDC client_secret Fernet encryption + autologin status, LDAP settings keys in
+  `/api/v1/settings` (bind password write-only) + `POST /auth/ldap/test` (real TCP probe),
+  `/auth/ldap/search|provision` explicit `503` stubs, and long-lived tokens
+  (`POST/GET /auth/tokens`, `/auth/tokens/all`, `DELETE /auth/tokens/{id}`,
+  `verify_long_lived_token`); OIDC/LDAP login flows return `503`.
 - **Notifications, templates & sweepers** (Phase 3, details [NOTIFICATIONS.md](NOTIFICATIONS.md)):
   `GET/POST /api/v1/notifications`, `GET/PATCH/DELETE /notifications/{id}`, `POST
   /notifications/test-config|test-all|{id}/test`, `GET/DELETE /notifications/logs`, `GET
@@ -248,7 +256,7 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   card (printers, storage locations, spools, filament catalog, AMS assignments and printer
   locations).
 
-The simulator DB (`.sim/bambuddy.db`) uses the same schema v27 as the firmware (47 tables), the
+The simulator DB (`.sim/bambuddy.db`) uses the same schema v28 as the firmware (50 tables), the
 seeded system groups (`components/bam_auth/default_groups.json`), the permission catalog and
 API-key scope map (`components/bam_auth/permissions.json`) and the JWT secret in
 `.sim/.jwt_secret`. Everything under `.sim/` is git-ignored.
@@ -306,6 +314,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_twofa.py` — RFC 6238 vectors, TOTP setup/enable/login challenge/verify,
   replay guard, backup-code consumption/regeneration, cookie binding, 2FA rate limit, QR
   encoder reference vectors and PNG pixel layout
+- `tests/test_simulator_oidc_ldap_tokens.py` - OIDC provider CRUD/validation/encrypted
+  client_secret/autologin uniqueness/links, LDAP settings masking + TCP connection test +
+  deferred search/provision, long-lived token lifecycle (201 plaintext once, hashed DB, scopes,
+  list permissions, expiry, revoke, verify helper)
 - `tests/test_simulator_notifications.py` - provider CRUD/secret masking+merge/new-type
   handling/printer binding, validation, template list/get/update/reset/preview/variables,
   email test delivery via local fake SMTP, test-all/logs filters/stats/clear, app-message
@@ -599,7 +611,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 | Simulated | Real implementation |
 | --- | --- |
 | `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*` (incl. `plates`, `plate-thumbnail`, `gcode`, `dl`), `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `plates`, `plate-thumbnail`, `slicer-token`, `dl`, `add-to-queue`), `/api/v1/library/folders*` (incl. `by-project`, `by-archive`, `readme`), `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
-| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v27) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
+| Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v28) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, `.sim/.mfa_encryption_key`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, `/sdcard/bambuddy/.mfa_encryption_key`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |
 | Upstream Bambuddy React SPA branded by `scripts/apply_spa_branding.py` and built by `scripts/build_spa.py` (`/` + history fallback; `--spa-dir`/`--no-spa`) | Copy `.upstream/bambuddy/static/*` to `/sdcard/bambuddy/static/` on the P4 (built-in placeholder otherwise) |
