@@ -1,3 +1,4 @@
 dependencies:
   idf: ">=5.5"
   chunlinboss/esp_sqlite3: "^0.3.3"
+  espressif/mdns: "^1.8.0"

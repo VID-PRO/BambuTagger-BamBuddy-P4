@@ -19,6 +19,7 @@
 #include "bam_queue.h"
 #include "bam_threemf.h"
 #include "bam_auth.h"
+#include "bam_buddysearch.h"
 #include "bam_notifications.h"
 #include "bam_auth_internal.h"
 #include "bam_qr.h"
@@ -307,6 +308,89 @@ esp_err_t settings_update_handler(httpd_req_t *req) {
   cJSON_Delete(doc);
   if (!ok) return send_error_json(req, 422, err[0] ? err : "Invalid settings");
   return send_json_obj(req, bam_settings_get_json());
+}
+
+// ---- /api/v1/buddysearch/* (Settings -> BuddySearch configuration) ---------
+
+esp_err_t buddysearch_config_get_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_buddysearch_config_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t buddysearch_config_update_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  cJSON *doc = nullptr;
+  if (!read_json_object(req, &doc, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_buddysearch_config_update_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t buddysearch_scan_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_buddysearch_scan_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t buddysearch_search_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"inventory:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  std::string body;
+  if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
+  cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
+  if (doc == nullptr) return send_error_json(req, 400, "Invalid JSON body");
+  int status = 500;
+  cJSON *resp = bam_buddysearch_search_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t buddysearch_locations_get_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_buddysearch_locations_get_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t buddysearch_locations_update_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  std::string body;
+  if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
+  cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
+  if (doc == nullptr) return send_error_json(req, 400, "Invalid JSON body");
+  int status = 500;
+  cJSON *resp = bam_buddysearch_locations_update_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t buddysearch_locations_pull_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"settings:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  std::string body;
+  if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
+  cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
+  if (doc == nullptr) return send_error_json(req, 400, "Invalid JSON body");
+  int status = 500;
+  cJSON *resp = bam_buddysearch_locations_pull_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
 }
 
 // ---- /api/v1/auth/* (auth core, see components/bam_auth) --------------------
@@ -7033,6 +7117,29 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/settings/", HTTP_PUT, settings_update_handler);
   register_uri(s_httpd, "/api/v1/settings", HTTP_PATCH, settings_update_handler);
   register_uri(s_httpd, "/api/v1/settings/", HTTP_PATCH, settings_update_handler);
+  // Settings -> BuddySearch configuration + mDNS discovery.
+  register_uri(s_httpd, "/api/v1/buddysearch/config", HTTP_GET, buddysearch_config_get_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/config/", HTTP_GET, buddysearch_config_get_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/config", HTTP_PUT, buddysearch_config_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/config/", HTTP_PUT, buddysearch_config_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/config", HTTP_PATCH, buddysearch_config_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/config/", HTTP_PATCH, buddysearch_config_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/config", HTTP_POST, buddysearch_config_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/config/", HTTP_POST, buddysearch_config_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/scan", HTTP_POST, buddysearch_scan_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/scan/", HTTP_POST, buddysearch_scan_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/search", HTTP_POST, buddysearch_search_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/search/", HTTP_POST, buddysearch_search_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations", HTTP_GET, buddysearch_locations_get_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations/", HTTP_GET, buddysearch_locations_get_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations", HTTP_PUT, buddysearch_locations_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations/", HTTP_PUT, buddysearch_locations_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations", HTTP_PATCH, buddysearch_locations_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations/", HTTP_PATCH, buddysearch_locations_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations", HTTP_POST, buddysearch_locations_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations/", HTTP_POST, buddysearch_locations_update_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations/pull", HTTP_POST, buddysearch_locations_pull_handler);
+  register_uri(s_httpd, "/api/v1/buddysearch/locations/pull/", HTTP_POST, buddysearch_locations_pull_handler);
   register_uri(s_httpd, "/api/v1/auth/status", HTTP_GET, auth_status_get_handler);
   register_uri(s_httpd, "/api/v1/auth/advanced-auth/status", HTTP_GET, auth_advanced_status_get_handler);
   register_uri(s_httpd, "/api/v1/auth/ldap/status", HTTP_GET, auth_ldap_status_get_handler);

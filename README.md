@@ -681,6 +681,24 @@ batches implemented; library-file sources since the library slice)
   library trash retention, throttled library/archive auto-purges); schema v27 / 47 tables;
   email delivery via the shared SMTP client on the P4 (simulator also delivers HTTP providers);
   simulator + `tests/test_simulator_notifications.py`, `tests/test_simulator_sweepers.py`
+- [x] **BuddySearch configuration** (`docs/BUDDYSEARCH.md`): new **Settings → BuddySearch**
+  tab directly below WLED (SPA overlay `scripts/spa_overlay/BuddySearchSettings.tsx` injected
+  by `scripts/apply_spa_branding.py`), up to 8 hosts like SpoolBuddy, save/remove rows and
+  mDNS discovery (`_http._tcp.local` + `GET /api/meta` with `"BuddySearch"` in `name`);
+  `GET /api/v1/buddysearch/config`, `PUT/PATCH/POST /api/v1/buddysearch/config`,
+  `POST /api/v1/buddysearch/scan` (settings:read / settings:update gates), persisted as JSON
+  array in `settings` key `buddysearch_urls` (default `http://bambutagger-buddysearch.local`,
+  empty list disables; schema stays v28 / 50 tables); active **Filament/Inventory search**
+  results are forwarded (debounced 250 ms in the SPA, coalesced 120 ms on the server) via
+  `POST /api/v1/buddysearch/search` (`inventory:read`) to all targets as
+  `POST <target>/api/search` with `{"query","ids"}` (max 512 ids; empty search sends
+  `{"query":"","ids":[]}` to clear); **device settings** (Location-Format, LED-Optik,
+  4 Regale pro Gerät) via `GET/PUT /api/v1/buddysearch/locations` and
+  `POST /api/v1/buddysearch/locations/pull` stored in `buddysearch_locations` (auto-pull
+  `GET <url>/api/config`, save pushes `PUT /api/config/bambuddy` + `PUT /api/config/led`),
+  with working `.local` mDNS resolution on port 5353; firmware `components/bam_buddysearch`
+  with managed `espressif/mdns`, simulator stdlib mDNS/probe + worker + locations,
+  `tests/test_simulator_buddysearch.py`
 - [ ] Phase 2c remaining hardware/companion work: MQTT/FTPS printer connectivity and live
   telemetry (`printer_status`/`get_status`, assignment auto-configure, live queue
   dispatch/scheduler/start/stop against real printers), camera/WLED/drying/plate detection,
@@ -790,13 +808,14 @@ components/
   bam_queue/               Phase-2c print queue: create from archives/library files + bulk add-to-queue, PATCH/cancel/delete/reorder, ownership gates
   bam_library/             Phase-2c library: folders tree/CRUD + access rules, tags + bulk-assign, variant groups, stats/bulk move+delete, managed 3MF uploads (gcode.3mf), list/get/PUT, trash/restore/purge
   bam_notifications/       Phase 3: notification providers/logs/templates, user email preferences, seeded default templates JSON
+  bam_buddysearch/         Settings -> BuddySearch config (max 8 hosts), device settings (location format/LED/4 shelves per device), mDNS discovery/resolution + /api/meta and /api/config client, background search forwarder
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
   main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP
   http_api.h/.cpp          /api/* routes (health, settings, auth, 2fa, admin, domain) + SPA
   ws_hub.h/.cpp            Phase-2c realtime WebSocket hub (/api/v1/ws, token gate, broadcasts)
   sweepers.h/.cpp          Phase 3 background task: auth pruning, trash retention, library/archive auto-purge
-  idf_component.yml        managed dependency chunlinboss/esp_sqlite3 ^0.3.3
+  idf_component.yml        managed dependencies chunlinboss/esp_sqlite3 ^0.3.3, espressif/mdns ^1.8.0
 docs/
   ARCHITECTURE.md          native port architecture + upstream mapping
   AUTH.md                  auth/admin/2FA contract: endpoints, gate, hashing/JWT/TOTP, limits
@@ -808,6 +827,7 @@ docs/
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
   LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, gcode/slicer tokens, folders tree/CRUD/lookups/readme, tags, variant groups, stats/bulk ops + add-to-queue, queue sources
   NOTIFICATIONS.md         Phase-3 contract: notification providers/logs/templates, app messages, user email prefs, sweepers
+  BUDDYSEARCH.md           Settings -> BuddySearch config tab, mDNS discovery, Filament search forwarding, storage, permissions
   DEPLOY.md                Build, flash, microSD bundle, backup/restore, verification and CI guide
 PROJECTS.md              Phase-2c contract: projects CRUD, hierarchy/tree, stats, archive previews, BOM table
 FINANCE.md               Phase-2c contract: finance defaults, cost centers, budgets, balances, ledger tables
@@ -820,7 +840,7 @@ FINANCE.md               Phase-2c contract: finance defaults, cost centers, budg
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA/email/SMTP, admin, domain, maintenance, archives, queue, library, notifications/templates/sweepers, WS hub, schema v28)
+  simulate_p4.py           stdlib host simulator (health, settings, BuddySearch config/scan/search, auth/2FA/email/SMTP, admin, domain, maintenance, archives, queue, library, notifications/templates/sweepers, WS hub, schema v28)
   bambu_lan.py             stdlib Bambu LAN client for host live telemetry (MQTT/TLS 8883 + implicit FTPS 990)
   sim_web/index.html       Phase-1d/2 Web-UI preview (auth, admin, domain cards, demo login)
 upstream.lock.json         pinned upstream commit + app version
@@ -829,6 +849,7 @@ upstream/inventory.json    generated file/domain inventory
 upstream/routes.json       generated FastAPI route inventory
 scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
+scripts/spa_overlay/       tracked SPA overlay sources injected by apply_spa_branding.py (BuddySearchSettings.tsx, BuddySearchLocations.tsx, buddySearchForward.ts)
 tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives(+tags/purge/gcode)/queue/library contract, incl. gcode/slicer tokens, folders/tags/variants/bulk ops/add-to-queue)
 scripts/build_spa.py          build upstream SPA + branding overlay into .upstream/bambuddy/static
 scripts/apply_spa_branding.py idempotent BambuTagger branding overlay (logo stack, repo links, icons)

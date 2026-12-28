@@ -48,8 +48,10 @@ python scripts/conformance_report.py --markdown docs/upstream/CONFORMANCE.md
 - `scripts/apply_spa_branding.py` runs before every build: copies `Logo/klein.png` and
   `Logo/bambutagger.png` into the SPA (`/img/bambutagger_logo.png` / `/img/bambutagger_mark.png`),
   places the BambuTagger logo with a `Powered by` label below the Bambuddy logo in the sidebar
-  and on the login/setup pages, and points both sidebar-footer GitHub links to
-  `https://github.com/VID-PRO/BambuTagger-BamBuddy-P4`.
+  and on the login/setup pages, points both sidebar-footer GitHub links to
+  `https://github.com/VID-PRO/BambuTagger-BamBuddy-P4`, and adds the **BuddySearch** settings
+  tab (directly below WLED) from `scripts/spa_overlay/BuddySearchSettings.tsx` plus its locale
+  keys (`settings.tabs.buddysearch`, en/de strings).
 - The upstream Vite config writes the bundle to `.upstream/bambuddy/static` (`outDir: '../static'`);
   Node >= 22.12 is required (checked by the frontend `engines` field). `.upstream/` stays
   git-ignored.
@@ -76,9 +78,25 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
 - `GET /api/health` — same JSON schema as `main/http_api.cpp` (`status`, `service`, `board`,
   `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v28 / 50 tables,
   `network`, `uptime_ms`)
-- `GET/PUT/PATCH /api/v1/settings` — SQLite-backed settings subset, **permission-gated when
+- `GET/PUT/PATCH /api/v1/settings` - SQLite-backed settings subset, **permission-gated when
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
   the gated endpoints answer 503 like the firmware.
+- **BuddySearch configuration** (Settings tab directly below WLED, details
+  [BUDDYSEARCH.md](BUDDYSEARCH.md)): `GET /api/v1/buddysearch/config`,
+  `PUT/PATCH/POST /api/v1/buddysearch/config` (up to 8 hosts, JSON array in `settings`
+  key `buddysearch_urls`, default `http://bambutagger-buddysearch.local`, empty list
+  disables), `POST /api/v1/buddysearch/scan` (mDNS `_http._tcp.local` + `/api/meta`
+  verification with `"BuddySearch"` in `name`); `POST /api/v1/buddysearch/search`
+  (`inventory:read`) receives the Filament page's active search (`query` + result
+  `ids`, debounced in the SPA) and broadcasts `POST <target>/api/search` with
+  coalescing (120 ms) and 1.5 s timeouts; empty search clears the highlight.
+  **BuddySearch device settings** (Location-Format, LED, 4 shelves per device):
+  `GET/PUT /api/v1/buddysearch/locations`, `POST /api/v1/buddysearch/locations/pull`
+  (stored under `buddysearch_locations`; auto-pull `GET <url>/api/config`, push
+  `PUT /api/config/bambuddy` + `PUT /api/config/led`); `.local` hosts resolve
+  via mDNS (`_buddysearch_mdns_resolve_ipv4`, multicast on port 5353).
+  Simulator mirrors validation, messages, mDNS probing/resolution, device
+  settings and forwarding in stdlib (`tests/test_simulator_buddysearch.py`).
 - `GET /api/v1/auth/status`, `POST /api/v1/auth/setup|login|logout|disable`,
   `GET /api/v1/auth/me` — passlib-compatible `$pbkdf2-sha256$29000$...` hashes, HS256 JWTs
   (`sub/exp/jti/iat`, `jti` revocation), login rate limits, `WWW-Authenticate: Bearer`, API
@@ -602,7 +620,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   `slice_info` / bad filament id or `used_m` full-shape empty plates, malformed optional configs
   skipped, signed plate-thumbnail indices (0/negative/missing/non-numeric), missing disk/row,
   media-token/ownership/API-key permissions and SD-missing paths
-- `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
+- `tests/test_simulator_buddysearch.py` - BuddySearch config persistence/normalization,
+  validation errors, mDNS scan messages + real `/api/meta` HTTP probe, DNS packet parsing,
+  permissions/API keys and missing-SD 503
+- `tests/test_simulator_domain.py` - printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
   by-type, calculate-cost, permissions), spool lifecycle (archive/restore/reset consumed, slot
@@ -615,7 +636,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*` (incl. `plates`, `plate-thumbnail`, `gcode`, `dl`), `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `plates`, `plate-thumbnail`, `slicer-token`, `dl`, `add-to-queue`), `/api/v1/library/folders*` (incl. `by-project`, `by-archive`, `readme`), `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
+| `/api/health`, `/api/v1/settings`, `/api/v1/buddysearch/*` (config/scan/search forwarding), `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*` (incl. `plates`, `plate-thumbnail`, `gcode`, `dl`), `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `plates`, `plate-thumbnail`, `slicer-token`, `dl`, `add-to-queue`), `/api/v1/library/folders*` (incl. `by-project`, `by-archive`, `readme`), `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
 | Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v28) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, `.sim/.mfa_encryption_key`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, `/sdcard/bambuddy/.mfa_encryption_key`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |

@@ -18,7 +18,8 @@ import { spawn } from 'node:child_process';
 export const DEFAULT_ROUTES = [
   '/login', '/', '/inventory', '/archives', '/queue', '/projects', '/files',
   '/files/trash', '/model-sources', '/profiles', '/maintenance', '/stats',
-  '/finance', '/notifications', '/settings', '/printer-locations', '/system',
+  '/finance', '/notifications', '/settings', '/settings?tab=buddysearch',
+  '/printer-locations', '/system',
 ];
 
 function parseArgs(argv) {

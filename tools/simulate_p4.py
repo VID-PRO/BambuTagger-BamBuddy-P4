@@ -19825,6 +19825,1023 @@ def apply_settings(patch: object) -> str | None:
     return None
 
 
+# ---- BuddySearch configuration (settings key `buddysearch_urls`) -----------
+# Mirrors components/bam_buddysearch and SpoolBuddy's System -> BuddySearch:
+# up to 8 http://host[:port] targets stored as a JSON array, mDNS discovery
+# on _http._tcp.local verified through GET /api/meta (must name BuddySearch).
+
+BUDDYSEARCH_MAX_TARGETS = 8
+BUDDYSEARCH_URLS_KEY = "buddysearch_urls"
+BUDDYSEARCH_LOCATIONS_KEY = "buddysearch_locations"
+BUDDYSEARCH_DEFAULT_URL = "http://bambutagger-buddysearch.local"
+BUDDYSEARCH_MDNS_TIMEOUT = 1.5
+BUDDYSEARCH_DEFAULT_LOCATION_FORMAT = "{shelf} Row {row} Col {col}"
+BUDDYSEARCH_LOCATION_FALLBACK_PINS = [10, 11, 12, 13, 14, 17, 18]
+_BUDDYSEARCH_IP_CACHE: dict[str, tuple[float, str]] = {}
+_BUDDYSEARCH_LOCK = threading.Lock()
+_BUDDYSEARCH_FORWARD_LOCK = threading.Lock()
+_BUDDYSEARCH_FORWARD_WAKE = threading.Event()
+_BUDDYSEARCH_FORWARD_PENDING: dict | None = None
+_BUDDYSEARCH_FORWARD_THREAD: threading.Thread | None = None
+
+
+def _buddysearch_normalize_url(raw: object) -> tuple[str | None, str | None]:
+    if not isinstance(raw, str):
+        return None, "Bitte einen BuddySearch-Hostnamen angeben."
+    url = raw.strip()
+    if not url:
+        return None, "Bitte einen BuddySearch-Hostnamen angeben."
+    lower = url.lower()
+    if lower.startswith("http://"):
+        url = url[7:]
+    elif lower.startswith("https://"):
+        return None, "Bitte nur den Hostnamen oder die IP-Adresse angeben (BuddySearch nutzt HTTP)."
+    elif "://" in url:
+        return None, "Bitte nur den Hostnamen oder die IP-Adresse angeben."
+    url = url.rstrip("/")
+    if not url:
+        return None, "Bitte einen BuddySearch-Hostnamen angeben."
+    if any(ch in url for ch in " \t\r\n/?#@"):
+        return None, "Bitte nur den Hostnamen oder die IP-Adresse angeben (ohne Pfad)."
+    url = "http://" + url
+    if len(url) > 180:
+        return None, "Die BuddySearch-Adresse ist zu lang."
+    return url, None
+
+
+def _buddysearch_load_urls() -> list[str]:
+    if not STATE.get("sd_mounted") or not db_path().exists():
+        return [BUDDYSEARCH_DEFAULT_URL]
+    con = db_connect()
+    try:
+        row = con.execute("SELECT value FROM settings WHERE key = ?", (BUDDYSEARCH_URLS_KEY,)).fetchone()
+        if row is None:
+            return [BUDDYSEARCH_DEFAULT_URL]
+        try:
+            parsed = json.loads(row["value"])
+        except (TypeError, json.JSONDecodeError):
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [item for item in parsed if isinstance(item, str)][:BUDDYSEARCH_MAX_TARGETS]
+    except sqlite3.Error:
+        return [BUDDYSEARCH_DEFAULT_URL]
+    finally:
+        con.close()
+
+
+def _buddysearch_discovery_snapshot() -> dict[str, object]:
+    with _BUDDYSEARCH_LOCK:
+        st = STATE.get("buddysearch_discovery")
+        if not isinstance(st, dict):
+            return {"running": False, "done": False, "generation": 0, "message": "", "results": []}
+        results = [dict(r) for r in st.get("results", []) if isinstance(r, dict)]
+        return {
+            "running": bool(st.get("running")),
+            "done": bool(st.get("done")),
+            "generation": int(st.get("generation", 0)),
+            "message": str(st.get("message", "")),
+            "results": results,
+        }
+
+
+def _buddysearch_payload() -> dict[str, object]:
+    urls = _buddysearch_load_urls()
+    return {
+        "urls": urls,
+        "enabled": bool(urls),
+        "max_targets": BUDDYSEARCH_MAX_TARGETS,
+        "discovery": _buddysearch_discovery_snapshot(),
+    }
+
+
+def buddysearch_config_get() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    return 200, _buddysearch_payload()
+
+
+def buddysearch_config_put(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Bitte BuddySearch-URLs angeben."}
+    if "urls" in payload:
+        raw_urls = payload["urls"]
+        if not isinstance(raw_urls, list):
+            return 422, {"detail": "urls muss eine Liste sein."}
+    elif isinstance(payload.get("url"), str):
+        raw_urls = [payload["url"]]
+    elif isinstance(payload.get("buddysearch_url"), str):
+        raw_urls = [payload["buddysearch_url"]]
+    else:
+        return 422, {"detail": "Bitte BuddySearch-URLs angeben."}
+    if len(raw_urls) > BUDDYSEARCH_MAX_TARGETS:
+        return 422, {"detail": f"Maximal {BUDDYSEARCH_MAX_TARGETS} BuddySearch-Geräte werden unterstützt."}
+    cleaned: list[str] = []
+    for raw in raw_urls:
+        url, err = _buddysearch_normalize_url(raw)
+        if err:
+            return 422, {"detail": err}
+        assert url is not None
+        if url in cleaned:
+            return 422, {"detail": "Jede BuddySearch-URL darf nur einmal vorkommen."}
+        cleaned.append(url)
+    try:
+        con = db_connect()
+        try:
+            with con:
+                _set_setting(con, BUDDYSEARCH_URLS_KEY, json.dumps(cleaned, ensure_ascii=False))
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return 500, {"detail": f"database error: {exc}"}
+    _buddysearch_prune_locations(cleaned)
+    return 200, _buddysearch_payload()
+
+
+def _dns_read_name(data: bytes, offset: int, depth: int = 0) -> tuple[str, int]:
+    labels: list[str] = []
+    if depth > 8:
+        return "", offset
+    end = offset
+    jumped = False
+    seen = 0
+    while offset < len(data) and seen < 64:
+        length = data[offset]
+        if length == 0:
+            offset += 1
+            if not jumped:
+                end = offset
+            break
+        if (length & 0xC0) == 0xC0:
+            if offset + 1 >= len(data):
+                break
+            ptr = ((length & 0x3F) << 8) | data[offset + 1]
+            if not jumped:
+                end = offset + 2
+                jumped = True
+            if ptr >= len(data):
+                break
+            sub, _ = _dns_read_name(data, ptr, depth + 1)
+            if sub:
+                labels.append(sub)
+            offset = end
+            break
+        offset += 1
+        if offset + length > len(data):
+            break
+        labels.append(data[offset:offset + length].decode("utf-8", "replace"))
+        offset += length
+        seen += 1
+        if not jumped:
+            end = offset
+    return ".".join(label for label in labels if label), end
+
+
+def _parse_mdns_packet(data: bytes, ptr_instances: set[str], srv_map: dict[str, tuple[str, int]],
+                       a_map: dict[str, str]) -> None:
+    if len(data) < 12:
+        return
+    qdcount, ancount, nscount, arcount = struct.unpack(">HHHH", data[4:12])
+    offset = 12
+    for _ in range(qdcount):
+        _, offset = _dns_read_name(data, offset)
+        offset += 4
+        if offset > len(data):
+            return
+    for _ in range(ancount + nscount + arcount):
+        if offset >= len(data):
+            return
+        name, offset = _dns_read_name(data, offset)
+        if offset + 10 > len(data):
+            return
+        rtype, rclass, _ttl, rdlen = struct.unpack(">HHIH", data[offset:offset + 10])
+        offset += 10
+        rd_start = offset
+        rd_end = min(len(data), offset + rdlen)
+        if rd_end < rd_start:
+            return
+        if (rclass & 0x7FFF) == 1:
+            if rtype == 12:
+                target, _ = _dns_read_name(data, rd_start)
+                if target:
+                    ptr_instances.add(target)
+            elif rtype == 33 and rdlen >= 6:
+                _priority, _weight, port = struct.unpack(">HHH", data[rd_start:rd_start + 6])
+                target, _ = _dns_read_name(data, rd_start + 6)
+                srv_map[name.lower().rstrip(".")] = (target.rstrip("."), port)
+            elif rtype == 1 and rdlen == 4:
+                a_map[name.lower().rstrip(".")] = ".".join(str(b) for b in data[rd_start:rd_start + 4])
+        offset = rd_end
+
+
+def _mdns_exchange(query: bytes, wait: float, handler, *, stop_early=None) -> None:
+    """Send an mDNS query from port 5353 (joined to 224.0.0.251) and feed replies."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("", 5353))
+        except OSError:
+            sock.bind(("", 0))
+        try:
+            mreq = struct.pack("=4sl", socket.inet_aton("224.0.0.251"), socket.INADDR_ANY)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        except OSError:
+            pass
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        sock.sendto(query, ("224.0.0.251", 5353))
+        deadline = time.time() + wait
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            try:
+                data, _addr = sock.recvfrom(4096)
+            except (socket.timeout, OSError):
+                break
+            handler(data)
+            if stop_early is not None and stop_early():
+                break
+    finally:
+        sock.close()
+
+
+def _buddysearch_mdns_candidates(timeout: float | None = None) -> list[dict[str, object]]:
+    """Query _http._tcp.local via mDNS multicast and return candidate hosts."""
+    wait = BUDDYSEARCH_MDNS_TIMEOUT if timeout is None else timeout
+    question = b"\x05_http\x04_tcp\x05local\x00" + struct.pack(">HH", 12, 1)
+    query = struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0) + question
+    ptr_instances: set[str] = set()
+    srv_map: dict[str, tuple[str, int]] = {}
+    a_map: dict[str, str] = {}
+
+    def handle(data: bytes) -> None:
+        _parse_mdns_packet(data, ptr_instances, srv_map, a_map)
+
+    _mdns_exchange(query, wait, handle)
+    candidates: list[dict[str, object]] = []
+    for instance in sorted(ptr_instances):
+        srv = srv_map.get(instance.lower().rstrip("."))
+        target, port = srv if srv else ("", 80)
+        hostname = target.rstrip(".")
+        ip = a_map.get(hostname.lower(), "")
+        base_host = ip or hostname
+        if not base_host:
+            continue
+        host = base_host if port == 80 else f"{base_host}:{port}"
+        if not hostname and not ip:
+            continue
+        lower_name = f"{hostname} {instance}".lower()
+        priority = 0 if ("buddy" in lower_name or "spool" in lower_name) else 1
+        if any(c["host"] == host for c in candidates):
+            continue
+        candidates.append({
+            "host": host, "hostname": hostname, "ip": ip, "port": port,
+            "instance": instance, "priority": priority,
+        })
+    candidates.sort(key=lambda c: int(c["priority"]))
+    return candidates[:24]
+
+
+def _buddysearch_mdns_resolve_ipv4(host: str, timeout: float = 1.2) -> str:
+    """Resolve a .local/mDNS hostname to an IPv4 address via an mDNS A query."""
+    key = host.lower().rstrip(".")
+    if not key:
+        return ""
+    try:
+        socket.inet_aton(key)
+        return key
+    except OSError:
+        pass
+    cached = _BUDDYSEARCH_IP_CACHE.get(key)
+    if cached is not None and time.time() - cached[0] < 60.0:
+        return cached[1]
+    if not key.endswith(".local"):
+        return ""
+    labels = [part for part in key.split(".") if part]
+    qname = b"".join(bytes([len(part)]) + part.encode("ascii", "ignore") for part in labels) + b"\x00"
+    query = struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
+    found: list[str] = []
+
+    def handle(data: bytes) -> None:
+        temp: dict[str, str] = {}
+        _parse_mdns_packet(data, set(), {}, temp)
+        for name, ip in temp.items():
+            if name.lower().rstrip(".") == key:
+                found.append(ip)
+
+    try:
+        _mdns_exchange(query, timeout, handle, stop_early=lambda: bool(found))
+    except OSError:
+        return ""
+    if found:
+        _BUDDYSEARCH_IP_CACHE[key] = (time.time(), found[0])
+        return found[0]
+    return ""
+
+
+def _buddysearch_resolve_host(host: str) -> str:
+    if not host:
+        return host
+    try:
+        socket.inet_aton(host)
+        return host
+    except OSError:
+        pass
+    if host.lower().rstrip(".").endswith(".local"):
+        ip = _buddysearch_mdns_resolve_ipv4(host)
+        return ip or host
+    return host
+
+
+def _buddysearch_http_request(method: str, url: str, body: object | None = None,
+                              timeout: float = 1.5) -> tuple[int, bytes]:
+    """HTTP request that resolves .local hosts via mDNS before connecting."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    port = parsed.port or 80
+    resolved = _buddysearch_resolve_host(host)
+    netloc = f"[{resolved}]" if ":" in resolved else resolved
+    if port != 80:
+        netloc += f":{port}"
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    target = f"{parsed.scheme or 'http'}://{netloc}{path}"
+    headers = {"Accept": "application/json"}
+    if parsed.netloc:
+        headers["Host"] = parsed.netloc
+    data: bytes | None = None
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        elif isinstance(body, str):
+            data = body.encode("utf-8")
+        else:
+            data = bytes(body)
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(target, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            return getattr(resp, "status", 200), resp.read(65536)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(65536)
+
+
+def _buddysearch_probe_meta(host: str) -> dict[str, object] | None:
+    status, raw = _buddysearch_http_request("GET", f"http://{host}/api/meta", timeout=1.2)
+    if status != 200:
+        return None
+    data = json.loads(raw.decode("utf-8"))
+    return data if isinstance(data, dict) else None
+
+
+def _buddysearch_discover_devices() -> list[dict[str, object]]:
+    candidates = _buddysearch_mdns_candidates()
+    found: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        host = str(candidate.get("host") or "")
+        if not host or host in seen:
+            continue
+        seen.add(host)
+        try:
+            meta = _buddysearch_probe_meta(host)
+        except Exception:  # noqa: BLE001 - probe failures are skipped like SpoolBuddy
+            continue
+        if not isinstance(meta, dict):
+            continue
+        if "BuddySearch" not in str(meta.get("name") or ""):
+            continue
+        found.append({
+            "host": host,
+            "hostname": str(candidate.get("hostname") or ""),
+            "ip": str(candidate.get("ip") or ""),
+            "version": str(meta.get("version") or ""),
+            "chip": str(meta.get("chip") or ""),
+            "mac": str(meta.get("mac") or ""),
+        })
+    return found
+
+
+def buddysearch_scan() -> tuple[int, object]:
+    with _BUDDYSEARCH_LOCK:
+        st = STATE.get("buddysearch_discovery")
+        if not isinstance(st, dict):
+            st = {}
+            STATE["buddysearch_discovery"] = st
+        generation = int(st.get("generation", 0)) + 1
+        st.update(running=True, done=False, generation=generation,
+                  message="Suche nach BuddySearch-Geräten läuft...", results=[])
+    found: list[dict[str, object]] = []
+    try:
+        found = _buddysearch_discover_devices()
+        message = (f"{len(found)} BuddySearch-" + ("Gerät" if len(found) == 1 else "Geräte") + " gefunden."
+                   if found else "Keine BuddySearch-Geräte im lokalen Netzwerk gefunden.")
+    except Exception as exc:  # noqa: BLE001
+        message = f"mDNS-Suche fehlgeschlagen: {exc}"
+    with _BUDDYSEARCH_LOCK:
+        st = STATE.get("buddysearch_discovery")
+        if not isinstance(st, dict):
+            st = {}
+            STATE["buddysearch_discovery"] = st
+        st.update(running=False, done=True, generation=int(st.get("generation", 0)) + 1,
+                  message=message, results=found)
+    return 200, _buddysearch_discovery_snapshot()
+
+
+def _buddysearch_post_search(url: str, payload: dict[str, object]) -> None:
+    endpoint = url.rstrip("/") + "/api/search"
+    try:
+        _buddysearch_http_request("POST", endpoint, payload, timeout=1.5)
+    except Exception:  # noqa: BLE001 - forwarding must never disturb the inventory UI
+        pass
+
+
+def _buddysearch_forward_loop() -> None:
+    global _BUDDYSEARCH_FORWARD_PENDING
+    while True:
+        _BUDDYSEARCH_FORWARD_WAKE.wait()
+        _BUDDYSEARCH_FORWARD_WAKE.clear()
+        while True:
+            time.sleep(0.12)  # coalesce rapid search edits
+            with _BUDDYSEARCH_FORWARD_LOCK:
+                pending = _BUDDYSEARCH_FORWARD_PENDING
+                _BUDDYSEARCH_FORWARD_PENDING = None
+            if pending is None:
+                break
+            payload = pending["payload"]
+            urls = list(pending["urls"])
+            superseded = False
+            for url in urls:
+                with _BUDDYSEARCH_FORWARD_LOCK:
+                    if _BUDDYSEARCH_FORWARD_PENDING is not None:
+                        superseded = True
+                        break
+                _buddysearch_post_search(url, payload)
+            if not superseded:
+                break
+
+
+def _buddysearch_ensure_forward_worker() -> None:
+    global _BUDDYSEARCH_FORWARD_THREAD
+    with _BUDDYSEARCH_FORWARD_LOCK:
+        if _BUDDYSEARCH_FORWARD_THREAD is None or not _BUDDYSEARCH_FORWARD_THREAD.is_alive():
+            _BUDDYSEARCH_FORWARD_THREAD = threading.Thread(
+                target=_buddysearch_forward_loop, name="buddysearch-forward", daemon=True)
+            _BUDDYSEARCH_FORWARD_THREAD.start()
+
+
+def buddysearch_search(payload: object) -> tuple[int, object]:
+    """Queue forwarding of the active inventory search to all BuddySearch targets."""
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Ungültiger Suchauftrag."}
+    query = payload.get("query", "")
+    if query is None:
+        query = ""
+    if not isinstance(query, str):
+        return 422, {"detail": "query muss ein String sein."}
+    raw_ids = payload.get("ids")
+    if not isinstance(raw_ids, list):
+        return 422, {"detail": "ids muss eine Liste sein."}
+    ids: list[int] = []
+    for item in raw_ids:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            return 422, {"detail": "ids muss eine Liste sein."}
+        if len(ids) < 512:
+            ids.append(item)
+    urls = _buddysearch_load_urls()
+    if not urls:
+        global _BUDDYSEARCH_FORWARD_PENDING
+        with _BUDDYSEARCH_FORWARD_LOCK:
+            _BUDDYSEARCH_FORWARD_PENDING = None
+        return 200, {"ok": True, "targets": 0, "queued": False, "changed": False}
+    entry = {"payload": {"query": query, "ids": ids}, "urls": list(urls)}
+    with _BUDDYSEARCH_FORWARD_LOCK:
+        changed = _BUDDYSEARCH_FORWARD_PENDING != entry
+        if changed:
+            _BUDDYSEARCH_FORWARD_PENDING = entry
+    if changed:
+        _buddysearch_ensure_forward_worker()
+        _BUDDYSEARCH_FORWARD_WAKE.set()
+    return 200, {"ok": True, "targets": len(urls), "queued": True, "changed": changed}
+
+
+# ---- BuddySearch device settings (Location-Format, LED, shelves) ------------
+# Mirrors SpoolBuddy's "Lagerorte" central config: persisted in settings key
+# `buddysearch_locations`; pull GET /api/config, push PUT /api/config/bambuddy
+# and PUT /api/config/led on every configured BuddySearch host.
+
+def _buddysearch_default_led() -> dict[str, object]:
+    return {"brightness": 75, "highlightColor": "#00E676", "pulse": True, "spoolColor": False}
+
+
+def _buddysearch_default_shelf(index: int, pin: int | None = None) -> dict[str, object]:
+    if pin is None:
+        pin = 10 + index if index < 4 else 0
+    return {"name": "", "pin": pin, "enabled": False, "rows": 4, "cols": 5, "pixelsPerSpool": 2}
+
+
+def _buddysearch_default_shelves() -> list[dict[str, object]]:
+    return [_buddysearch_default_shelf(i) for i in range(4)]
+
+
+def _buddysearch_valid_location_format(fmt: object) -> bool:
+    if not isinstance(fmt, str):
+        return False
+    value = fmt.strip()
+    if not value or len(value) >= 64:
+        return False
+    if any(ord(ch) < 0x20 for ch in value):
+        return False
+    counts = {"shelf": 0, "row": 0, "col": 0}
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "{":
+            end = value.find("}", i + 1)
+            if end < 0:
+                return False
+            token = value[i + 1:end]
+            if token not in counts:
+                return False
+            counts[token] += 1
+            i = end + 1
+        elif ch == "}":
+            return False
+        else:
+            i += 1
+    return counts["shelf"] == 1 and counts["row"] == 1 and counts["col"] == 1
+
+
+def _buddysearch_normalize_hex_color(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if len(value) != 7 or value[0] != "#":
+        return None
+    if any(ch not in "0123456789abcdefABCDEF" for ch in value[1:]):
+        return None
+    return value.upper()
+
+
+def _buddysearch_allowed_pins(raw: object) -> list[int]:
+    pins: list[int] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, int) and not isinstance(item, bool):
+                pins.append(item)
+    return pins
+
+
+def _buddysearch_parse_shelf(raw: object, *, default_pin: int = 0) -> dict[str, object]:
+    data = raw if isinstance(raw, dict) else {}
+    pin = data.get("pin")
+    rows = data.get("rows")
+    cols = data.get("cols")
+    pps = data.get("pixelsPerSpool")
+    return {
+        "name": str(data.get("name") or ""),
+        "pin": pin if isinstance(pin, int) and not isinstance(pin, bool) else default_pin,
+        "enabled": bool(data.get("enabled", False)),
+        "rows": rows if isinstance(rows, int) and not isinstance(rows, bool) else 4,
+        "cols": cols if isinstance(cols, int) and not isinstance(cols, bool) else 5,
+        "pixelsPerSpool": pps if isinstance(pps, int) and not isinstance(pps, bool) else 2,
+    }
+
+
+def _buddysearch_load_locations_stored() -> dict[str, object] | None:
+    if not STATE.get("sd_mounted") or not db_path().exists():
+        return None
+    try:
+        con = db_connect()
+        try:
+            row = con.execute("SELECT value FROM settings WHERE key = ?",
+                              (BUDDYSEARCH_LOCATIONS_KEY,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    try:
+        doc = json.loads(row["value"])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    fmt = doc.get("locationFormat")
+    if not _buddysearch_valid_location_format(fmt):
+        return None
+    assert isinstance(fmt, str)
+    led_raw = doc.get("led") if isinstance(doc.get("led"), dict) else {}
+    led = _buddysearch_default_led()
+    brightness = led_raw.get("brightness")
+    if isinstance(brightness, int) and not isinstance(brightness, bool) and 0 <= brightness <= 100:
+        led["brightness"] = brightness
+    color = _buddysearch_normalize_hex_color(led_raw.get("highlightColor"))
+    if color:
+        led["highlightColor"] = color
+    if isinstance(led_raw.get("pulse"), bool):
+        led["pulse"] = led_raw["pulse"]
+    if isinstance(led_raw.get("spoolColor"), bool):
+        led["spoolColor"] = led_raw["spoolColor"]
+    targets: list[dict[str, object]] = []
+    raw_targets = doc.get("targets")
+    if isinstance(raw_targets, list):
+        for raw_target in raw_targets:
+            if not isinstance(raw_target, dict):
+                continue
+            url = raw_target.get("url")
+            if not isinstance(url, str) or not url:
+                continue
+            shelves_raw = raw_target.get("shelves")
+            shelves: list[dict[str, object]] = []
+            if isinstance(shelves_raw, list):
+                for shelf_index, item in enumerate(shelves_raw[:4]):
+                    shelves.append(_buddysearch_parse_shelf(item, default_pin=0))
+            while len(shelves) < 4:
+                shelves.append(_buddysearch_default_shelf(len(shelves), pin=0))
+            targets.append({
+                "url": url,
+                "allowedPins": _buddysearch_allowed_pins(raw_target.get("allowedPins")),
+                "shelves": shelves,
+            })
+    return {"locationFormat": fmt.strip(), "led": led, "targets": targets}
+
+
+def _buddysearch_save_locations_stored(fmt: str, led: dict[str, object],
+                                       targets: list[dict[str, object]]) -> None:
+    con = db_connect()
+    try:
+        with con:
+            _set_setting(con, BUDDYSEARCH_LOCATIONS_KEY, json.dumps({
+                "locationFormat": fmt,
+                "led": led,
+                "targets": [{
+                    "url": t["url"],
+                    "allowedPins": list(t.get("allowedPins", [])),
+                    "shelves": list(t.get("shelves", [])),
+                } for t in targets],
+            }, ensure_ascii=False))
+    finally:
+        con.close()
+
+
+def _buddysearch_prune_locations(urls: list[str]) -> None:
+    stored = _buddysearch_load_locations_stored()
+    if stored is None:
+        return
+    targets = stored.get("targets", [])
+    if not isinstance(targets, list):
+        return
+    kept = [t for t in targets if isinstance(t, dict) and t.get("url") in set(urls)]
+    if len(kept) == len(targets):
+        return
+    try:
+        _buddysearch_save_locations_stored(str(stored["locationFormat"]), stored["led"], kept)
+    except sqlite3.Error:
+        pass
+
+
+def _buddysearch_locations_sync_snapshot() -> dict[str, object]:
+    sync = STATE.get("buddysearch_locations_sync")
+    if not isinstance(sync, dict):
+        return {"running": False, "mode": "", "done": 0, "total": 0, "results": []}
+    return {
+        "running": bool(sync.get("running")),
+        "mode": str(sync.get("mode", "")),
+        "done": int(sync.get("done", 0)),
+        "total": int(sync.get("total", 0)),
+        "results": [dict(r) for r in sync.get("results", []) if isinstance(r, dict)],
+    }
+
+
+def _buddysearch_set_locations_sync(mode: str, results: list[dict[str, object]]) -> None:
+    STATE["buddysearch_locations_sync"] = {
+        "running": False, "mode": mode, "done": len(results), "total": len(results),
+        "results": results,
+    }
+
+
+def _buddysearch_locations_payload() -> dict[str, object]:
+    urls = _buddysearch_load_urls()
+    stored = _buddysearch_load_locations_stored()
+    if stored is not None:
+        fmt = str(stored["locationFormat"])
+        led = dict(stored["led"])
+        saved = True
+        stored_by_url = {str(t["url"]): t for t in stored.get("targets", [])
+                         if isinstance(t, dict) and isinstance(t.get("url"), str)}
+    else:
+        fmt = BUDDYSEARCH_DEFAULT_LOCATION_FORMAT
+        led = _buddysearch_default_led()
+        saved = False
+        stored_by_url = {}
+    targets: list[dict[str, object]] = []
+    for url in urls:
+        old = stored_by_url.get(url)
+        if old is not None:
+            shelves = [dict(sh) for sh in old.get("shelves", []) if isinstance(sh, dict)][:4]
+            while len(shelves) < 4:
+                shelves.append(_buddysearch_default_shelf(len(shelves), pin=0))
+            targets.append({
+                "url": url,
+                "loaded": True,
+                "allowedPins": list(old.get("allowedPins", [])),
+                "shelves": shelves,
+            })
+        else:
+            targets.append({
+                "url": url,
+                "loaded": False,
+                "allowedPins": [],
+                "shelves": _buddysearch_default_shelves(),
+            })
+    return {
+        "locationFormat": fmt,
+        "led": led,
+        "saved": saved,
+        "targets": targets,
+        "sync": _buddysearch_locations_sync_snapshot(),
+    }
+
+
+def buddysearch_locations_get() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    return 200, _buddysearch_locations_payload()
+
+
+def _buddysearch_http_error_text(status: int, raw: bytes) -> str:
+    text = f"HTTP {status}"
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return text
+    if isinstance(doc, dict):
+        detail = doc.get("error") if isinstance(doc.get("error"), str) else doc.get("detail")
+        if isinstance(detail, str) and detail:
+            text += f": {detail}"
+    return text
+
+
+def _buddysearch_push_locations(fmt: str, led: dict[str, object],
+                                targets: list[dict[str, object]]) -> list[dict[str, object]]:
+    results: list[dict[str, object]] = []
+    for target in targets:
+        url = str(target["url"])
+        base = url.rstrip("/")
+        ok = False
+        message = ""
+        try:
+            status, raw = _buddysearch_http_request(
+                "PUT", base + "/api/config/bambuddy", {"locationFormat": fmt}, timeout=1.5)
+            if status != 200:
+                message = "Location-Format: " + _buddysearch_http_error_text(status, raw)
+            else:
+                led_body = {
+                    "brightness": led["brightness"],
+                    "highlightColor": led["highlightColor"],
+                    "pulse": led["pulse"],
+                    "spoolColor": led["spoolColor"],
+                    "shelves": target["shelves"],
+                }
+                status, raw = _buddysearch_http_request(
+                    "PUT", base + "/api/config/led", led_body, timeout=1.5)
+                if status != 200:
+                    message = "Regale: " + _buddysearch_http_error_text(status, raw)
+                else:
+                    ok = True
+        except Exception as exc:  # noqa: BLE001
+            message = f"Verbindung fehlgeschlagen ({exc})"
+        results.append({"url": url, "ok": ok, "message": message})
+    return results
+
+
+def buddysearch_locations_put(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Ungültige Konfiguration."}
+    fmt_raw = payload.get("locationFormat")
+    if not _buddysearch_valid_location_format(fmt_raw):
+        return 422, {"detail": "Location-Format muss {shelf}, {row} und {col} je einmal enthalten (maximal 63 Zeichen)."}
+    assert isinstance(fmt_raw, str)
+    fmt = fmt_raw.strip()
+    led_raw = payload.get("led")
+    if not isinstance(led_raw, dict):
+        return 422, {"detail": "led fehlt."}
+    brightness = led_raw.get("brightness")
+    if isinstance(brightness, bool) or not isinstance(brightness, int) or not 0 <= brightness <= 100:
+        return 422, {"detail": "Helligkeit muss zwischen 0 und 100 Prozent liegen."}
+    highlight = _buddysearch_normalize_hex_color(led_raw.get("highlightColor"))
+    if highlight is None:
+        return 422, {"detail": "Markierungsfarbe muss das Format #RRGGBB haben."}
+    pulse = led_raw.get("pulse")
+    spool_color = led_raw.get("spoolColor")
+    if not isinstance(pulse, bool) or not isinstance(spool_color, bool):
+        return 422, {"detail": "Ungültige LED-Einstellung."}
+    led = {"brightness": brightness, "highlightColor": highlight,
+           "pulse": pulse, "spoolColor": spool_color}
+
+    urls = _buddysearch_load_urls()
+    if not urls:
+        return 422, {"detail": "Keine BuddySearch-Geräte konfiguriert."}
+    stored = _buddysearch_load_locations_stored()
+    old_by_url = {str(t["url"]): t for t in (stored or {}).get("targets", [])
+                  if isinstance(t, dict) and isinstance(t.get("url"), str)}
+    raw_targets = payload.get("targets")
+    if not isinstance(raw_targets, list):
+        return 422, {"detail": "targets muss eine Liste sein."}
+    provided_by_url: dict[str, object] = {}
+    for item in raw_targets:
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+            return 422, {"detail": "Ungültiger Geräteeintrag."}
+        url = str(item["url"])
+        if url not in urls:
+            return 422, {"detail": f"Unbekanntes BuddySearch-Gerät: {url}"}
+        provided_by_url[url] = item.get("shelves")
+
+    cleaned_targets: list[dict[str, object]] = []
+    enabled_names: list[str] = []
+    for url in urls:
+        old = old_by_url.get(url)
+        allowed = list(old.get("allowedPins", [])) if old is not None else []
+        allowed_or_fallback = allowed if allowed else BUDDYSEARCH_LOCATION_FALLBACK_PINS
+        shelves_raw = provided_by_url[url] if url in provided_by_url else (
+            old.get("shelves") if old is not None else None)
+        if shelves_raw is None:
+            return 422, {"detail": f"Für {url} fehlt die Regal-Konfiguration."}
+        if not isinstance(shelves_raw, list) or len(shelves_raw) != 4:
+            return 422, {"detail": "Jedes BuddySearch-Gerät braucht genau 4 Regal-Einträge."}
+        cleaned_shelves: list[dict[str, object]] = []
+        used_pins: list[int] = []
+        enabled_count = 0
+        for index, shelf_raw in enumerate(shelves_raw):
+            where = f"Regal {index + 1} ({url}): "
+            if not isinstance(shelf_raw, dict):
+                return 422, {"detail": where + "ungültiger Eintrag."}
+            name_raw = shelf_raw.get("name", "")
+            if not isinstance(name_raw, str):
+                return 422, {"detail": where + "ungültiger Regalname."}
+            name = name_raw.strip()
+            if len(name) > 31:
+                return 422, {"detail": where + "Name darf maximal 31 Zeichen lang sein."}
+            pin = shelf_raw.get("pin")
+            if isinstance(pin, bool) or not isinstance(pin, int) or pin not in allowed_or_fallback:
+                allowed_label = ", ".join(str(p) for p in allowed_or_fallback)
+                return 422, {"detail": where + f"GPIO {pin} ist nicht erlaubt (erlaubt: {allowed_label})."}
+            rows = shelf_raw.get("rows")
+            cols = shelf_raw.get("cols")
+            pps = shelf_raw.get("pixelsPerSpool")
+            def valid_dim(value: object, low: int, high: int) -> bool:
+                return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+            if not (valid_dim(rows, 1, 12) and valid_dim(cols, 1, 12) and valid_dim(pps, 1, 8)):
+                return 422, {"detail": where + "ungültiges Raster (1-12 Reihen/Spalten, 1-8 Pixel pro Spule)."}
+            assert isinstance(rows, int) and isinstance(cols, int) and isinstance(pps, int)
+            if rows * cols * pps > 300:
+                return 422, {"detail": where + "zu viele LEDs (maximal 300)."}
+            enabled_raw = shelf_raw.get("enabled", False)
+            if not isinstance(enabled_raw, bool):
+                return 422, {"detail": where + "ungültiger Eintrag."}
+            shelf = {"name": name, "pin": pin, "enabled": enabled_raw,
+                     "rows": rows, "cols": cols, "pixelsPerSpool": pps}
+            cleaned_shelves.append(shelf)
+            if not enabled_raw:
+                continue
+            if not name:
+                return 422, {"detail": where + "Bitte einen Regalnamen eintragen."}
+            key = name.lower()
+            if key in enabled_names:
+                return 422, {"detail": f'Regalname "{name}" wird doppelt verwendet.'}
+            if pin in used_pins:
+                return 422, {"detail": where + f"GPIO {pin} wird von mehreren Regalen verwendet."}
+            enabled_names.append(key)
+            used_pins.append(pin)
+            enabled_count += 1
+        if enabled_count == 0:
+            return 422, {"detail": f"Mindestens ein Regal muss bei {url} aktiviert sein."}
+        cleaned_targets.append({"url": url, "allowedPins": allowed, "shelves": cleaned_shelves})
+
+    try:
+        _buddysearch_save_locations_stored(fmt, led, cleaned_targets)
+    except sqlite3.Error as exc:
+        return 500, {"detail": f"database error: {exc}"}
+    results = _buddysearch_push_locations(fmt, led, cleaned_targets)
+    _buddysearch_set_locations_sync("push", results)
+    return 200, _buddysearch_locations_payload()
+
+
+def _buddysearch_parse_device_config(url: str, raw: bytes) -> tuple[dict[str, object], str, dict[str, object]]:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Antwort des Geräts ist kein gültiges JSON") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("Antwort des Geräts ist kein gültiges JSON")
+    cfg = doc.get("config")
+    if not isinstance(cfg, dict):
+        raise ValueError("Antwort enthält keine Konfiguration")
+    led_raw = cfg.get("led")
+    if not isinstance(led_raw, dict) or not isinstance(led_raw.get("shelves"), list):
+        raise ValueError("Konfiguration enthält keine Regal-Daten")
+    device_led = _buddysearch_default_led()
+    brightness = led_raw.get("brightness")
+    if isinstance(brightness, int) and not isinstance(brightness, bool) and 0 <= brightness <= 100:
+        device_led["brightness"] = brightness
+    color = _buddysearch_normalize_hex_color(led_raw.get("highlightColor"))
+    if color:
+        device_led["highlightColor"] = color
+    if isinstance(led_raw.get("pulse"), bool):
+        device_led["pulse"] = led_raw["pulse"]
+    if isinstance(led_raw.get("spoolColor"), bool):
+        device_led["spoolColor"] = led_raw["spoolColor"]
+    allowed = _buddysearch_allowed_pins(led_raw.get("allowedPins"))
+    shelves: list[dict[str, object]] = []
+    for item in led_raw["shelves"][:4]:
+        parsed = _buddysearch_parse_shelf(item, default_pin=-1)
+        shelves.append(parsed)
+    if len(led_raw["shelves"]) > 4:
+        shelves = shelves[:4]
+    if len(shelves) != 4:
+        raise ValueError("Gerät liefert nicht genau 4 Regale")
+    bambuddy = cfg.get("bambuddy") if isinstance(cfg.get("bambuddy"), dict) else {}
+    device_format = bambuddy.get("locationFormat") if isinstance(bambuddy.get("locationFormat"), str) else ""
+    target = {"url": url, "loaded": True, "allowedPins": allowed, "shelves": shelves}
+    return target, device_format, device_led
+
+
+def buddysearch_locations_pull(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    include_shared = False
+    if isinstance(payload, dict) and isinstance(payload.get("includeShared"), bool):
+        include_shared = payload["includeShared"]
+    urls = _buddysearch_load_urls()
+    stored = _buddysearch_load_locations_stored()
+    fmt = str(stored["locationFormat"]) if stored is not None else BUDDYSEARCH_DEFAULT_LOCATION_FORMAT
+    led = dict(stored["led"]) if stored is not None else _buddysearch_default_led()
+    saved = stored is not None
+    old_by_url = {str(t["url"]): t for t in (stored or {}).get("targets", [])
+                  if isinstance(t, dict) and isinstance(t.get("url"), str)}
+    fresh_by_url: dict[str, dict[str, object]] = {}
+    pulled_format = ""
+    have_format = False
+    pulled_led: dict[str, object] | None = None
+    results: list[dict[str, object]] = []
+    for url in urls:
+        ok = False
+        message = ""
+        try:
+            status, raw = _buddysearch_http_request("GET", url.rstrip("/") + "/api/config", timeout=1.5)
+            if status != 200:
+                message = _buddysearch_http_error_text(status, raw)
+            else:
+                target, dev_format, dev_led = _buddysearch_parse_device_config(url, raw)
+                fresh_by_url[url] = target
+                if not have_format and _buddysearch_valid_location_format(dev_format):
+                    pulled_format = dev_format.strip()
+                    have_format = True
+                if pulled_led is None:
+                    pulled_led = dev_led
+                ok = True
+        except ValueError as exc:
+            message = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            message = f"Verbindung fehlgeschlagen ({exc})"
+        results.append({"url": url, "ok": ok, "message": "" if ok else message})
+
+    if fresh_by_url:
+        merged: list[dict[str, object]] = []
+        for url in urls:
+            if url in fresh_by_url:
+                fresh = fresh_by_url[url]
+                merged.append({"url": url, "allowedPins": list(fresh["allowedPins"]),
+                               "shelves": list(fresh["shelves"])})
+            elif url in old_by_url:
+                old = old_by_url[url]
+                merged.append({"url": url, "allowedPins": list(old.get("allowedPins", [])),
+                               "shelves": list(old.get("shelves", []))})
+        if include_shared:
+            if have_format:
+                fmt = pulled_format
+            if pulled_led is not None:
+                led = pulled_led
+        saved = True
+        try:
+            _buddysearch_save_locations_stored(fmt, led, merged)
+        except sqlite3.Error as exc:
+            return 500, {"detail": f"database error: {exc}"}
+    _buddysearch_set_locations_sync("pull", results)
+    return 200, _buddysearch_locations_payload()
+
+
 def database_payload() -> dict[str, object]:
     payload: dict[str, object] = {
         "ready": False,
@@ -22162,18 +23179,21 @@ class Handler(BaseHTTPRequestHandler):
               headers: dict[str, str] | None = None) -> None:
         self._last_status = code
         body = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        if www_auth:
-            self.send_header("WWW-Authenticate", "Bearer")
-        if headers:
-            for key, value in headers.items():
-                self.send_header(key, value)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if www_auth:
+                self.send_header("WWW-Authenticate", "Bearer")
+            if headers:
+                for key, value in headers.items():
+                    self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass  # client navigated away / closed the connection
 
     def _error(self, code: int, detail: str) -> None:
         self._json(code, {"detail": detail})
@@ -27330,6 +28350,76 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _buddysearch_request(self, path: str, method: str) -> bool:
+        norm = path.rstrip("/")
+        if norm not in ("/api/v1/buddysearch/config", "/api/v1/buddysearch/scan",
+                        "/api/v1/buddysearch/search", "/api/v1/buddysearch/locations",
+                        "/api/v1/buddysearch/locations/pull"):
+            return False
+
+        def gate(perm: str) -> bool:
+            res = self._authorize((perm,))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return False
+            return True
+
+        if norm == "/api/v1/buddysearch/config":
+            if method == "GET":
+                if not gate("settings:read"):
+                    return True
+                self._result(*buddysearch_config_get())
+                return True
+            if method in ("PUT", "PATCH", "POST"):
+                if not gate("settings:update"):
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*buddysearch_config_put(payload))
+                return True
+        if norm == "/api/v1/buddysearch/scan" and method == "POST":
+            if not gate("settings:update"):
+                return True
+            self._result(*buddysearch_scan())
+            return True
+        if norm == "/api/v1/buddysearch/search" and method == "POST":
+            if not gate("inventory:read"):
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            self._result(*buddysearch_search(payload))
+            return True
+        if norm == "/api/v1/buddysearch/locations":
+            if method == "GET":
+                if not gate("settings:read"):
+                    return True
+                self._result(*buddysearch_locations_get())
+                return True
+            if method in ("PUT", "PATCH", "POST"):
+                if not gate("settings:update"):
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*buddysearch_locations_put(payload))
+                return True
+        if norm == "/api/v1/buddysearch/locations/pull" and method == "POST":
+            if not gate("settings:update"):
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            self._result(*buddysearch_locations_pull(payload))
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
@@ -28223,6 +29313,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(path, "GET"):
             return
+        if self._buddysearch_request(path, "GET"):
+            return
         if self._library_request(path, "GET", urlparse(self.path).query):
             return
         if self._queue_request(path, "GET", urlparse(self.path).query):
@@ -28306,6 +29398,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, get_settings())
             return
+        if self._buddysearch_request(path, method):
+            return
         if self._notifications_request(path, method, urlparse(self.path).query):
             return
         if self._admin_request(path, method):
@@ -28377,6 +29471,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._admin_request(parsed.path, "POST"):
             return
         if self._external_links_request(parsed.path, "POST"):
+            return
+        if self._buddysearch_request(parsed.path, "POST"):
             return
         if self._library_request(parsed.path, "POST", parsed.query):
             if 200 <= getattr(self, "_last_status", 0) < 300:

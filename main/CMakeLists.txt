@@ -12,6 +12,7 @@ idf_component_register(
         bam_projects
         bam_finance
         bam_notifications
+        bam_buddysearch
         esp_http_server
         esp_eth
         esp_netif
