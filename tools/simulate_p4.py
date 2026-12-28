@@ -60,6 +60,10 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 SIM_WEB = ROOT / "tools" / "sim_web"
+try:
+    import bambu_lan
+except ImportError:  # pragma: no cover - module lives next to this script
+    bambu_lan = None
 DEFAULT_SPA_DIR = ROOT / ".upstream" / "bambuddy" / "static"
 _SPA_CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -22110,6 +22114,38 @@ def verify_long_lived_token(token: str, scopes: tuple[str, ...] = LLT_SCOPES) ->
         con.close()
 
 
+def _live_printer_status(printer_id: int, name: str, printer_row: object,
+                          force: bool = False) -> dict | None:
+    """Fetch / map live Bambu LAN telemetry when --live-printers is enabled."""
+    if not STATE.get("live_printers") or bambu_lan is None or not isinstance(printer_row, dict):
+        return None
+    ip = printer_row.get("ip_address")
+    serial = printer_row.get("serial_number")
+    code = printer_row.get("access_code")
+    if not ip or not serial or not code:
+        return None
+    cache = STATE.setdefault("live_status", {})
+    if not isinstance(cache, dict):
+        cache = {}
+        STATE["live_status"] = cache
+    entry = cache.get(printer_id)
+    now = time.time()
+    if not force and isinstance(entry, dict) and now - float(entry.get("at", 0.0)) < 3.0:
+        return entry.get("status")
+    try:
+        status = bambu_lan.fetch_status(
+            int(printer_id), str(name), str(ip), str(code), str(serial),
+            base=_printer_status_stub(int(printer_id), str(name)))
+    except Exception:  # noqa: BLE001 - fall back to cached/stub on LAN errors
+        if isinstance(entry, dict) and isinstance(entry.get("status"), dict):
+            cached = dict(entry["status"])
+            cached["connected"] = False
+            return cached
+        return None
+    cache[printer_id] = {"at": time.time(), "status": status}
+    return status
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "BamBuddy-P4-Sim/0.1"
 
@@ -22983,11 +23019,32 @@ class Handler(BaseHTTPRequestHandler):
                     self._result(st, body)
                     return True
                 if rest[1] == "status":
-                    self._result(200, _printer_status_stub(printer_id, str(body.get("name") or "")))
+                    live = None
+                    if STATE.get("live_printers"):
+                        st_secret, body_secret = printers_get(printer_id, True, res["caller"])
+                        if st_secret == 200 and isinstance(body_secret, dict):
+                            live = _live_printer_status(printer_id, str(body.get("name") or ""), body_secret)
+                    self._result(200, live if live is not None
+                                 else _printer_status_stub(printer_id, str(body.get("name") or "")))
                 elif rest[1] == "inventory-remain":
                     self._result(200, {"inventory_remain_g": {}, "slot_materials": []})
                 else:
                     self._result(200, {})
+                return True
+            if (len(rest) == 2 and rest[0].isdigit() and rest[1] == "refresh-status"
+                    and method == "POST"):
+                res = self._authorize(("printers:read",))
+                if not res["allowed"]:
+                    self._send_gate_failure(res)
+                    return True
+                printer_id = int(rest[0])
+                st, body = printers_get(printer_id, True, res["caller"])
+                if st != 200 or not isinstance(body, dict):
+                    self._result(st, body)
+                    return True
+                live = _live_printer_status(printer_id, str(body.get("name") or ""), body, force=True)
+                self._result(200, live if live is not None
+                             else _printer_status_stub(printer_id, str(body.get("name") or "")))
                 return True
             if len(rest) != 1 or not rest[0].isdigit():
                 self._error(404, "Not Found")
@@ -28354,6 +28411,9 @@ def main() -> int:
                         help="directory with a built upstream SPA (default: auto-detect .upstream/bambuddy/static)")
     parser.add_argument("--no-spa", action="store_true",
                         help="serve the built-in status preview at / instead of the upstream SPA")
+    parser.add_argument("--live-printers", action="store_true",
+                        help="fetch live Bambu LAN status for configured printers (MQTT/TLS 8883); "
+                             "also enabled by BAM_SIM_LIVE_PRINTERS=1")
     args = parser.parse_args()
 
     spa_dir: Path | None = None
@@ -28376,6 +28436,8 @@ def main() -> int:
         ip=args.ip,
         db_path=(SIM_DATA / "bambuddy.db"),
         spa_dir=str(spa_dir) if spa_dir is not None else None,
+        live_printers=bool(args.live_printers or os.environ.get("BAM_SIM_LIVE_PRINTERS", "").lower()
+                           in ("1", "true", "yes", "on")),
     )
     STATE["default_groups"] = default_groups()
     if not args.no_sd:
@@ -28386,6 +28448,8 @@ def main() -> int:
     if not args.no_sd:
         threading.Thread(target=_sweeper_loop, daemon=True).start()
     print(f"BambuTagger-BamBuddy-P4 simulation (Phase 2c) listening on http://{args.host}:{args.port}")
+    if STATE.get("live_printers"):
+        print("  live printer telemetry enabled (MQTT/TLS 8883 via tools/bambu_lan.py)")
     print("  GET  /api/health                      -> simulated P4 health JSON (incl. database)")
     print("  GET/PUT/PATCH /api/v1/settings        -> SQLite-backed settings subset (.sim/bambuddy.db)")
     print("  GET  /api/v1/auth/status              -> auth state (setup_completed/auth_enabled)")

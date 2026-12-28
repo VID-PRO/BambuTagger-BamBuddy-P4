@@ -292,6 +292,19 @@ Styled printer-location groups (#2962): the location name itself stays the free-
   `{"inventory_remain_g": {}, "slot_materials": []}`; `POST /api/v1/printers/camera/stream-token`
   (permission `camera:view`) mints an opaque 60-minute `camera_stream` token. All are printer
   scope gated for the per-printer routes (out of scope -> 404 Printer not found).
+- **Host live printer telemetry (simulator):** `tools/bambu_lan.py` speaks the Bambu LAN
+  protocol with stdlib only: MQTT 3.1.1 over TLS 8883 (`bblp` + access code, subscribe
+  `device/<serial>/report`, `pushall` on `device/<serial>/request`) and implicit-TLS FTPS 990
+  (with TLS session reuse for `vsftpd`) for read-only file listings. Started with
+  `python tools/simulate_p4.py --live-printers` (or `BAM_SIM_LIVE_PRINTERS=1`), the simulator's
+  `GET /api/v1/printers/{id}/status` and `POST /api/v1/printers/{id}/refresh-status` fetch the
+  real report for printers whose stored IP/serial/access code are present, map it onto
+  `PrinterStatus` (state, subtask/gcode, percent/remaining minutes, layers, nozzle/bed/chamber
+  temperatures, AMS units + trays with humidity/temp/drying fields, `vt_tray`, SD card, Wi-Fi
+  signal, chamber light, speed, airduct mode), cache it for 3 seconds and fall back to the
+  cached snapshot marked `connected=false` (or the offline stub) on LAN errors. Default mode
+  stays the existing offline stub. The ESP32-P4 firmware live MQTT/FTPS client remains part of
+  the hardware bring-up work.
 - **Printer-scope filtering is enforced across the ported route families**: the core
   (groups/API-key validation + persistence, `/printers`, `/printer-locations`, secret
   visibility, delete cleanup), print log, maintenance, inventory AMS assignments, the print

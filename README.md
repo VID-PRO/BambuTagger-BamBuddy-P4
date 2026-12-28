@@ -668,6 +668,11 @@ batches implemented; library-file sources since the library slice)
   `user_totp.secret` encryption, OIDC provider CRUD (encrypted client secrets),
   LDAP settings/connection test, long-lived camera tokens; live LDAP search/provision +
   OIDC/LDAP login flows still deferred
+- [x] Host live printer telemetry in the simulator (`tools/bambu_lan.py`,
+  `--live-printers`/`BAM_SIM_LIVE_PRINTERS=1`): read-only MQTT/TLS `pushall` report mapped
+  onto `PrinterStatus` (state/progress/layers/temps/AMS trays/vt_tray/SD/Wi-Fi/light) with
+  3 s cache and cached/stub fallback; `POST /printers/{id}/refresh-status`; tests in
+  `tests/test_simulator_live_printer.py` (firmware live MQTT/FTPS still part of board bring-up)
 - [x] Phase 3 software slice: notifications, message templates & background sweepers
   (`docs/NOTIFICATIONS.md`): provider CRUD with write-only secret masking/merge and printer
   scope, test-config/test-all/provider-test, logs list/stats/clear with scope filtering,
@@ -815,7 +820,8 @@ FINANCE.md               Phase-2c contract: finance defaults, cost centers, budg
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA/email/SMTP, admin, domain, maintenance, archives, queue, library, notifications/templates/sweepers, WS hub, schema v27)
+  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA/email/SMTP, admin, domain, maintenance, archives, queue, library, notifications/templates/sweepers, WS hub, schema v28)
+  bambu_lan.py             stdlib Bambu LAN client for host live telemetry (MQTT/TLS 8883 + implicit FTPS 990)
   sim_web/index.html       Phase-1d/2 Web-UI preview (auth, admin, domain cards, demo login)
 upstream.lock.json         pinned upstream commit + app version
 upstream/port-map.json     upstream path -> area/handling/local target rules

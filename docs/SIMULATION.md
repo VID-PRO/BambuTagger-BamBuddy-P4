@@ -31,6 +31,7 @@ Options:
 | `--reset-sim-db` | off | Delete `.sim/bambuddy.db` before start (fresh install, `requires_setup: true`) |
 | `--spa-dir` | auto | Directory holding a built upstream SPA (default: `.upstream/bambuddy/static` when `index.html` exists); missing directory falls back to the built-in preview |
 | `--no-spa` | off | Force the built-in status preview at `/` instead of the upstream SPA |
+| `--live-printers` | off (env `BAM_SIM_LIVE_PRINTERS=1`) | Fetch live Bambu LAN telemetry (MQTT/TLS 8883 via `tools/bambu_lan.py`) for configured printers and expose it through `/printers/{id}/status` + `/refresh-status`; cached 3 s, cached/stub fallback on LAN errors; read-only (`pushall`), FTPS file listing available in the helper |
 
 ## Upstream Bambuddy SPA (host build)
 
@@ -326,7 +327,10 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 - `tests/test_simulator_sweepers.py` - auth token/rate-event/OTP pruning, trash retention
   hard-delete, library/archive auto-purge with 24 h throttle, favorites/external/never-printed
   rules, archive purge_stats hard delete
-- `tests/test_simulator_auth_email.py` — SMTP settings/validation/password retention and
+- `tests/test_simulator_live_printer.py` - `tools/bambu_lan.py` report -> `PrinterStatus`
+  mapping (AMS/trays/vt_tray/temps/lights), `/status` live fetch + 3 s cache,
+  `/refresh-status` bypass/fallback on LAN failure, offline default and permissions
+- `tests/test_simulator_auth_email.py` - SMTP settings/validation/password retention and
   test delivery against a local fake SMTP server, advanced-auth admin gate, forgot/reset
   password link flow (single-use, expiry, LDAP exclusion, rate limits), email OTP
   enable/login/verify/disable + attempt/send limits, admin 2FA reset, TOTP Fernet encryption
