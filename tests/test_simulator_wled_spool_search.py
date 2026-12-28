@@ -440,13 +440,36 @@ class WledSimulatorApiTestCase(unittest.TestCase):
                                    {"url": "http://wled.local"}, token=reader)[0], 403)
         self.assertEqual(self.send("POST", f"{BASE}/highlight", {"spool_ids": []}, token=reader)[0], 200)
         self.assertEqual(self.send("POST", f"{BASE}/clear", token=reader)[0], 200)
-        # API key with can_read_status maps inventory:read -> highlight/clear allowed, config writes denied.
+        # Read-only API key: highlight/clear allowed, config/test denied.
         caller = sim.authorize(f"Bearer {self.token}", None, ("api_keys:create",))["caller"]
-        status, key = sim.api_keys_create(caller, {"name": "wled", "can_read_status": True})
+        status, key = sim.api_keys_create(caller, {"name": "wled-read", "can_read_status": True,
+                                                   "can_manage_inventory": False})
         self.assertEqual(status, 201, key)
         self.assertEqual(self.send("POST", f"{BASE}/highlight", {"spool_ids": []},
                                    headers={"X-API-Key": key["key"]})[0], 200)
         self.assertEqual(self.send("GET", f"{BASE}/config", headers={"X-API-Key": key["key"]})[0], 403)
+        self.assertEqual(self.send("PUT", f"{BASE}/config", _config(),
+                                   headers={"X-API-Key": key["key"]})[0], 403)
+        self.assertEqual(self.send("POST", f"{BASE}/test-connection", {"url": "http://wled.local"},
+                                   headers={"X-API-Key": key["key"]})[0], 403)
+        # SpoolBuddy-style key: can_manage_inventory maps inventory:update, so
+        # config read/write and test-connection work with an API key.
+        status, key = sim.api_keys_create(caller, {"name": "spoolbuddy", "can_read_status": True,
+                                                   "can_manage_inventory": True})
+        self.assertEqual(status, 201, key)
+        headers = {"X-API-Key": key["key"]}
+        wled_sink = _FakeWled()
+        try:
+            status, cfg = self.send("GET", f"{BASE}/config", headers=headers)
+            self.assertEqual(status, 200, cfg)
+            status, saved = self.send("PUT", f"{BASE}/config",
+                                      _config(shelves=[_shelf(url=wled_sink.url)]), headers=headers)
+            self.assertEqual(status, 200, saved)
+            status, info = self.send("POST", f"{BASE}/test-connection",
+                                     {"url": wled_sink.url}, headers=headers)
+            self.assertEqual(status, 200, info)
+        finally:
+            wled_sink.close()
         sim.STATE["sd_mounted"] = False
         self.assertEqual(self.send("GET", f"{BASE}/config", token=self.token)[0], 503)
         self.assertEqual(self.send("PUT", f"{BASE}/config", _config(), token=self.token)[0], 503)
@@ -635,14 +658,16 @@ class WledSimulatorApiTestCase(unittest.TestCase):
                     isinstance(f.get("seg"), list) and f["seg"][0].get("id") == 1
                     and "i" in f["seg"][0] for f in shared.frames)))
                 self.assertIn({"seg": [{"id": 0, "frz": False}]}, shared.frames)
-                self.assertEqual(sorted(manager._touched), [(shared.url, 1)])
+                # The frame reaches the server before the client processes the
+                # response and drops the old segment from its touched set.
+                self.assertTrue(_wait_for(lambda: sorted(manager._touched) == [(shared.url, 1)]))
                 before = len(shared.frames)
                 manager.clear()
                 self.assertTrue(_wait_for(lambda: len(shared.frames) > before and
                                           any(f == {"seg": [{"id": 1, "frz": False}]}
                                               for f in shared.frames[before:])))
                 self.assertNotIn({"seg": [{"id": 0, "frz": False}]}, shared.frames[before:])
-                self.assertEqual(manager._touched, set())
+                self.assertTrue(_wait_for(lambda: not manager._touched))
                 manager.stop_for_tests()
             finally:
                 shared.close()

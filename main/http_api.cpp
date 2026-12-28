@@ -313,7 +313,7 @@ esp_err_t settings_update_handler(httpd_req_t *req) {
 // ---- /api/v1/inventory/wled-search/* (WLED spool search) --------------------
 
 esp_err_t wled_spool_config_get_handler(httpd_req_t *req) {
-  static const char *const perms[] = {"printers:update"};
+  static const char *const perms[] = {"inventory:update"};
   esp_err_t send_err = ESP_OK;
   if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
   int status = 500;
@@ -322,7 +322,7 @@ esp_err_t wled_spool_config_get_handler(httpd_req_t *req) {
 }
 
 esp_err_t wled_spool_config_update_handler(httpd_req_t *req) {
-  static const char *const perms[] = {"printers:update"};
+  static const char *const perms[] = {"inventory:update"};
   esp_err_t send_err = ESP_OK;
   if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
   std::string body;
@@ -359,7 +359,7 @@ esp_err_t wled_spool_clear_handler(httpd_req_t *req) {
 }
 
 esp_err_t wled_spool_test_connection_handler(httpd_req_t *req) {
-  static const char *const perms[] = {"printers:update"};
+  static const char *const perms[] = {"inventory:update"};
   esp_err_t send_err = ESP_OK;
   if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
   std::string body;

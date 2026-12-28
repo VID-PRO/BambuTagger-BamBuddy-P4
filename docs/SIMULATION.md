@@ -82,9 +82,10 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
   the gated endpoints answer 503 like the firmware.
 - **WLED spool search** (details [WLED_SEARCH.md](WLED_SEARCH.md)):
-  `GET/PUT /api/v1/inventory/wled-search/config` (`printers:update`),
+  `GET/PUT /api/v1/inventory/wled-search/config` (`inventory:update`),
   `POST /api/v1/inventory/wled-search/highlight|clear` (`inventory:read`),
-  `POST /api/v1/inventory/wled-search/test-connection` (`printers:update`); config stored in
+  `POST /api/v1/inventory/wled-search/test-connection` (`inventory:update`; maps to
+  `can_manage_inventory` for API keys); config stored in
   `settings` key `wled_spool_search_config`, background manager drives WLED `/json/state`
   (pulse frames, per-segment unfreeze, 2–30 s retry backoff) via
   `tools/wled_spool_search.py`; free-text `storage_location` auto-creates Location rows.

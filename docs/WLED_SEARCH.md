@@ -49,11 +49,15 @@ All endpoints live under `/api/v1/inventory/wled-search`:
 
 | Method | Path | Permission | Description |
 | --- | --- | --- | --- |
-| GET | `/config` | `printers:update` | Read the stored (or default) configuration |
-| PUT | `/config` | `printers:update` | Validate, persist and apply immediately (active highlight recomputed) |
+| GET | `/config` | `inventory:update` | Read the stored (or default) configuration |
+| PUT | `/config` | `inventory:update` | Validate, persist and apply immediately (active highlight recomputed) |
 | POST | `/highlight` | `inventory:read` | Highlight matching spools; empty list clears |
 | POST | `/clear` | `inventory:read` | Clear highlight and unfreeze touched segments |
-| POST | `/test-connection` | `printers:update` | `GET <url>/json/info`; returns `{name, version, leds, max_segments}`; 422 invalid URL, 502 WLED error (`WLED returned HTTP <code>` / `Could not connect to WLED`) |
+| POST | `/test-connection` | `inventory:update` | `GET <url>/json/info`; returns `{name, version, leds, max_segments}`; 422 invalid URL, 502 WLED error (`WLED returned HTTP <code>` / `Could not connect to WLED`) |
+
+`inventory:update` maps to the `can_manage_inventory` API-key scope, so SpoolBuddy's
+standard API key (and other inventory-managing keys) can load/save the WLED config and
+run connection tests. `printers:update` is admin-only for API keys.
 
 `POST /highlight` accepts either the payload sent by the Filament page (works
 for Spoolman IDs too; duplicate/negative IDs skipped, first duplicate wins):

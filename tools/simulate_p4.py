@@ -27536,12 +27536,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if sub == "/config":
             if method == "GET":
-                if not gate("printers:update"):
+                if not gate("inventory:update"):
                     return True
                 self._result(*wled_spool_config_get())
                 return True
             if method == "PUT":
-                if not gate("printers:update"):
+                if not gate("inventory:update"):
                     return True
                 payload, err = self._read_json()
                 if err:
@@ -27564,7 +27564,7 @@ class Handler(BaseHTTPRequestHandler):
             self._result(*wled_spool_clear())
             return True
         if sub == "/test-connection" and method == "POST":
-            if not gate("printers:update"):
+            if not gate("inventory:update"):
                 return True
             payload, err = self._read_json()
             if err:
