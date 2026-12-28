@@ -107,7 +107,8 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
   `GET/PUT /notification-templates[...]` (44 seeded defaults), `GET/PUT
   /user-notifications/preferences`; `run_sweepers(now)` + daemon sweeper thread. Simulator
   email delivery uses `smtplib`; webhook/ntfy/discord/gotify/bark/telegram/pushover/callmebot/
-  homeassistant delivery is implemented host-side with SSRF guards.
+  homeassistant delivery is implemented host-side with SSRF guards (same provider set in
+  firmware via lwIP/mbedTLS HTTP(S)); only `notify` is unavailable on the device.
 - **SMTP, password reset, email OTP & encryption** (Phase 1e rest) — `GET/POST
   /api/v1/auth/smtp`, `POST /api/v1/auth/smtp/test` (real `smtplib` delivery, e.g. to a local
   fake SMTP server), `POST /api/v1/auth/advanced-auth/enable|disable`, `POST

@@ -87,7 +87,7 @@ map/report workflow. "Complete" means feature/API parity for the server, not run
       PBKDF2-hashed, 365-day cap, scopes camera_stream/camwall/overlay, verify helper) in
       firmware + simulator; `tests/test_simulator_oidc_ldap_tokens.py`
 - [ ] Auth/identity follow-ups still open: LDAP directory search/provision + LDAP/OIDC login
-      flows (need live directory/IdP), notification HTTP transports on P4/live dispatch.
+      flows (need live directory/IdP), live notification event dispatch.
  from `upstream/routes.json` and an API conformance
       harness against upstream fixtures (simulator covers health/settings/auth/admin APIs).
 - [ ] Native host-side C++ tests for storage/auth logic (current host tests cover the Python
@@ -702,7 +702,7 @@ Defined in `upstream/port-map.json`; reviewed on every upstream import:
    printer/spool inventory flow on the device.
 3. Phase 2c remaining hardware/companion work: MQTT/FTPS printer connectivity,
    status/telemetry endpoints, assignment auto-configure, live queue scheduler/dispatch/
-   start/stop against real printers, camera/WLED/drying/plate detection, notification HTTP
-   transports/live event dispatch, server-side slicing/geometry previews/STL/PDF thumbnails
-   and remaining library/printer media routes; Phase 1e rest still open: LDAP/OIDC flows.
+   start/stop against real printers, camera/WLED/drying/plate detection, live notification
+   event dispatch, server-side slicing/geometry previews/STL/PDF thumbnails and remaining
+   library/printer media routes; Phase 1e rest still open: LDAP/OIDC login/search flows.
 4. Add API conformance fixtures and CI artifact upload for the P4 firmware.

@@ -679,9 +679,9 @@ batches implemented; library-file sources since the library slice)
 - [ ] Phase 2c remaining hardware/companion work: MQTT/FTPS printer connectivity and live
   telemetry (`printer_status`/`get_status`, assignment auto-configure, live queue
   dispatch/scheduler/start/stop against real printers), camera/WLED/drying/plate detection,
-  notification HTTP transports on the P4 / live event dispatch, cloud/HA/Spoolman, server-side
-  slicing/geometry preview/STL/PDF thumbnails, remaining media routes for library/printer
-  images/icons and runtime variant dispatch
+  live notification event dispatch, cloud/HA/Spoolman, server-side slicing/geometry
+  preview/STL/PDF thumbnails, remaining media routes for library/printer images/icons and
+  runtime variant dispatch
 - [ ] Remaining `/api/v1/*` routes/models (LDAP/OIDC SSO flows, long-lived tokens, ...) and
   API conformance harness extensions
 - [ ] ESP32-C5 Wi-Fi 6 / BLE via ESP-Hosted as second network interface

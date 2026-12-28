@@ -23,6 +23,12 @@
 #include <vector>
 
 #include "bam_auth_internal.h"
+#include "esp_crt_bundle.h"
+#include "lwip/netdb.h"
+#include "lwip/sockets.h"
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/ssl.h"
 
 extern "C" {
 extern const char notification_defaults_json_start[] asm("_binary_notification_defaults_json_start");
@@ -785,6 +791,256 @@ bool config_bool_default_true(const cJSON *config, const char *key) {
   return true;
 }
 
+std::string url_encode_component(const std::string &s) {
+  static const char *hex = "0123456789ABCDEF";
+  std::string out;
+  for (unsigned char c : s) {
+    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out.push_back('%');
+      out.push_back(hex[c >> 4]);
+      out.push_back(hex[c & 0x0F]);
+    }
+  }
+  return out;
+}
+
+std::string sanitize_header(const std::string &value) {
+  std::string out;
+  out.reserve(value.size());
+  for (char c : value) out.push_back((c == '\r' || c == '\n') ? ' ' : c);
+  return out;
+}
+
+bool safe_provider_url(const std::string &url, const char *label, std::string &err) {
+  const size_t sep = url.find("://");
+  if (sep == std::string::npos) {
+    err = std::string(label) + " URL must be an http or https address";
+    return false;
+  }
+  const std::string scheme = to_lower_ascii(url.substr(0, sep));
+  if (scheme != "http" && scheme != "https") {
+    err = std::string(label) + " URL must be an http or https address";
+    return false;
+  }
+  std::string rest = url.substr(sep + 3);
+  const size_t slash = rest.find('/');
+  std::string hostport = rest.substr(0, slash == std::string::npos ? std::string::npos : slash);
+  std::string host = hostport;
+  const size_t colon = hostport.rfind(':');
+  if (colon != std::string::npos && hostport.find(':') == colon) host = hostport.substr(0, colon);
+  host = to_lower_ascii(host);
+  if (host.empty()) {
+    err = std::string(label) + " URL is required";
+    return false;
+  }
+  if (host == "localhost" || host == "::1" || host == "[::1]" || host.rfind("127.", 0) == 0 ||
+      host == "0.0.0.0") {
+    err = std::string(label) + " URL must not point to a local address";
+    return false;
+  }
+  bool private_host = host.rfind("10.", 0) == 0 || host.rfind("192.168.", 0) == 0 ||
+                      host.rfind("169.254.", 0) == 0 || host.rfind("172.", 0) == 0;
+  if (private_host) {
+    err = std::string(label) + " URL must not point to a private address";
+    return false;
+  }
+  return true;
+}
+
+struct HttpHeader {
+  std::string name;
+  std::string value;
+};
+
+struct ParsedHttpUrl {
+  std::string host;
+  std::string path = "/";
+  int port = 80;
+  bool tls = false;
+};
+
+bool parse_http_url(const std::string &url, ParsedHttpUrl &out) {
+  const size_t sep = url.find("://");
+  if (sep == std::string::npos) return false;
+  const std::string scheme = to_lower_ascii(url.substr(0, sep));
+  if (scheme != "http" && scheme != "https") return false;
+  out.tls = scheme == "https";
+  out.port = out.tls ? 443 : 80;
+  const std::string rest = url.substr(sep + 3);
+  const size_t slash = rest.find('/');
+  std::string hostport = rest.substr(0, slash == std::string::npos ? std::string::npos : slash);
+  out.path = slash == std::string::npos ? "/" : rest.substr(slash);
+  const size_t colon = hostport.rfind(':');
+  if (colon != std::string::npos && hostport.find(':') == colon) {
+    const std::string port_s = hostport.substr(colon + 1);
+    if (port_s.empty()) return false;
+    for (char c : port_s) if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    const long p = std::strtol(port_s.c_str(), nullptr, 10);
+    if (p <= 0 || p > 65535) return false;
+    out.port = static_cast<int>(p);
+    hostport = hostport.substr(0, colon);
+  }
+  out.host = hostport;
+  return !out.host.empty();
+}
+
+class HttpTlsClient {
+ public:
+  HttpTlsClient() {
+    mbedtls_ssl_init(&ssl_);
+    mbedtls_ssl_config_init(&conf_);
+    mbedtls_entropy_init(&entropy_);
+    mbedtls_ctr_drbg_init(&ctr_);
+  }
+  ~HttpTlsClient() {
+    mbedtls_ssl_free(&ssl_);
+    mbedtls_ssl_config_free(&conf_);
+    mbedtls_ctr_drbg_free(&ctr_);
+    mbedtls_entropy_free(&entropy_);
+  }
+  bool handshake(int fd, const std::string &host) {
+    fd_ = fd;
+    static const unsigned char kPers[] = "bambuddy-http";
+    if (mbedtls_ctr_drbg_seed(&ctr_, mbedtls_entropy_func, &entropy_, kPers, sizeof(kPers) - 1) != 0) return false;
+    if (mbedtls_ssl_config_defaults(&conf_, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                    MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
+      return false;
+    }
+    mbedtls_ssl_conf_authmode(&conf_, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_rng(&conf_, mbedtls_ctr_drbg_random, &ctr_);
+    esp_crt_bundle_attach(&conf_);
+    if (mbedtls_ssl_setup(&ssl_, &conf_) != 0) return false;
+    mbedtls_ssl_set_hostname(&ssl_, host.c_str());
+    mbedtls_ssl_set_bio(&ssl_, &fd_, bio_send, bio_recv, nullptr);
+    int rc = 0;
+    while ((rc = mbedtls_ssl_handshake(&ssl_)) != 0) {
+      if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) return false;
+    }
+    ready_ = true;
+    return true;
+  }
+  bool write_all(const std::string &data) {
+    size_t off = 0;
+    while (off < data.size()) {
+      const int n = mbedtls_ssl_write(&ssl_, reinterpret_cast<const unsigned char *>(data.data() + off),
+                                      data.size() - off);
+      if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+      if (n <= 0) return false;
+      off += static_cast<size_t>(n);
+    }
+    return true;
+  }
+  int read_some(char *buf, size_t len) {
+    for (;;) {
+      const int n = mbedtls_ssl_read(&ssl_, reinterpret_cast<unsigned char *>(buf), len);
+      if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+      return n;
+    }
+  }
+  void close() {
+    if (ready_) {
+      mbedtls_ssl_close_notify(&ssl_);
+      ready_ = false;
+    }
+  }
+
+ private:
+  static int bio_send(void *ctx, const unsigned char *buf, size_t len) {
+    const int fd = *reinterpret_cast<const int *>(ctx);
+    const int n = lwip_send(fd, buf, len, 0);
+    return n <= 0 ? -1 : n;
+  }
+  static int bio_recv(void *ctx, unsigned char *buf, size_t len) {
+    const int fd = *reinterpret_cast<const int *>(ctx);
+    const int n = lwip_recv(fd, buf, len, 0);
+    if (n == 0) return 0;
+    return n < 0 ? -1 : n;
+  }
+  int fd_ = -1;
+  bool ready_ = false;
+  mbedtls_ssl_context ssl_;
+  mbedtls_ssl_config conf_;
+  mbedtls_entropy_context entropy_;
+  mbedtls_ctr_drbg_context ctr_;
+};
+
+int http_request(const ParsedHttpUrl &url, const std::string &method, const std::vector<HttpHeader> &headers,
+                 const std::string &body) {
+  struct addrinfo hints = {};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  char port_s[16];
+  std::snprintf(port_s, sizeof(port_s), "%d", url.port);
+  struct addrinfo *res = nullptr;
+  if (getaddrinfo(url.host.c_str(), port_s, &hints, &res) != 0 || res == nullptr) return 0;
+  int fd = -1;
+  for (struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
+    fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) continue;
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+    lwip_close(fd);
+    fd = -1;
+  }
+  freeaddrinfo(res);
+  if (fd < 0) return 0;
+  struct timeval tv = {};
+  tv.tv_sec = 10;
+  tv.tv_usec = 0;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  HttpTlsClient tls;
+  if (url.tls && !tls.handshake(fd, url.host)) {
+    lwip_close(fd);
+    return 0;
+  }
+  std::string req = method + " " + url.path + " HTTP/1.1\r\nHost: " + url.host;
+  if ((url.tls && url.port != 443) || (!url.tls && url.port != 80)) req += ":" + std::to_string(url.port);
+  req += "\r\nConnection: close\r\n";
+  if (!body.empty() || method == "POST") req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  for (const auto &h : headers) req += h.name + ": " + sanitize_header(h.value) + "\r\n";
+  req += "\r\n";
+  req += body;
+  bool sent = true;
+  if (url.tls) {
+    sent = tls.write_all(req);
+  } else {
+    size_t off = 0;
+    while (off < req.size()) {
+      const int n = lwip_send(fd, req.data() + off, req.size() - off, 0);
+      if (n <= 0) {
+        sent = false;
+        break;
+      }
+      off += static_cast<size_t>(n);
+    }
+  }
+  if (!sent) {
+    tls.close();
+    lwip_close(fd);
+    return 0;
+  }
+  std::string response;
+  char buf[512];
+  while (response.size() < 2048 && response.find('\n') == std::string::npos) {
+    const int n = url.tls ? tls.read_some(buf, sizeof(buf)) : lwip_recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0) break;
+    response.append(buf, static_cast<size_t>(n));
+  }
+  tls.close();
+  lwip_close(fd);
+  const size_t sp = response.find(' ');
+  if (response.rfind("HTTP/", 0) != 0 || sp == std::string::npos) return 0;
+  return std::atoi(response.c_str() + sp + 1);
+}
+
+std::pair<bool, std::string> http_result(int status) {
+  if (status >= 200 && status < 300) return {true, "Message sent successfully"};
+  if (status > 0) return {false, "HTTP " + std::to_string(status)};
+  return {false, "Request failed"};
+}
+
 std::pair<bool, std::string> deliver_notification(const std::string &type, const cJSON *config,
                                                   const std::string &title, const std::string &message) {
   if (type == "email") {
@@ -814,6 +1070,166 @@ std::pair<bool, std::string> deliver_notification(const std::string &type, const
                                                to.c_str(), ("[Bambuddy] " + title).c_str(), message.c_str(), "");
     if (!ok) return {false, "Email error: SMTP send failed"};
     return {true, "Email sent successfully"};
+  }
+  if (type == "webhook") {
+    const std::string url = config_string(config, "webhook_url");
+    if (url.empty()) return {false, "Webhook URL is required"};
+    std::string err;
+    if (!safe_provider_url(url, "Webhook", err)) return {false, err};
+    ParsedHttpUrl u;
+    if (!parse_http_url(url, u)) return {false, "Webhook URL must be an http or https address"};
+    const std::string format = config_string(config, "payload_format");
+    cJSON *payload = cJSON_CreateObject();
+    if (payload == nullptr) return {false, "out of memory"};
+    if (format == "slack") {
+      cJSON_AddStringToObject(payload, "text", ("*" + title + "*\n" + message).c_str());
+    } else {
+      cJSON_AddStringToObject(payload, "title", title.c_str());
+      cJSON_AddStringToObject(payload, "message", message.c_str());
+      cJSON_AddStringToObject(payload, "source", "bambuddy");
+    }
+    const std::string body = json_text(payload);
+    cJSON_Delete(payload);
+    std::vector<HttpHeader> headers = {{"Content-Type", "application/json"}};
+    const std::string auth = config_string(config, "auth_header");
+    if (!auth.empty()) headers.push_back({"Authorization", auth});
+    return http_result(http_request(u, "POST", headers, body));
+  }
+  if (type == "ntfy") {
+    std::string server = config_string(config, "server");
+    if (server.empty()) server = "https://ntfy.sh";
+    while (!server.empty() && server.back() == '/') server.pop_back();
+    const std::string topic = config_string(config, "topic");
+    if (topic.empty()) return {false, "Topic is required"};
+    std::string err;
+    if (!safe_provider_url(server, "ntfy server", err)) return {false, err};
+    ParsedHttpUrl u;
+    if (!parse_http_url(server + "/" + url_encode_component(topic), u)) return {false, "Invalid ntfy server URL"};
+    std::vector<HttpHeader> headers = {{"Title", title}, {"Content-Type", "text/plain; charset=utf-8"}};
+    const std::string token = config_string(config, "auth_token");
+    if (!token.empty()) headers.push_back({"Authorization", "Bearer " + token});
+    return http_result(http_request(u, "POST", headers, message));
+  }
+  if (type == "discord") {
+    const std::string url = config_string(config, "webhook_url");
+    if (url.empty()) return {false, "Webhook URL is required"};
+    if (url.rfind("https://discord.com/api/webhooks/", 0) != 0 &&
+        url.rfind("https://discordapp.com/api/webhooks/", 0) != 0) {
+      return {false, "Invalid Discord webhook URL"};
+    }
+    ParsedHttpUrl u;
+    if (!parse_http_url(url, u)) return {false, "Invalid Discord webhook URL"};
+    cJSON *payload = cJSON_CreateObject();
+    if (payload == nullptr) return {false, "out of memory"};
+    cJSON *embeds = cJSON_AddArrayToObject(payload, "embeds");
+    cJSON *embed = cJSON_CreateObject();
+    cJSON_AddStringToObject(embed, "title", title.c_str());
+    cJSON_AddStringToObject(embed, "description", message.c_str());
+    cJSON_AddNumberToObject(embed, "color", 0x00AE42);
+    cJSON_AddItemToArray(embeds, embed);
+    const std::string body = json_text(payload);
+    cJSON_Delete(payload);
+    return http_result(http_request(u, "POST", {{"Content-Type", "application/json"}}, body));
+  }
+  if (type == "gotify") {
+    std::string server = config_string(config, "server");
+    while (!server.empty() && server.back() == '/') server.pop_back();
+    const std::string token = config_string(config, "app_token");
+    if (server.empty() || token.empty()) return {false, "Server URL and app token are required"};
+    std::string err;
+    if (!safe_provider_url(server, "Gotify server", err)) return {false, err};
+    ParsedHttpUrl u;
+    if (!parse_http_url(server + "/message?token=" + url_encode_component(token), u)) {
+      return {false, "Invalid Gotify server URL"};
+    }
+    cJSON *payload = cJSON_CreateObject();
+    if (payload == nullptr) return {false, "out of memory"};
+    cJSON_AddStringToObject(payload, "title", title.c_str());
+    cJSON_AddStringToObject(payload, "message", message.c_str());
+    cJSON_AddNumberToObject(payload, "priority", 5);
+    const std::string body = json_text(payload);
+    cJSON_Delete(payload);
+    return http_result(http_request(u, "POST", {{"Content-Type", "application/json"}}, body));
+  }
+  if (type == "bark") {
+    std::string server = config_string(config, "server");
+    if (server.empty()) server = "https://api.day.app";
+    while (!server.empty() && server.back() == '/') server.pop_back();
+    const std::string key = config_string(config, "device_key");
+    if (key.empty()) return {false, "Device key is required"};
+    std::string err;
+    if (!safe_provider_url(server, "Bark server", err)) return {false, err};
+    ParsedHttpUrl u;
+    if (!parse_http_url(server + "/push", u)) return {false, "Invalid Bark server URL"};
+    cJSON *payload = cJSON_CreateObject();
+    if (payload == nullptr) return {false, "out of memory"};
+    cJSON_AddStringToObject(payload, "device_key", key.c_str());
+    cJSON_AddStringToObject(payload, "title", title.c_str());
+    cJSON_AddStringToObject(payload, "body", message.c_str());
+    const std::string body = json_text(payload);
+    cJSON_Delete(payload);
+    return http_result(http_request(u, "POST", {{"Content-Type", "application/json"}}, body));
+  }
+  if (type == "telegram") {
+    const std::string token = config_string(config, "bot_token");
+    const std::string chat_id = config_string(config, "chat_id");
+    if (token.empty() || chat_id.empty()) return {false, "Bot token and chat ID are required"};
+    ParsedHttpUrl u;
+    if (!parse_http_url("https://api.telegram.org/bot" + token + "/sendMessage", u)) {
+      return {false, "Invalid Telegram URL"};
+    }
+    const std::string body = "chat_id=" + url_encode_component(chat_id) + "&text=" +
+                             url_encode_component(title + "\n" + message);
+    return http_result(http_request(u, "POST", {{"Content-Type", "application/x-www-form-urlencoded"}}, body));
+  }
+  if (type == "pushover") {
+    const std::string user_key = config_string(config, "user_key");
+    const std::string app_token = config_string(config, "app_token");
+    if (user_key.empty() || app_token.empty()) return {false, "User key and app token are required"};
+    ParsedHttpUrl u;
+    if (!parse_http_url("https://api.pushover.net/1/messages.json", u)) {
+      return {false, "Invalid Pushover URL"};
+    }
+    const std::string body = "token=" + url_encode_component(app_token) + "&user=" +
+                             url_encode_component(user_key) + "&title=" + url_encode_component(title) +
+                             "&message=" + url_encode_component(message);
+    return http_result(http_request(u, "POST", {{"Content-Type", "application/x-www-form-urlencoded"}}, body));
+  }
+  if (type == "callmebot") {
+    const std::string phone = config_string(config, "phone");
+    const std::string apikey = config_string(config, "apikey");
+    if (phone.empty() || apikey.empty()) return {false, "Phone number and API key are required"};
+    const std::string url = "https://api.callmebot.com/whatsapp.php?phone=" + url_encode_component(phone) +
+                            "&text=" + url_encode_component(title + "\n" + message) +
+                            "&apikey=" + url_encode_component(apikey);
+    ParsedHttpUrl u;
+    if (!parse_http_url(url, u)) return {false, "Invalid CallMeBot URL"};
+    return http_result(http_request(u, "GET", {}, ""));
+  }
+  if (type == "homeassistant") {
+    std::string base = config_string(config, "base_url");
+    if (base.empty()) base = config_string(config, "ha_url");
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    std::string token = config_string(config, "token");
+    if (token.empty()) token = config_string(config, "ha_token");
+    if (base.empty() || token.empty()) return {false, "Home Assistant URL and token are required"};
+    std::string err;
+    if (!safe_provider_url(base, "Home Assistant", err)) return {false, err};
+    std::string service = config_string(config, "service");
+    if (service.empty()) service = "notify.notify";
+    for (char &c : service) {
+      if (c == '.') c = '/';
+    }
+    ParsedHttpUrl u;
+    if (!parse_http_url(base + "/api/services/" + service, u)) return {false, "Invalid Home Assistant URL"};
+    cJSON *payload = cJSON_CreateObject();
+    if (payload == nullptr) return {false, "out of memory"};
+    cJSON_AddStringToObject(payload, "title", title.c_str());
+    cJSON_AddStringToObject(payload, "message", message.c_str());
+    const std::string body = json_text(payload);
+    cJSON_Delete(payload);
+    return http_result(http_request(
+        u, "POST", {{"Content-Type", "application/json"}, {"Authorization", "Bearer " + token}}, body));
   }
   if (type == "notify") return {false, "Notify! delivery is not available on this device"};
   if (!provider_type_valid(type)) return {false, "Unknown provider type: " + type};
