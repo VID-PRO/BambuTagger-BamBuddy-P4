@@ -137,7 +137,9 @@ is not in the upstream API-key map (`filaments:create/update/delete`, `printers:
   - `location_id` (in body) wins: `null` clears both fields; an unknown id → `400 Location <id>
     not found`; a valid id sets `location_id` and `storage_location = location.name`.
   - `storage_location` alone is resolved by case-insensitive name; if no `locations` row
-    matches, both fields become empty/NULL (free text is not kept). Empty/`null` clears both.
+    matches, a Location row is created from the trimmed free text (upstream
+    `resolve_location_by_name(create=True)`), e.g. WLED shelf positions such as
+    `Billy-01 Row 2 Col 5`. Empty/`null` clears both.
   - On `PATCH`, both keys are only touched when present in the body.
 - Listing excludes `archived_at IS NOT NULL` unless `include_archived=true`, ordered by
   `material, brand, color_name, id`. Location `spool_count` also ignores archived spools.

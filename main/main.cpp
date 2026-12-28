@@ -19,6 +19,7 @@
 #include "bam_projects.h"
 #include "bam_finance.h"
 #include "bam_notifications.h"
+#include "bam_wled_search.h"
 #include "sweepers.h"
 #include "bam_queue.h"
 #include "bam_auth.h"
@@ -281,6 +282,7 @@ extern "C" void app_main(void) {
   } else {
     ESP_LOGW(TAG, "Continuing without SD card; storage-dependent features are unavailable");
   }
+  if (s_sd_mounted && bam_storage_db() != nullptr) bam_wled_spool_init();
 
   if (eth_start() != ESP_OK) {
     ESP_LOGW(TAG, "Ethernet did not start");

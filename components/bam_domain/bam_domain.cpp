@@ -848,8 +848,9 @@ bool is_valid_rgba(const std::string &raw) {
 
 // Resolves location_id / storage_location for spool create/update, mirroring
 // upstream resolve_spool_location_fields: location_id wins; storage_location is
-// resolved by name and silently dropped when no Location matches. Returns false
-// with error detail for an unknown location_id.
+// resolved by name and auto-creates a Location row when absent (needed for
+// free-text shelf locations such as "Billy-01 Row 2 Col 5"). Returns false
+// with error detail for an unknown location_id or failed insert.
 bool resolve_spool_location_locked(const cJSON *body, SpoolRow &s, bool *was_present, std::string *error) {
   const cJSON *loc_j = field(body, "location_id");
   if (loc_j != nullptr) {
@@ -896,15 +897,38 @@ bool resolve_spool_location_locked(const cJSON *body, SpoolRow &s, bool *was_pre
       return true;
     }
     LocationRow loc;
-    if (load_location_by_key_locked(location_key(raw), loc)) {
-      s.has_location_id = true;
-      s.location_id = loc.id;
-      s.storage_location = loc.name;
-    } else {
-      s.has_location_id = false;
-      s.location_id = 0;
-      s.storage_location.clear();
+    const std::string key = location_key(raw);
+    if (!load_location_by_key_locked(key, loc)) {
+      sqlite3 *db = bam_storage_db();
+      if (db == nullptr) {
+        *error = "Failed to create location";
+        return false;
+      }
+      sqlite3_stmt *st = nullptr;
+      const char *sql =
+          "INSERT INTO locations (name, name_key, identifier, created_at, updated_at) "
+          "VALUES (?1, ?2, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);";
+      if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {
+        *error = "Failed to create location";
+        return false;
+      }
+      sqlite3_bind_text(st, 1, raw.c_str(), static_cast<int>(raw.size()), SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, 2, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+      const bool ok = sqlite3_step(st) == SQLITE_DONE;
+      sqlite3_finalize(st);
+      if (!ok) {
+        *error = "Failed to create location";
+        return false;
+      }
+      const int64_t created_id = sqlite3_last_insert_rowid(db);
+      if (!load_location_by_id_locked(created_id, loc)) {
+        *error = "Failed to create location";
+        return false;
+      }
     }
+    s.has_location_id = true;
+    s.location_id = loc.id;
+    s.storage_location = loc.name;
   }
   return true;
 }

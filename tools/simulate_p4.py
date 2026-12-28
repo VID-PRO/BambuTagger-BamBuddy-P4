@@ -64,7 +64,13 @@ try:
     import bambu_lan
 except ImportError:  # pragma: no cover - module lives next to this script
     bambu_lan = None
+try:
+    import wled_spool_search as wled_search
+except ImportError:  # pragma: no cover - module lives next to this script
+    wled_search = None
+wled_manager = wled_search.wled_spool_search_manager if wled_search is not None else None
 DEFAULT_SPA_DIR = ROOT / ".upstream" / "bambuddy" / "static"
+WLED_SPOOL_SEARCH_KEY = "wled_spool_search_config"
 _SPA_CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".htm": "text/html; charset=utf-8",
@@ -5697,13 +5703,18 @@ def _resolve_spool_location(con: sqlite3.Connection, payload: dict, values: dict
             values["location_id"] = None
             values["storage_location"] = None
             return
-        loc = con.execute("SELECT id, name FROM locations WHERE name_key = ?", (_location_key(raw),)).fetchone()
-        if loc is not None:
-            values["location_id"] = int(loc["id"])
-            values["storage_location"] = loc["name"]
-        else:
-            values["location_id"] = None
-            values["storage_location"] = None
+        key = _location_key(raw)
+        loc = con.execute("SELECT id, name FROM locations WHERE name_key = ?", (key,)).fetchone()
+        if loc is None:
+            # Upstream resolve_location_by_name(create=True): free-text storage
+            # locations are auto-created as Location rows.
+            cur = con.execute(
+                "INSERT INTO locations (name, name_key, created_at, updated_at) "
+                "VALUES (?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)", (raw, key))
+            loc = con.execute("SELECT id, name FROM locations WHERE id = ?",
+                              (int(cur.lastrowid),)).fetchone()
+        values["location_id"] = int(loc["id"])
+        values["storage_location"] = loc["name"]
 
 
 def spools_list(include_archived: bool = False) -> tuple[int, object]:
@@ -19825,6 +19836,182 @@ def apply_settings(patch: object) -> str | None:
     return None
 
 
+# ---- WLED spool search (Filament search -> WLED shelf strips) ---------------
+# Mirrors upstream api/routes/wled_spool_search.py + services/wled_spool_search.py.
+# Config is persisted in the settings table under `wled_spool_search_config`.
+
+def _wled_default_config() -> dict:
+    return wled_search.default_config() if wled_search is not None else {
+        "enabled": False, "location_format": "{shelf} Row {row} Col {col}",
+        "brightness": 100, "color": "#00E676", "pulse": True, "spool_color": False,
+        "shelves": [],
+    }
+
+
+def _wled_load_config() -> dict:
+    if wled_search is None or not STATE.get("sd_mounted") or not db_path().exists():
+        return _wled_default_config()
+    try:
+        con = db_connect()
+        try:
+            row = con.execute("SELECT value FROM settings WHERE key = ?",
+                              (WLED_SPOOL_SEARCH_KEY,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return _wled_default_config()
+    if row is None:
+        return _wled_default_config()
+    try:
+        parsed = json.loads(row["value"])
+        return wled_search.validate_config_payload(parsed)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return _wled_default_config()
+
+
+def _wled_store_config(config: dict) -> None:
+    con = db_connect()
+    try:
+        with con:
+            _set_setting(con, WLED_SPOOL_SEARCH_KEY,
+                         json.dumps(config, ensure_ascii=False, separators=(",", ":")))
+    finally:
+        con.close()
+
+
+def wled_spool_config_get() -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    return 200, _wled_load_config()
+
+
+def wled_spool_config_put(payload: object) -> tuple[int, object]:
+    if not STATE.get("sd_mounted"):
+        return 503, {"detail": STORAGE_NOT_READY}
+    try:
+        config = wled_search.validate_config_payload(payload)
+    except ValueError as exc:
+        return 422, {"detail": str(exc)}
+    try:
+        _wled_store_config(config)
+    except sqlite3.Error as exc:
+        return 500, {"detail": f"database error: {exc}"}
+    if wled_manager is not None:
+        wled_manager.configure(config)
+    return 200, config
+
+
+def _wled_parse_highlight(payload: object) -> tuple[list[int], list[object] | None]:
+    if not isinstance(payload, dict):
+        raise ValueError("Input should be a valid object")
+    raw_ids = payload.get("spool_ids", [])
+    if not isinstance(raw_ids, list):
+        raise ValueError("spool_ids: Input should be a valid list")
+    if len(raw_ids) > 10000:
+        raise ValueError("spool_ids: List should have at most 10000 items")
+    spool_ids: list[int] = []
+    for item in raw_ids:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError("spool_ids: Input should be a valid integer")
+        spool_ids.append(item)
+    spools_raw = payload.get("spools")
+    spools: list[object] | None = None
+    if spools_raw is not None:
+        if not isinstance(spools_raw, list):
+            raise ValueError("spools: Input should be a valid list")
+        if len(spools_raw) > 10000:
+            raise ValueError("spools: List should have at most 10000 items")
+        spools = []
+        for item in spools_raw:
+            if not isinstance(item, dict):
+                raise ValueError("spools: Input should be a valid object")
+            sid = item.get("id")
+            if isinstance(sid, bool) or not isinstance(sid, int):
+                raise ValueError("spools.id: Input should be a valid integer")
+            storage = item.get("storage_location")
+            if storage is not None and not isinstance(storage, str):
+                raise ValueError("spools.storage_location: Input should be a valid string")
+            if isinstance(storage, str) and len(storage) > 255:
+                raise ValueError("spools.storage_location: String should have at most 255 characters")
+            rgba = item.get("rgba")
+            if rgba is not None and not isinstance(rgba, str):
+                raise ValueError("spools.rgba: Input should be a valid string")
+            if isinstance(rgba, str) and len(rgba) > 16:
+                raise ValueError("spools.rgba: String should have at most 16 characters")
+            spools.append(wled_search.SpoolRef(id=sid, storage_location=storage, rgba=rgba))
+    return spool_ids, spools
+
+
+def wled_spool_highlight(payload: object) -> tuple[int, object]:
+    if wled_search is None or wled_manager is None:
+        return 503, {"detail": "WLED search module unavailable"}
+    try:
+        spool_ids, spools = _wled_parse_highlight(payload)
+    except ValueError as exc:
+        return 422, {"detail": str(exc)}
+    if spools is not None:
+        seen: set[int] = set()
+        refs = []
+        for ref in spools:
+            if ref.id <= 0 or ref.id in seen:
+                continue
+            seen.add(ref.id)
+            refs.append(ref)
+        ids = list(seen)
+    else:
+        ids = list(dict.fromkeys(sid for sid in spool_ids if sid > 0))
+        refs = []
+        manager_config = wled_manager.config
+        if ids and manager_config.get("enabled") and manager_config.get("shelves"):
+            if not STATE.get("sd_mounted"):
+                return 503, {"detail": STORAGE_NOT_READY}
+            try:
+                con = db_connect()
+                try:
+                    placeholders = ",".join("?" for _ in ids)
+                    rows = con.execute(
+                        f"SELECT id, storage_location, rgba FROM spool WHERE id IN ({placeholders}) "
+                        "AND archived_at IS NULL", ids).fetchall()
+                finally:
+                    con.close()
+            except sqlite3.Error as exc:
+                return 500, {"detail": f"database error: {exc}"}
+            by_id = {int(r["id"]): r for r in rows}
+            for sid in ids:
+                row = by_id.get(sid)
+                if row is not None:
+                    refs.append(wled_search.SpoolRef(id=sid, storage_location=row["storage_location"],
+                                                     rgba=row["rgba"]))
+    return 200, wled_manager.set_search(ids, refs)
+
+
+def wled_spool_clear() -> tuple[int, object]:
+    if wled_manager is None:
+        return 503, {"detail": "WLED search module unavailable"}
+    return 200, wled_manager.clear()
+
+
+def wled_spool_test_connection(payload: object) -> tuple[int, object]:
+    if wled_search is None or wled_manager is None:
+        return 503, {"detail": "WLED search module unavailable"}
+    if not isinstance(payload, dict):
+        return 422, {"detail": "Input should be a valid object"}
+    if "url" not in payload:
+        return 422, {"detail": "Field required"}
+    try:
+        url = wled_search.normalize_wled_url(payload.get("url"), required=True)
+    except ValueError as exc:
+        return 422, {"detail": str(exc)}
+    assert url is not None
+    try:
+        info = wled_manager.get_info(url)
+    except wled_search.WledHttpStatusError as exc:
+        return 502, {"detail": f"WLED returned HTTP {exc.status_code}"}
+    except (wled_search.WledConnectionError, wled_search.WledResponseError):
+        return 502, {"detail": "Could not connect to WLED"}
+    return 200, info
+
+
 def database_payload() -> dict[str, object]:
     payload: dict[str, object] = {
         "ready": False,
@@ -27330,6 +27517,64 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "Not Found")
         return True
 
+    def _wled_search_request(self, path: str, method: str) -> bool:
+        prefix = "/api/v1/inventory/wled-search"
+        norm = path.rstrip("/")
+        if not norm.startswith(prefix):
+            return False
+        sub = norm[len(prefix):]
+        if sub not in ("/config", "/highlight", "/clear", "/test-connection"):
+            self._error(404, "Not Found")
+            return True
+
+        def gate(perm: str) -> bool:
+            res = self._authorize((perm,))
+            if not res["allowed"]:
+                self._send_gate_failure(res)
+                return False
+            return True
+
+        if sub == "/config":
+            if method == "GET":
+                if not gate("printers:update"):
+                    return True
+                self._result(*wled_spool_config_get())
+                return True
+            if method == "PUT":
+                if not gate("printers:update"):
+                    return True
+                payload, err = self._read_json()
+                if err:
+                    self._error(400, err)
+                    return True
+                self._result(*wled_spool_config_put(payload))
+                return True
+        if sub == "/highlight" and method == "POST":
+            if not gate("inventory:read"):
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            self._result(*wled_spool_highlight(payload))
+            return True
+        if sub == "/clear" and method == "POST":
+            if not gate("inventory:read"):
+                return True
+            self._result(*wled_spool_clear())
+            return True
+        if sub == "/test-connection" and method == "POST":
+            if not gate("printers:update"):
+                return True
+            payload, err = self._read_json()
+            if err:
+                self._error(400, err)
+                return True
+            self._result(*wled_spool_test_connection(payload))
+            return True
+        self._error(404, "Not Found")
+        return True
+
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
@@ -28223,6 +28468,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(path, "GET"):
             return
+        if self._wled_search_request(path, "GET"):
+            return
         if self._library_request(path, "GET", urlparse(self.path).query):
             return
         if self._queue_request(path, "GET", urlparse(self.path).query):
@@ -28312,6 +28559,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(path, method):
             return
+        if self._wled_search_request(path, method):
+            return
         if self._library_request(path, method, urlparse(self.path).query):
             if 200 <= getattr(self, "_last_status", 0) < 300 and "/settings" not in path:
                 ws_broadcast_library_files_changed()
@@ -28378,6 +28627,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._external_links_request(parsed.path, "POST"):
             return
+        if self._wled_search_request(parsed.path, "POST"):
+            return
         if self._library_request(parsed.path, "POST", parsed.query):
             if 200 <= getattr(self, "_last_status", 0) < 300:
                 ws_broadcast_library_files_changed()
@@ -28443,6 +28694,9 @@ def main() -> int:
     if not args.no_sd:
         init_db()
         _load_or_create_jwt_secret()
+    if wled_manager is not None:
+        wled_manager.resume_for_tests()
+        wled_manager.configure(_wled_load_config())
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     if not args.no_sd:
@@ -28457,6 +28711,7 @@ def main() -> int:
     print("  POST /api/v1/auth/2fa/totp/setup|enable|disable|regenerate-backup-codes, /2fa/verify")
     print("  /api/v1/api-keys, /api/v1/users, /api/v1/groups -> Phase-1c admin APIs (permission-gated)")
     print("  /api/v1/printers, /api/v1/inventory/locations|spools|assignments, /api/v1/filament-catalog")
+    print("  /api/v1/inventory/wled-search/*       -> WLED spool search config/highlight/clear/test-connection")
     print("  GET  /api/v1/ws?token=<ws-token>       -> realtime WebSocket (domain broadcasts, ping/pong)")
     if spa_dir is not None:
         print(f"  GET  /                                -> upstream Bambuddy SPA ({spa_dir})")

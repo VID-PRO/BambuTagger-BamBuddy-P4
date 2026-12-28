@@ -7,11 +7,15 @@ can be called directly after an upstream cache refresh:
 
 - adds the BambuTagger logo above the Bambuddy logo in the sidebar (expanded
   wordmark; compact mark in the collapsed rail),
-- points the sidebar GitHub links to VID-PRO/BambuTagger-BamBuddy-P4.
+- points the sidebar GitHub links to VID-PRO/BambuTagger-BamBuddy-P4,
+- adds Bambuddy's WLED spool search feature: the settings section under
+  WLED (Location-Format, LED options, shelves, connection test) and the
+  Filament/Inventory search highlight hook.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -27,6 +31,124 @@ FRONTEND = UPSTREAM / "frontend"
 LAYOUT = FRONTEND / "src" / "components" / "Layout.tsx"
 REPO_URL = "https://github.com/VID-PRO/BambuTagger-BamBuddy-P4"
 OLD_REPO_URL = "https://github.com/maziggy/bambuddy"
+OVERLAY_DIR = ROOT / "scripts" / "spa_overlay"
+
+WLED_SETTINGS_COMPONENT = "WLEDSpoolSearchSettings.tsx"
+WLED_UTIL_FILE = "wledSpoolSearch.ts"
+WLED_LOCALES_FILE = "wled_spool_search_locales.json"
+
+WLED_CLIENT_TYPES_ANCHOR = """export interface WLEDConnectionInfo {
+  name: string | null;
+  version: string | null;
+}
+"""
+WLED_CLIENT_TYPES_BLOCK = """
+export interface WLEDSpoolShelfConfig {
+  name: string;
+  enabled: boolean;
+  url: string | null;
+  segment_id: number;
+  rows: number;
+  cols: number;
+  pixels_per_spool: number;
+}
+
+export interface WLEDSpoolSearchConfig {
+  enabled: boolean;
+  location_format: string;
+  brightness: number;
+  color: string;
+  pulse: boolean;
+  spool_color: boolean;
+  shelves: WLEDSpoolShelfConfig[];
+}
+
+export interface WLEDSpoolHighlightItem {
+  id: number;
+  storage_location: string | null;
+  rgba: string | null;
+}
+
+export interface WLEDSpoolHighlightResponse {
+  active: boolean;
+  matched_spools: number;
+  located_spools: number;
+  shelves: Array<{ name: string; count: number }>;
+}
+
+export interface WLEDSpoolConnectionInfo {
+  name: string | null;
+  version: string | null;
+  leds: number | null;
+  max_segments: number | null;
+}
+"""
+WLED_CLIENT_METHODS_ANCHOR = """  testWledPreset: (id: number, baseUrl: string, presetId: number) =>
+    request<{ success: boolean }>(`/printers/${id}/wled/test-preset`, {
+      method: 'POST',
+      body: JSON.stringify({ base_url: baseUrl, preset_id: presetId }),
+    }),
+"""
+WLED_CLIENT_METHODS_BLOCK = """  getWledSpoolSearchConfig: () =>
+    request<WLEDSpoolSearchConfig>('/inventory/wled-search/config'),
+  updateWledSpoolSearchConfig: (data: WLEDSpoolSearchConfig) =>
+    request<WLEDSpoolSearchConfig>('/inventory/wled-search/config', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  testWledSpoolConnection: (url: string) =>
+    request<WLEDSpoolConnectionInfo>('/inventory/wled-search/test-connection', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  highlightWledSpools: (spools: WLEDSpoolHighlightItem[]) =>
+    request<WLEDSpoolHighlightResponse>('/inventory/wled-search/highlight', {
+      method: 'POST',
+      body: JSON.stringify({ spools }),
+    }),
+"""
+WLED_SETTINGS_IMPORT_ANCHOR = "import { WLEDSettings } from '../components/WLEDSettings';\n"
+WLED_SETTINGS_IMPORT_LINE = "import { WLEDSpoolSearchSettings } from '../components/WLEDSpoolSearchSettings';\n"
+WLED_SETTINGS_RENDER_ANCHOR = "      {activeTab === 'wled' && canManageWled && <WLEDSettings />}\n"
+WLED_SETTINGS_RENDER_BLOCK = """      {activeTab === 'wled' && canManageWled && (
+        <>
+          <WLEDSettings />
+          <WLEDSpoolSearchSettings />
+        </>
+      )}
+"""
+WLED_INVENTORY_HOOK_ANCHOR = """  // Reset page on filter changes
+  const resetPage = () => setPageIndex(0);
+"""
+WLED_INVENTORY_HOOK = """  // WLED filament search: light up the spools that currently match the search
+  // on the WLED strips mapped to their storage shelves. The search text is the
+  // trigger; clearing the search or leaving the page releases the highlight.
+  const wledSearchActive = search.trim().length > 0;
+  const wledHighlightSpools = useMemo(
+    () => (wledSearchActive
+      ? filteredSpools.map((spool) => ({
+          id: spool.id,
+          storage_location: spool.storage_location ?? null,
+          rgba: spool.rgba ?? null,
+        }))
+      : []),
+    [wledSearchActive, filteredSpools],
+  );
+  const wledHighlightSentRef = useRef(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      wledHighlightSentRef.current = wledHighlightSpools.length > 0;
+      api.highlightWledSpools(wledHighlightSpools).catch(() => {});
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [wledHighlightSpools]);
+  useEffect(() => () => {
+    if (!wledHighlightSentRef.current) return;
+    wledHighlightSentRef.current = false;
+    api.highlightWledSpools([]).catch(() => {});
+  }, []);
+
+"""
 
 OLD_LOGO_BLOCK = """        {/* Logo */}
         <div className={`border-b border-bambu-dark-tertiary flex items-center justify-center ${isSidebarCompact || sidebarExpanded ? 'p-4' : 'p-2'}`}>
@@ -210,6 +332,113 @@ def apply_branding(root: Path = ROOT, upstream: Path = UPSTREAM) -> None:
             page_norm = page_norm.replace("\n", "\r\n")
         page.write_text(page_norm, encoding="utf-8", newline="")
 
+    _apply_wled_overlay(frontend)
+
+
+def _patch_text_once(text: str, anchor: str, replacement: str, label: str) -> str:
+    if replacement in text:
+        return text
+    if text.count(anchor) != 1:
+        raise RuntimeError(
+            f"upstream {label} anchor changed ({text.count(anchor)} matches); "
+            "update scripts/apply_spa_branding.py")
+    return text.replace(anchor, replacement, 1)
+
+
+def _apply_wled_overlay(frontend: Path) -> None:
+    """Add Bambuddy's WLED spool search settings + Filament highlight hook."""
+    settings_src = OVERLAY_DIR / WLED_SETTINGS_COMPONENT
+    util_src = OVERLAY_DIR / WLED_UTIL_FILE
+    locales_src = OVERLAY_DIR / WLED_LOCALES_FILE
+    for src in (settings_src, util_src, locales_src):
+        if not src.is_file():
+            raise FileNotFoundError(f"WLED overlay source not found: {src}")
+    shutil.copy2(settings_src, frontend / "src" / "components" / WLED_SETTINGS_COMPONENT)
+    (frontend / "src" / "utils").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(util_src, frontend / "src" / "utils" / WLED_UTIL_FILE)
+
+    client = frontend / "src" / "api" / "client.ts"
+    client_text = client.read_text(encoding="utf-8")
+    client_crlf = "\r\n" in client_text
+    client_norm = client_text.replace("\r\n", "\n")
+    if "export interface WLEDSpoolSearchConfig" not in client_norm:
+        client_norm = _patch_text_once(
+            client_norm,
+            WLED_CLIENT_TYPES_ANCHOR,
+            WLED_CLIENT_TYPES_ANCHOR + WLED_CLIENT_TYPES_BLOCK,
+            "api/client.ts WLEDConnectionInfo",
+        )
+    if "getWledSpoolSearchConfig:" not in client_norm:
+        client_norm = _patch_text_once(
+            client_norm,
+            WLED_CLIENT_METHODS_ANCHOR,
+            WLED_CLIENT_METHODS_ANCHOR + WLED_CLIENT_METHODS_BLOCK,
+            "api/client.ts testWledPreset",
+        )
+    if client_crlf:
+        client_norm = client_norm.replace("\n", "\r\n")
+    client.write_text(client_norm, encoding="utf-8", newline="")
+
+    settings_page = frontend / "src" / "pages" / "SettingsPage.tsx"
+    page_text = settings_page.read_text(encoding="utf-8")
+    page_crlf = "\r\n" in page_text
+    page_norm = page_text.replace("\r\n", "\n")
+    if WLED_SETTINGS_IMPORT_LINE not in page_norm:
+        page_norm = _patch_text_once(
+            page_norm,
+            WLED_SETTINGS_IMPORT_ANCHOR,
+            WLED_SETTINGS_IMPORT_ANCHOR + WLED_SETTINGS_IMPORT_LINE,
+            "SettingsPage.tsx WLEDSettings import",
+        )
+    if "WLEDSpoolSearchSettings" not in page_norm.split("export function SettingsPage", 1)[-1]:
+        page_norm = _patch_text_once(
+            page_norm,
+            WLED_SETTINGS_RENDER_ANCHOR,
+            WLED_SETTINGS_RENDER_BLOCK,
+            "SettingsPage.tsx WLED render block",
+        )
+    if page_crlf:
+        page_norm = page_norm.replace("\n", "\r\n")
+    settings_page.write_text(page_norm, encoding="utf-8", newline="")
+
+    inventory = frontend / "src" / "pages" / "InventoryPage.tsx"
+    inv_text = inventory.read_text(encoding="utf-8")
+    inv_crlf = "\r\n" in inv_text
+    inv_norm = inv_text.replace("\r\n", "\n")
+    if "wledHighlightSpools" not in inv_norm:
+        inv_norm = _patch_text_once(
+            inv_norm,
+            WLED_INVENTORY_HOOK_ANCHOR,
+            WLED_INVENTORY_HOOK + WLED_INVENTORY_HOOK_ANCHOR,
+            "InventoryPage.tsx resetPage hook anchor",
+        )
+    if inv_crlf:
+        inv_norm = inv_norm.replace("\n", "\r\n")
+    inventory.write_text(inv_norm, encoding="utf-8", newline="")
+
+    locale_blocks = json.loads(locales_src.read_text(encoding="utf-8"))
+    fallback = locale_blocks.get("en.ts", "")
+    locales_dir = frontend / "src" / "i18n" / "locales"
+    if not locales_dir.is_dir():
+        raise FileNotFoundError(f"upstream locale directory not found: {locales_dir}")
+    for locale in sorted(locales_dir.glob("*.ts")):
+        text = locale.read_text(encoding="utf-8")
+        locale_crlf = "\r\n" in text
+        norm = text.replace("\r\n", "\n")
+        if "\n    spoolSearch: {\n" not in norm:
+            anchor = "\n  // Settings page\n  wled: {\n"
+            block = locale_blocks.get(locale.name, fallback)
+            if anchor not in norm:
+                anchor = "\n  wled: {\n"
+            if not block or norm.count(anchor) != 1:
+                raise RuntimeError(
+                    f"upstream locale {locale.name} wled block anchor changed; "
+                    "update scripts/apply_spa_branding.py")
+            norm = norm.replace(anchor, anchor + block, 1)
+        if locale_crlf:
+            norm = norm.replace("\n", "\r\n")
+        locale.write_text(norm, encoding="utf-8", newline="")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Apply BambuTagger branding to the cached upstream SPA sources")
@@ -221,7 +450,7 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"SPA branding failed: {exc}", file=sys.stderr)
         return 1
-    print(f"Applied BambuTagger branding to {upstream / 'frontend'} (logo overlay + GitHub links)")
+    print(f"Applied BambuTagger branding to {upstream / 'frontend'} (logo overlay + GitHub links + WLED spool search)")
     return 0
 
 

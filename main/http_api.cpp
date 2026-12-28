@@ -20,6 +20,7 @@
 #include "bam_threemf.h"
 #include "bam_auth.h"
 #include "bam_notifications.h"
+#include "bam_wled_search.h"
 #include "bam_auth_internal.h"
 #include "bam_qr.h"
 #include "bam_domain.h"
@@ -307,6 +308,68 @@ esp_err_t settings_update_handler(httpd_req_t *req) {
   cJSON_Delete(doc);
   if (!ok) return send_error_json(req, 422, err[0] ? err : "Invalid settings");
   return send_json_obj(req, bam_settings_get_json());
+}
+
+// ---- /api/v1/inventory/wled-search/* (WLED spool search) --------------------
+
+esp_err_t wled_spool_config_get_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_wled_spool_config_get_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t wled_spool_config_update_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  std::string body;
+  if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
+  cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
+  if (doc == nullptr) return send_error_json(req, 400, "Invalid JSON body");
+  int status = 500;
+  cJSON *resp = bam_wled_spool_config_update_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t wled_spool_highlight_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"inventory:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  std::string body;
+  if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
+  cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
+  if (doc == nullptr) return send_error_json(req, 400, "Invalid JSON body");
+  int status = 500;
+  cJSON *resp = bam_wled_spool_highlight_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t wled_spool_clear_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"inventory:read"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  int status = 500;
+  cJSON *resp = bam_wled_spool_clear_json(&status);
+  return send_api_result(req, resp, status, false);
+}
+
+esp_err_t wled_spool_test_connection_handler(httpd_req_t *req) {
+  static const char *const perms[] = {"printers:update"};
+  esp_err_t send_err = ESP_OK;
+  if (!gate_or_respond(req, perms, 1, false, false, nullptr, &send_err)) return send_err;
+  std::string body;
+  if (!read_request_body(req, body)) return send_error_json(req, 400, "Invalid request body");
+  cJSON *doc = cJSON_ParseWithLength(body.c_str(), body.size());
+  if (doc == nullptr) return send_error_json(req, 400, "Invalid JSON body");
+  int status = 500;
+  cJSON *resp = bam_wled_spool_test_connection_json(doc, &status);
+  cJSON_Delete(doc);
+  return send_api_result(req, resp, status, false);
 }
 
 // ---- /api/v1/auth/* (auth core, see components/bam_auth) --------------------
@@ -7033,6 +7096,19 @@ extern "C" esp_err_t bam_http_start(bam_runtime_info_t *runtime) {
   register_uri(s_httpd, "/api/v1/settings/", HTTP_PUT, settings_update_handler);
   register_uri(s_httpd, "/api/v1/settings", HTTP_PATCH, settings_update_handler);
   register_uri(s_httpd, "/api/v1/settings/", HTTP_PATCH, settings_update_handler);
+  // WLED spool search (Filament search highlights on WLED shelf strips).
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/config", HTTP_GET, wled_spool_config_get_handler);
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/config/", HTTP_GET, wled_spool_config_get_handler);
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/config", HTTP_PUT, wled_spool_config_update_handler);
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/config/", HTTP_PUT, wled_spool_config_update_handler);
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/highlight", HTTP_POST, wled_spool_highlight_handler);
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/highlight/", HTTP_POST, wled_spool_highlight_handler);
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/clear", HTTP_POST, wled_spool_clear_handler);
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/clear/", HTTP_POST, wled_spool_clear_handler);
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/test-connection", HTTP_POST,
+               wled_spool_test_connection_handler);
+  register_uri(s_httpd, "/api/v1/inventory/wled-search/test-connection/", HTTP_POST,
+               wled_spool_test_connection_handler);
   register_uri(s_httpd, "/api/v1/auth/status", HTTP_GET, auth_status_get_handler);
   register_uri(s_httpd, "/api/v1/auth/advanced-auth/status", HTTP_GET, auth_advanced_status_get_handler);
   register_uri(s_httpd, "/api/v1/auth/ldap/status", HTTP_GET, auth_ldap_status_get_handler);

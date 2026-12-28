@@ -583,7 +583,8 @@ batches implemented; library-file sources since the library slice)
   (assets MIME/cache, SPA history fallback, `--spa-dir`/`--no-spa`, built-in status preview at
   `/__preview__`); BambuTagger branding overlay (`scripts/apply_spa_branding.py`: logo with
   `Powered by` below the Bambuddy logo in sidebar/login/setup, favicons/PWA icons, sidebar
-  GitHub links to this repo); SPA compatibility stubs + archive limit 10000, headless-Chrome
+  GitHub links to this repo, WLED spool-search settings section + Filament search hook);
+  SPA compatibility stubs + archive limit 10000, headless-Chrome
   route smoke test (`scripts/spa_smoke.mjs`), fixture conformance harness
   (`scripts/conformance_report.py`, `docs/upstream/CONFORMANCE.md`); simulator +
   `tests/test_simulator_spa*.py`, `tests/test_conformance_fixtures.py`
@@ -673,6 +674,18 @@ batches implemented; library-file sources since the library slice)
   onto `PrinterStatus` (state/progress/layers/temps/AMS trays/vt_tray/SD/Wi-Fi/light) with
   3 s cache and cached/stub fallback; `POST /printers/{id}/refresh-status`; tests in
   `tests/test_simulator_live_printer.py` (firmware live MQTT/FTPS still part of board bring-up)
+- [x] **WLED spool search** (`docs/WLED_SEARCH.md`): ported from Bambuddy's
+  WLED spool-search changes - **Settings → WLED → Spool search highlighting**
+  (enabled, location format, brightness/colour/pulse/spool colour, up to 4
+  shelves with WLED URL/segment/rows/cols/pixels + connection test) and the
+  Filament search highlight hook (180 ms debounce, clears on empty search and
+  unmount). REST under `/api/v1/inventory/wled-search` (`GET/PUT /config`,
+  `POST /highlight`, `/clear`, `/test-connection`), config stored in `settings`
+  key `wled_spool_search_config` (schema stays v28 / 50 tables); firmware
+  `components/bam_wled_search` (lwIP WLED client, pulse worker, retry backoff,
+  plain HTTP), simulator `tools/wled_spool_search.py` + stdlib routes,
+  `tests/test_simulator_wled_spool_search.py`; free-text `storage_location`
+  values now auto-create Location rows (DOMAIN.md)
 - [x] Phase 3 software slice: notifications, message templates & background sweepers
   (`docs/NOTIFICATIONS.md`): provider CRUD with write-only secret masking/merge and printer
   scope, test-config/test-all/provider-test, logs list/stats/clear with scope filtering,
@@ -790,6 +803,7 @@ components/
   bam_queue/               Phase-2c print queue: create from archives/library files + bulk add-to-queue, PATCH/cancel/delete/reorder, ownership gates
   bam_library/             Phase-2c library: folders tree/CRUD + access rules, tags + bulk-assign, variant groups, stats/bulk move+delete, managed 3MF uploads (gcode.3mf), list/get/PUT, trash/restore/purge
   bam_notifications/       Phase 3: notification providers/logs/templates, user email preferences, seeded default templates JSON
+  bam_wled_search/         WLED spool search: config validation/storage, location parser, zigzag plan, pulse frames, WLED JSON client, worker
 main/
   board_config.h           pins for ESP32-P4-NANO-WIFI6-DB + app constants
   main.cpp                 boot: NVS, SD layout, Ethernet, SQLite + auth + domain init, SNTP, HTTP
@@ -808,6 +822,7 @@ docs/
   QUEUE.md                 Phase-2c contract: print queue create/filter/patch/cancel/reorder, deferred dispatch
   LIBRARY.md               Phase-2c contract: library files 3MF upload/list/PUT/trash/download/thumbnail, gcode/slicer tokens, folders tree/CRUD/lookups/readme, tags, variant groups, stats/bulk ops + add-to-queue, queue sources
   NOTIFICATIONS.md         Phase-3 contract: notification providers/logs/templates, app messages, user email prefs, sweepers
+  WLED_SEARCH.md           WLED spool search: Filament search highlight, shelf mapping/frames, API/storage, tests
   DEPLOY.md                Build, flash, microSD bundle, backup/restore, verification and CI guide
 PROJECTS.md              Phase-2c contract: projects CRUD, hierarchy/tree, stats, archive previews, BOM table
 FINANCE.md               Phase-2c contract: finance defaults, cost centers, budgets, balances, ledger tables
@@ -820,7 +835,8 @@ FINANCE.md               Phase-2c contract: finance defaults, cost centers, budg
   screenshots/             README/simulation screenshots
   upstream/INVENTORY.md    generated upstream stats/route list
 tools/
-  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA/email/SMTP, admin, domain, maintenance, archives, queue, library, notifications/templates/sweepers, WS hub, schema v28)
+  simulate_p4.py           stdlib host simulator (health, settings, auth/2FA/email/SMTP, admin, domain, maintenance, archives, queue, library, notifications/templates/sweepers, WLED spool search, WS hub, schema v28)
+  wled_spool_search.py     stdlib WLED spool-search config validation, location parser, frame builder + manager (pulse/backoff)
   bambu_lan.py             stdlib Bambu LAN client for host live telemetry (MQTT/TLS 8883 + implicit FTPS 990)
   sim_web/index.html       Phase-1d/2 Web-UI preview (auth, admin, domain cards, demo login)
 upstream.lock.json         pinned upstream commit + app version
@@ -831,7 +847,7 @@ scripts/import_upstream.py sync/inventory/report tool (stdlib only)
 scripts/gen_default_groups.py  regenerates default_groups.json + permissions.json from upstream
 tests/                     unittest suite (import tooling + simulator auth/2FA/tokens/admin/domain/WS/maintenance/archives(+tags/purge/gcode)/queue/library contract, incl. gcode/slicer tokens, folders/tags/variants/bulk ops/add-to-queue)
 scripts/build_spa.py          build upstream SPA + branding overlay into .upstream/bambuddy/static
-scripts/apply_spa_branding.py idempotent BambuTagger branding overlay (logo stack, repo links, icons)
+scripts/apply_spa_branding.py idempotent BambuTagger branding overlay (logo stack, repo links, icons, WLED spool search)
 scripts/spa_smoke.mjs         headless-Chrome SPA route smoke test (CDP, no npm deps)
 scripts/build_sd_bundle.py    stage /sdcard/bambuddy layout (+ optional zip) for deployment
 scripts/conformance_report.py fixture vs upstream/routes.json coverage report (docs/upstream/CONFORMANCE.md)

@@ -48,8 +48,10 @@ python scripts/conformance_report.py --markdown docs/upstream/CONFORMANCE.md
 - `scripts/apply_spa_branding.py` runs before every build: copies `Logo/klein.png` and
   `Logo/bambutagger.png` into the SPA (`/img/bambutagger_logo.png` / `/img/bambutagger_mark.png`),
   places the BambuTagger logo with a `Powered by` label below the Bambuddy logo in the sidebar
-  and on the login/setup pages, and points both sidebar-footer GitHub links to
-  `https://github.com/VID-PRO/BambuTagger-BamBuddy-P4`.
+  and on the login/setup pages, points both sidebar-footer GitHub links to
+  `https://github.com/VID-PRO/BambuTagger-BamBuddy-P4`, and injects Bambuddy's WLED spool
+  search overlay (`scripts/spa_overlay/WLEDSpoolSearchSettings.tsx`, `wledSpoolSearch.ts`,
+  locale blocks, API client helpers, Settings → WLED section and InventoryPage search hook).
 - The upstream Vite config writes the bundle to `.upstream/bambuddy/static` (`outDir: '../static'`);
   Node >= 22.12 is required (checked by the frontend `engines` field). `.upstream/` stays
   git-ignored.
@@ -76,9 +78,16 @@ The simulator uses only the Python standard library (`http.server`, `sqlite3`, `
 - `GET /api/health` — same JSON schema as `main/http_api.cpp` (`status`, `service`, `board`,
   `firmware_version`, `upstream_target`, `storage`, `database` incl. schema v28 / 50 tables,
   `network`, `uptime_ms`)
-- `GET/PUT/PATCH /api/v1/settings` — SQLite-backed settings subset, **permission-gated when
+- `GET/PUT/PATCH /api/v1/settings` - SQLite-backed settings subset, **permission-gated when
   auth is enabled** (`settings:read` / `settings:update`). Without an SD card / auth storage
   the gated endpoints answer 503 like the firmware.
+- **WLED spool search** (details [WLED_SEARCH.md](WLED_SEARCH.md)):
+  `GET/PUT /api/v1/inventory/wled-search/config` (`printers:update`),
+  `POST /api/v1/inventory/wled-search/highlight|clear` (`inventory:read`),
+  `POST /api/v1/inventory/wled-search/test-connection` (`printers:update`); config stored in
+  `settings` key `wled_spool_search_config`, background manager drives WLED `/json/state`
+  (pulse frames, per-segment unfreeze, 2–30 s retry backoff) via
+  `tools/wled_spool_search.py`; free-text `storage_location` auto-creates Location rows.
 - `GET /api/v1/auth/status`, `POST /api/v1/auth/setup|login|logout|disable`,
   `GET /api/v1/auth/me` — passlib-compatible `$pbkdf2-sha256$29000$...` hashes, HS256 JWTs
   (`sub/exp/jti/iat`, `jti` revocation), login rate limits, `WWW-Authenticate: Bearer`, API
@@ -602,7 +611,11 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
   `slice_info` / bad filament id or `used_m` full-shape empty plates, malformed optional configs
   skipped, signed plate-thumbnail indices (0/negative/missing/non-numeric), missing disk/row,
   media-token/ownership/API-key permissions and SD-missing paths
-- `tests/test_simulator_domain.py` — printers, locations (rename cascade/delete guard), spools
+- `tests/test_simulator_wled_spool_search.py` - WLED location parsing/zigzag mapping,
+  colours/pulse, config validation/persistence, REST endpoints + fake WLED server
+  (highlight/clear/test-connection), Spoolman payload, manager debounce/segment-switch/
+  backoff, SPA overlay injection/idempotence
+- `tests/test_simulator_domain.py` - printers, locations (rename cascade/delete guard), spools
   (defaults, validation, weight lock, location resolution, archived filter)
 - `tests/test_simulator_catalog.py` — filament catalog (seed defaults, CRUD, validation,
   by-type, calculate-cost, permissions), spool lifecycle (archive/restore/reset consumed, slot
@@ -615,7 +628,7 @@ crypto/TOTP formats, so the Python tests pin the shared contract:
 
 | Simulated | Real implementation |
 | --- | --- |
-| `/api/health`, `/api/v1/settings`, `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*` (incl. `plates`, `plate-thumbnail`, `gcode`, `dl`), `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `plates`, `plate-thumbnail`, `slicer-token`, `dl`, `add-to-queue`), `/api/v1/library/folders*` (incl. `by-project`, `by-archive`, `readme`), `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
+| `/api/health`, `/api/v1/settings`, `/api/v1/inventory/wled-search/*` (config/highlight/clear/test-connection), `/api/v1/auth/*`, `/api/v1/2fa/*`, `/api/v1/api-keys|users|groups`, `/api/v1/printers`, `/api/v1/inventory/*`, `/api/v1/filament-catalog`, `/api/v1/printer-locations`, `/api/v1/maintenance/*`, `/api/v1/external-links*`, `/api/v1/archives/*` (incl. `plates`, `plate-thumbnail`, `gcode`, `dl`), `/api/v1/queue/*`, `/api/v1/library/files*` (incl. `move`, `gcode`, `plates`, `plate-thumbnail`, `slicer-token`, `dl`, `add-to-queue`), `/api/v1/library/folders*` (incl. `by-project`, `by-archive`, `readme`), `/api/v1/library/tags*`, `/api/v1/library/variant-groups*`, `/api/v1/library/stats`, `/api/v1/library/bulk-delete`, `/api/v1/ws` | `main/http_api.cpp` + `components/bam_storage` + `components/bam_auth` + `components/bam_domain` + `components/bam_maintenance` + `components/bam_archives` + `components/bam_queue` + `components/bam_library` + `main/ws_hub.cpp` on ESP32-P4 |
 | Host SQLite file `.sim/bambuddy.db` (Python `sqlite3`, schema v28) | SQLite 3.54.1 on microSD via `esp_sqlite3` (`/sdcard/bambuddy/bambuddy.db`) |
 | `.sim/.jwt_secret`, `.sim/.mfa_encryption_key`, real wall clock | `/sdcard/bambuddy/.jwt_secret`, `/sdcard/bambuddy/.mfa_encryption_key`, persisted clock floor + SNTP on the board |
 | Python PBKDF2/HMAC/TOTP (`hashlib`/`hmac`) | mbedTLS PBKDF2/HMAC-SHA256/SHA1 with ESP32-P4 hardware acceleration |

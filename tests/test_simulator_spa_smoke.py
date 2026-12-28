@@ -97,7 +97,7 @@ class SpaSmokeTestCase(unittest.TestCase):
                 time.sleep(1.0)
         self.assertIsNotNone(result)
         self.assertEqual(result.returncode, 0, output)
-        self.assertIn("SPA smoke: 17/17 routes OK", output, output)
+        self.assertIn("SPA smoke: 18/18 routes OK", output, output)
 
 
 if __name__ == "__main__":

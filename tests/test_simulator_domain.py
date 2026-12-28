@@ -261,10 +261,12 @@ class SpoolTests(DomainTestCase):
         _, by_name = sim.spools_create({"material": "PLA", "brand": "A", "storage_location": "drybox 10"})
         self.assertEqual(by_name["location_id"], loc["id"])
         self.assertEqual(by_name["storage_location"], "Drybox 10")
-        # Unknown free-text storage_location is dropped (upstream resolve semantics).
+        # Unknown free-text storage_location auto-creates a Location row (upstream
+        # resolve_location_by_name(create=True), needed for WLED shelf locations).
         _, unknown = sim.spools_create({"material": "PLA", "storage_location": "Nowhere"})
-        self.assertIsNone(unknown["location_id"])
-        self.assertEqual(unknown["storage_location"], "")
+        self.assertIsNotNone(unknown["location_id"])
+        self.assertEqual(unknown["storage_location"], "Nowhere")
+        self.assertIn("Nowhere", [loc["name"] for loc in sim.locations_list()[1]])
         status, body = sim.spools_create({"material": "PLA", "location_id": 9999})
         self.assertEqual((status, body["detail"]), (400, "Location 9999 not found"))
         self.assertEqual(sim.spools_create({"material": "PLA", "location_id": 0})[0], 422)
