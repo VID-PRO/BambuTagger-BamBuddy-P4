@@ -1,4 +1,4 @@
-"""Render README.md to BambuTagger-BamBuddy-P4.pdf for the repository root.
+"""Render README.md to BambuTagger-BamBuddy-P4-en.pdf for the repository root.
 
 Equivalent headless export of the README (VS Code "Markdown PDF: Export (pdf)"
 styling defaults: A4, 1cm margins, GitHub-like markdown body) so the PDF can be
@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
-DEFAULT_OUTPUT = ROOT / "BambuTagger-BamBuddy-P4.pdf"
+DEFAULT_OUTPUT = ROOT / "BambuTagger-BamBuddy-P4-en.pdf"
 
 CSS = """
 @page { size: A4; margin: 0; }

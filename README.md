@@ -10,6 +10,8 @@ Wi-Fi 6 / Bluetooth 5 LE through the onboard ESP32-C5 co-processor.
 
 Repository: <https://github.com/VID-PRO/BambuTagger-BamBuddy-P4> · Upstream: <https://github.com/maziggy/bambuddy>
 
+**English** | [Deutsch](README-de.md)
+
 > [!IMPORTANT]
 > **Feasibility / approach:** Upstream Bambuddy is a Python 3.11+ / FastAPI / SQLAlchemy server
 > with 498 backend-app Python files (~252,000 lines), 75 route modules exposing 873 API
@@ -39,51 +41,51 @@ Repository: <https://github.com/VID-PRO/BambuTagger-BamBuddy-P4> · Upstream: <h
 and configuration). Only a small boot/recovery NVS partition stays in flash. Details:
 [docs/STORAGE.md](docs/STORAGE.md), pin map: [docs/HARDWARE.md](docs/HARDWARE.md).
 
-### Web-UI-Simulation (Host, ohne ESP32-P4)
+### Web UI simulation (host, without ESP32-P4)
 
-Der aktuelle Server (Phase 2, Software-Slices) lässt sich auf dem PC simulieren – inklusive Web-UI-Vorschau,
-Health-API, SQLite-Status, Settings, Auth-Kern mit TOTP-2FA (inkl. QR-PNG), ws/media-Token,
-Admin-APIs (API-Keys, Benutzer, Gruppen, Permission-Gate) und Domain-APIs (Drucker, Lagerorte,
-Spulen-Inventar, Filament-Katalog, AMS-Slot-Zuweisungen und Drucker-Standorte):
+The current server (Phase 2, software slices) can be simulated on a PC – including web UI preview,
+health API, SQLite status, settings, auth core with TOTP 2FA (incl. QR PNG), ws/media tokens,
+admin APIs (API keys, users, groups, permission gate) and domain APIs (printers, locations,
+spool inventory, filament catalog, AMS slot assignments and printer locations):
 
 ```powershell
-python scripts/build_spa.py   # Upstream-SPA host-seitig bauen (npm ci + build -> .upstream/bambuddy/static)
+python scripts/build_spa.py   # Build upstream SPA host-side (npm ci + build -> .upstream/bambuddy/static)
 python tools/simulate_p4.py
-# -> http://127.0.0.1:8080  echte Bambuddy-SPA (Login admin / Admin123! im Demo-Zustand)
-# -> http://127.0.0.1:8080/__preview__?demo=1  eingebaute Status-Vorschau (Demo-Login)
-# Optionen: --port, --ip, --no-sd, --reset-sim-db, --spa-dir, --no-spa (siehe docs/SIMULATION.md)
+# -> http://127.0.0.1:8080  real Bambuddy SPA (login admin / Admin123! in demo state)
+# -> http://127.0.0.1:8080/__preview__?demo=1  built-in status preview (demo login)
+# Options: --port, --ip, --no-sd, --reset-sim-db, --spa-dir, --no-spa (see docs/SIMULATION.md)
 ```
 
-Die Seite ruft `GET /api/health` und `GET /api/v1/auth/status` per `fetch()` ab (gleiches
-JSON-Schema wie die Firmware) und zeigt Board, Speicher auf microSD (`/sdcard/bambuddy/...`),
-SQLite-Status, Ethernet/C5-WLAN-Status, den Auth-Status mit Login-Testformular, nach dem Login
-Benutzer, Gruppen, API-Keys sowie Drucker, Lagerorte, Spulen, Filament-Katalog,
-AMS-Zuweisungen, Drucker-Standorte und Wartungsstand (inkl. „API-Key erstellen“),
-die rohe API-Antwort und das geplante SD-Kartenlayout. Die echte Bambuddy-React-SPA wird
-mit `scripts/build_spa.py` host-seitig gebaut und vom Simulator automatisch unter `/`
-ausgeliefert (History-Fallback für tiefe Routen; `/__preview__` bleibt die Status-Vorschau;
-für das P4 werden die Dateien nach `/sdcard/bambuddy/static/` kopiert). Das Branding
-(BambuTagger-Logo mit `Powered by` unter dem Bambuddy-Logo in Sidebar, Login und Setup;
-GitHub-Links unten im Menü auf `VID-PRO/BambuTagger-BamBuddy-P4`) setzt
-`scripts/apply_spa_branding.py` vor jedem Build.
-wird von der SD-Karte unter `/sdcard/bambuddy/static` ausgeliefert.
+The page fetches `GET /api/health` and `GET /api/v1/auth/status` via `fetch()` (same
+JSON schema as the firmware) and shows the board, storage on microSD (`/sdcard/bambuddy/...`),
+SQLite status, Ethernet/C5 WLAN status, auth status with login test form, after login
+users, groups, API keys as well as printers, locations, spools, filament catalog,
+AMS assignments, printer locations and maintenance status (incl. “Create API key”),
+the raw API response and the planned SD card layout. The real Bambuddy React SPA is
+built host-side with `scripts/build_spa.py` and served automatically by the simulator under `/`
+(history fallback for deep routes; `/__preview__` remains the status preview;
+for the P4 the files are copied to `/sdcard/bambuddy/static/`). The branding
+(BambuTagger logo with `Powered by` below the Bambuddy logo in sidebar, login and setup;
+GitHub links at the bottom of the menu to `VID-PRO/BambuTagger-BamBuddy-P4`) is applied by
+`scripts/apply_spa_branding.py` before each build.
+is served from the SD card under `/sdcard/bambuddy/static`.
 
-#### Screenshots der Simulation
+#### Simulation screenshots
 
-Die Screenshots zeigen die eingebaute Status-Vorschau unter `/__preview__?demo=1`.
+The screenshots show the built-in status preview under `/__preview__?demo=1`.
 
-![BambuTagger-BamBuddy-P4 Simulation – Übersicht](docs/screenshots/simulation-overview.png)
+![BambuTagger-BamBuddy-P4 simulation – overview](docs/screenshots/simulation-overview.png)
 
-*Dashboard-Ansicht: simuliertes Board, microSD-Speicher, Ethernet/WLAN und Auth-Kern inkl.
-2FA-Endpunkten (1280×1120).*
+*Dashboard view: simulated board, microSD storage, Ethernet/WLAN and auth core incl.
+2FA endpoints (1280×1120).*
 
-![BambuTagger-BamBuddy-P4 Simulation – vollständige Seite](docs/screenshots/simulation-full.png)
+![BambuTagger-BamBuddy-P4 simulation – full page](docs/screenshots/simulation-full.png)
 
-*Vollständige Seite inkl. Demo-Login, Benutzer/Gruppen/API-Keys, Drucker/Lagerorte/Spulen,
-Filament-Katalog/AMS-Zuweisungen, Drucker-Standorten, API-Antwort, SD-Layout und Roadmap
+*Full page incl. demo login, users/groups/API keys, printers/locations/spools,
+filament catalog/AMS assignments, printer locations, API response, SD layout and roadmap
 (1280×2775).*
 
-Details und Optionen: [docs/SIMULATION.md](docs/SIMULATION.md).
+Details and options: [docs/SIMULATION.md](docs/SIMULATION.md).
 
 ## Current state — Phase 2 (2a/2b + 2c software slices; hardware verification & live printer connectivity open)
 
@@ -852,7 +854,7 @@ scripts/spa_smoke.mjs         headless-Chrome SPA route smoke test (CDP, no npm 
 scripts/build_sd_bundle.py    stage /sdcard/bambuddy layout (+ optional zip) for deployment
 scripts/conformance_report.py fixture vs upstream/routes.json coverage report (docs/upstream/CONFORMANCE.md)
 scripts/verify_release.py     fast static checks for CI (compile, JSON, conformance, schema, git whitespace)
-scripts/export_readme_pdf.py  headless README -> BambuTagger-BamBuddy-P4.pdf export (run before pushing)
+scripts/export_readme_pdf.py  headless README -> BambuTagger-BamBuddy-P4-en.pdf export (run before pushing)
 .upstream/                 git-ignored blobless upstream git cache
 ```
 
