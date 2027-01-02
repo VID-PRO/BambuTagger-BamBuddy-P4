@@ -10,6 +10,11 @@ Wi-Fi 6 / Bluetooth 5 LE through the onboard ESP32-C5 co-processor.
 
 Repository: <https://github.com/VID-PRO/BambuTagger-BamBuddy-P4> · Upstream: <https://github.com/maziggy/bambuddy>
 
+<p align="center">
+  <a href="docs/screenshots/mockup.png"><img src="docs/screenshots/mockup.png" alt="BambuTagger-BamBuddy-P4 mockup: 3D-printed enclosure with embossed BambuTagger logo, BAMBUDDY P4 lettering, ventilation slots and front port cutout" width="760"></a><br>
+  <sub><b>Mockup</b> — 3D-printed BamBuddy-P4 enclosure with embossed BambuTagger logo, BAMBUDDY P4 lettering, ventilation slots and front port cutout.</sub>
+</p>
+
 **English** | [Deutsch](README-de.md)
 
 > [!IMPORTANT]
