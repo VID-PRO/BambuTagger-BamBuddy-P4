@@ -513,7 +513,7 @@ class WledSimulatorApiTestCase(unittest.TestCase):
             self.assertEqual((status, cleared["active"]), (200, False))
             self.assertTrue(_wait_for(lambda: wled_sink.frames and
                                       wled_sink.frames[-1] == {"seg": [{"id": 0, "frz": False}]}))
-            self.assertEqual(self.manager._touched, set())
+            self.assertTrue(_wait_for(lambda: not self.manager._touched))
             status, again = self.send("POST", f"{BASE}/clear", token=self.token)
             self.assertEqual((status, again["active"]), (200, False))
         finally:
@@ -681,7 +681,7 @@ class WledSimulatorApiTestCase(unittest.TestCase):
                 summary = manager.set_search([1], [wled.SpoolRef(1, "Billy-01 Row 1 Col 1", None)])
                 self.assertTrue(summary["active"])
                 self.assertTrue(_wait_for(lambda: len(flaky.requests) >= 1))
-                self.assertIn(flaky.url, manager._unreachable)
+                self.assertTrue(_wait_for(lambda: flaky.url in manager._unreachable))
                 self.assertTrue(_wait_for(lambda: len(flaky.requests) >= 3, 3.0))
                 self.assertTrue(_wait_for(lambda: flaky.url not in manager._unreachable))
                 disabled = manager.configure(wled.validate_config_payload(_config(enabled=False)))

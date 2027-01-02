@@ -22,8 +22,10 @@ ADMIN_PASSWORD, USER_PASSWORD = "Admin123!", "Userpass1!"
 
 def zbytes(title: str) -> bytes:
     buf = io.BytesIO()
+    info = zipfile.ZipInfo("Metadata/project_settings.config", date_time=(2024, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("Metadata/project_settings.config", json.dumps({"title": title}))
+        zf.writestr(info, json.dumps({"title": title}))
     return buf.getvalue()
 
 
