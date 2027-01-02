@@ -858,6 +858,7 @@ scripts/export_readme_pdf.py  headless README -> BambuTagger-BamBuddy-P4-en.pdf 
 
 ## Lizenz
 
-Upstream Bambuddy ist unter **AGPL-3.0** lizenziert. Diese Portierung soll unter derselben Lizenz
-verteilt werden; Lizenz- und Namensnennungshinweise beibehalten, wenn Upstream-Code portiert oder eine netzwerkzugängliche geänderte
-Version ausgeliefert wird.
+Upstream Bambuddy ist unter **AGPL-3.0** lizenziert. Diese Portierung steht ebenfalls unter der
+GNU Affero General Public License v3.0 (AGPL-3.0) — siehe [LICENSE](LICENSE).
+Lizenz- und Namensnennungshinweise beibehalten, wenn Upstream-Code portiert oder eine
+netzwerkzugängliche geänderte Version ausgeliefert wird.
